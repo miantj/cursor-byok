@@ -1065,7 +1065,7 @@ fn accumulate_usage(total: &mut Option<Usage>, usage: Usage) {
 }
 
 pub(super) async fn wait_for_state_ready(
-    ready: tokio::sync::oneshot::Receiver<std::result::Result<(), String>>,
+    ready: tokio::sync::oneshot::Receiver<Result<(), RunOutcome>>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<(), RunOutcome> {
     let result = tokio::select! {
@@ -1074,8 +1074,7 @@ pub(super) async fn wait_for_state_ready(
         result = ready => result,
     };
     match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(RunOutcome::Failed(RunFailure::Client(error))),
+        Ok(result) => result,
         Err(_) => Err(client_failure()),
     }
 }

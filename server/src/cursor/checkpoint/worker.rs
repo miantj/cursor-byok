@@ -16,7 +16,7 @@ pub(crate) struct CheckpointJob {
     pub kind: CheckpointKind,
     pub presentation: PendingSteps,
     pub context_tokens: Option<u64>,
-    pub ready: Option<oneshot::Sender<std::result::Result<(), String>>>,
+    pub ready: Option<oneshot::Sender<Result<()>>>,
 }
 
 pub(crate) enum CheckpointKind {
@@ -119,16 +119,14 @@ impl CheckpointWorker {
                     }
                 };
 
-                if let Err(error) = result {
-                    if let Some(ready) = ready {
-                        let _ = ready.send(Err(error.to_string()));
-                    }
-                    tracing::error!(%error, "failed to build or publish Cursor checkpoint");
-                    let _ = failures.send(error).await;
-                    break;
-                }
+                let failed = result.is_err();
                 if let Some(ready) = ready {
-                    let _ = ready.send(Ok(()));
+                    let _ = ready.send(result);
+                } else if let Err(error) = result {
+                    let _ = failures.send(error).await;
+                }
+                if failed {
+                    break;
                 }
             }
         });

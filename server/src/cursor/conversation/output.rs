@@ -120,17 +120,18 @@ impl ConversationOutput {
             biased;
             _ = superseded.cancelled() => Ok(RunFinish::Transport(TransportFinish::Cancelled)),
             _ = cancellation.cancelled() => Ok(RunFinish::Transport(TransportFinish::Cancelled)),
-            result = self.run_inner() => result,
+            result = self.run_inner() => match result {
+                Err(Error::Cancelled) => Ok(RunFinish::Transport(TransportFinish::Cancelled)),
+                result => result,
+            },
         };
-        // Replacing a generation cancels `superseded` before the RunHandle exists.
-        // If the handle was installed in that window, stop the engine here.
-        if self.superseded.is_cancelled() {
+        if self.superseded.is_cancelled()
+            || matches!(
+                &result,
+                Ok(RunFinish::Transport(TransportFinish::Cancelled))
+            )
+        {
             self.run.cancel();
-        }
-        if matches!(
-            &result,
-            Ok(RunFinish::Transport(TransportFinish::Cancelled))
-        ) {
             self.abort_execs().await;
         }
         if let Err(error) = &result {
@@ -608,20 +609,13 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            match receiver
+                            let result = receiver
                                 .await
-                                .map_err(|_| pending_checkpoint_error(&mut worker.failures))?
-                            {
-                                Ok(checkpoint) => {
-                                    context_tokens = checkpoint_context_tokens(&checkpoint);
-                                    compaction_checkpoint = Some(checkpoint);
-                                    state.barrier.complete(Ok(()));
-                                }
-                                Err(error) => {
-                                    state.barrier.complete(Err(error.to_string()));
-                                    return Err(error);
-                                }
-                            }
+                                .map_err(|_| pending_checkpoint_error(&mut worker.failures))?;
+                            state.barrier.complete(result.as_ref().map(|_| ()));
+                            let checkpoint = result?;
+                            context_tokens = checkpoint_context_tokens(&checkpoint);
+                            compaction_checkpoint = Some(checkpoint);
                             continue;
                         }
                         if final_turn {
@@ -644,19 +638,11 @@ impl ConversationOutput {
                                 })
                                 .await
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
-                            match receiver
+                            let result = receiver
                                 .await
-                                .map_err(|_| pending_checkpoint_error(&mut worker.failures))?
-                            {
-                                Ok(checkpoints) => {
-                                    final_checkpoint = Some(checkpoints);
-                                    state.barrier.complete(Ok(()));
-                                }
-                                Err(error) => {
-                                    state.barrier.complete(Err(error.to_string()));
-                                    return Err(error);
-                                }
-                            }
+                                .map_err(|_| pending_checkpoint_error(&mut worker.failures))?;
+                            state.barrier.complete(result.as_ref().map(|_| ()));
+                            final_checkpoint = Some(result?);
                         } else if let CommitCause::ToolRoundStarted(round_id) = &state.cause {
                             worker
                                 .jobs
@@ -690,15 +676,9 @@ impl ConversationOutput {
                                 .map_err(|_| Error::Protocol("checkpoint worker closed".into()))?;
                             let result = published
                                 .await
-                                .map_err(|_| pending_checkpoint_error(&mut worker.failures))?
-                                .map_err(Error::Protocol);
-                            match result {
-                                Ok(()) => state.barrier.complete(Ok(())),
-                                Err(error) => {
-                                    state.barrier.complete(Err(error.to_string()));
-                                    return Err(error);
-                                }
-                            }
+                                .map_err(|_| pending_checkpoint_error(&mut worker.failures))?;
+                            state.barrier.complete(result.as_ref().copied());
+                            result?;
                             if let Some(round_id) = active_round.take() {
                                 interrupted_rounds.remove(&round_id);
                             }
@@ -739,15 +719,9 @@ impl ConversationOutput {
                             if requires_ready {
                                 let result = published
                                     .await
-                                    .map_err(|_| pending_checkpoint_error(&mut worker.failures))?
-                                    .map_err(Error::Protocol);
-                                match result {
-                                    Ok(()) => state.barrier.complete(Ok(())),
-                                    Err(error) => {
-                                        state.barrier.complete(Err(error.to_string()));
-                                        return Err(error);
-                                    }
-                                }
+                                    .map_err(|_| pending_checkpoint_error(&mut worker.failures))?;
+                                state.barrier.complete(result.as_ref().copied());
+                                result?;
                             }
                         }
                     }
@@ -1180,17 +1154,7 @@ pub(crate) fn finish_failed(handle: &TransportHandle, error: &Error) -> Result<(
 }
 
 pub(crate) fn finish_cancelled(handle: &TransportHandle) -> Result<()> {
-    use crate::cursor::protocol::connect::{
-        encode_end_stream, encode_error_end_stream, ConnectCode, ConnectStreamError,
-    };
-    let error = ConnectStreamError {
-        code: ConnectCode::Canceled,
-        message: "run was cancelled".into(),
-        details: Vec::new(),
-    };
-    handle.emit_frame(encode_error_end_stream(&error).unwrap_or_else(|_| encode_end_stream()));
-    handle.close_output();
-    Ok(())
+    finish_failed(handle, &Error::Cancelled)
 }
 
 fn checkpoint_context_tokens(checkpoint: &pb::ConversationStateStructure) -> Option<u64> {

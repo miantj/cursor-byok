@@ -292,10 +292,12 @@ fn request_timeout_error(request_timeout: Duration) -> Error {
 fn normalize_provider_stream_error(error: Error, request_timeout: Duration) -> Error {
     match error {
         Error::Http(source) if source.is_timeout() => request_timeout_error(request_timeout),
-        Error::Http(source) if source.is_body() => Error::transient_provider(format!(
-            "provider stream transport failed while reading the response body: {}",
-            root_error_message(&source)
-        )),
+        Error::Http(source) if Error::is_truncated_http_body(&source) => {
+            Error::transient_provider(format!(
+                "provider stream transport failed while reading the response body: {}",
+                root_error_message(&source)
+            ))
+        }
         error => error,
     }
 }

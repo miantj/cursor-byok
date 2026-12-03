@@ -73,11 +73,11 @@ pub enum CommitCause {
 #[derive(Debug)]
 pub enum CommitBarrier {
     None,
-    BeforeContinue(oneshot::Sender<std::result::Result<(), String>>),
+    BeforeContinue(oneshot::Sender<Result<(), RunOutcome>>),
 }
 
 impl CommitBarrier {
-    pub fn before_continue() -> (Self, oneshot::Receiver<std::result::Result<(), String>>) {
+    pub fn before_continue() -> (Self, oneshot::Receiver<Result<(), RunOutcome>>) {
         let (sender, receiver) = oneshot::channel();
         (Self::BeforeContinue(sender), receiver)
     }
@@ -86,9 +86,12 @@ impl CommitBarrier {
         matches!(self, Self::BeforeContinue(_))
     }
 
-    pub fn complete(self, result: std::result::Result<(), String>) {
+    pub fn complete(self, result: Result<(), &crate::Error>) {
         if let Self::BeforeContinue(sender) = self {
-            let _ = sender.send(result);
+            let _ = sender.send(result.map_err(|error| match error {
+                crate::Error::Cancelled => RunOutcome::Cancelled,
+                error => RunOutcome::Failed(RunFailure::Client(error.to_string())),
+            }));
         }
     }
 }

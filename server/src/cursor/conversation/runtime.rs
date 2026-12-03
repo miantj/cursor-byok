@@ -734,15 +734,20 @@ fn spawn_run_request(
                 if generation.superseded.is_cancelled() {
                     return;
                 }
-                tracing::error!(
-                    request_id = handle.request_id(),
-                    %error,
-                    "failed to prepare Cursor Run"
-                );
+                let finish = if matches!(error, crate::Error::Cancelled) {
+                    TransportFinish::Cancelled
+                } else {
+                    tracing::error!(
+                        request_id = handle.request_id(),
+                        %error,
+                        "failed to prepare Cursor Run"
+                    );
+                    TransportFinish::Failed(error)
+                };
                 let _ = handle
                     .command(TransportCommand::RunFinished {
                         generation: generation.id,
-                        finish: RunFinish::Transport(TransportFinish::Failed(error)),
+                        finish: RunFinish::Transport(finish),
                     })
                     .await;
                 return;

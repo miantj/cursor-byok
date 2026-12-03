@@ -102,6 +102,55 @@ async fn replacing_context_preparation_releases_the_waiter_and_ignores_late_resu
 }
 
 #[tokio::test]
+async fn independent_runs_in_one_conversation_can_both_receive_context() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_pending();
+    provider.push(text_response());
+    let registry = registry(store, &provider);
+    let first = registry.get_or_create("first-context").await.unwrap();
+    let second = registry.get_or_create("second-context").await.unwrap();
+    let mut first_output = first.subscribe();
+    let mut second_output = second.subscribe();
+    let mut first_seq = 0;
+    let mut second_seq = 0;
+    send(
+        &first,
+        &mut first_seq,
+        run_request("first", Some(missing_context())),
+    )
+    .await;
+    let first_id = wait_for_context(&mut first_output).await;
+    send(
+        &second,
+        &mut second_seq,
+        run_request("second", Some(missing_context())),
+    )
+    .await;
+    let second_id = wait_for_context(&mut second_output).await;
+
+    send(
+        &first,
+        &mut first_seq,
+        context_result(first_id, "first rules"),
+    )
+    .await;
+    wait_for_calls(&provider, 1, &first, &mut first_output, &mut first_seq).await;
+    send(
+        &second,
+        &mut second_seq,
+        context_result(second_id, "second rules"),
+    )
+    .await;
+    finish_turn(&second, &mut second_output, &mut second_seq).await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let history = serde_json::to_string(&requests[1].history).unwrap();
+    assert!(history.contains("second rules"));
+}
+
+#[tokio::test]
 async fn runtime_context_changes_are_append_only_deduplicated_and_allow_reversion() {
     let (_directory, store) = fixtures::temp_store().await;
     let provider = fake_provider::FakeProvider::default();

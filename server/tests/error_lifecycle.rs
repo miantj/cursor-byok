@@ -51,6 +51,73 @@ async fn abort_command_cancels_the_run_and_closes_output() {
 }
 
 #[tokio::test]
+async fn canceled_checkpoint_set_ends_as_canceled_before_the_model_runs() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(PromptAssets::embedded().unwrap()),
+    );
+    let handle = registry.get_or_create("canceled-checkpoint").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run()),
+        })
+        .await
+        .unwrap();
+
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut seqno = 1;
+        loop {
+            let frame = output.recv().await.expect("missing terminal frame");
+            let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            if flags & connect::END_STREAM_FLAG != 0 {
+                break serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+            }
+            let server = pb::AgentServerMessage::decode(payload).unwrap();
+            if let Some(pb::agent_server_message::Message::KvServerMessage(kv)) = server.message {
+                let message = pb::AgentClientMessage {
+                    message: Some(pb::agent_client_message::Message::KvClientMessage(
+                        pb::KvClientMessage {
+                            id: kv.id,
+                            message: Some(pb::kv_client_message::Message::SetBlobResult(
+                                pb::SetBlobResult {
+                                    error: Some(pb::Error {
+                                        message: "Canceled".into(),
+                                        ..Default::default()
+                                    }),
+                                },
+                            )),
+                        },
+                    )),
+                };
+                handle
+                    .command(TransportCommand::Append {
+                        seqno,
+                        message: Box::new(message),
+                    })
+                    .await
+                    .unwrap();
+                seqno += 1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(terminal["error"]["code"], "canceled", "{terminal}");
+    assert!(provider.requests().is_empty());
+    let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE cursor_request_id = ?")
+        .bind(handle.request_id())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(status, "cancelled");
+}
+
+#[tokio::test]
 async fn provider_failure_after_visible_output_is_terminal_without_replacing_partial_output() {
     let (_directory, store) = fixtures::temp_store().await;
     let provider = fake_provider::FakeProvider::default();

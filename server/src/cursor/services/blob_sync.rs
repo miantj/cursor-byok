@@ -247,18 +247,17 @@ impl BlobSynchronizer {
             Some(pb::kv_client_message::Message::SetBlobResult(result)) => {
                 if let Some(pending) = self.inner.set_requests.lock().await.remove(&message.id) {
                     if let Some(error) = result.error {
-                        tracing::error!(
-                            request_id = self.request_id(),
-                            kv_id = message.id,
-                            blob_id = pending.blob_id.to_base64(),
-                            error = error.message,
-                            "Cursor rejected Blob SET"
-                        );
-                        let _ = pending.result.send(Err(Error::Protocol(format!(
-                            "KV SET {}: {}",
-                            pending.blob_id.to_base64(),
-                            error.message
-                        ))));
+                        let rejected = rejected_set(&pending.blob_id, &error.message);
+                        if !matches!(rejected, Error::Cancelled) {
+                            tracing::error!(
+                                request_id = self.request_id(),
+                                kv_id = message.id,
+                                blob_id = pending.blob_id.to_base64(),
+                                error = error.message,
+                                "Cursor rejected Blob SET"
+                            );
+                        }
+                        let _ = pending.result.send(Err(rejected));
                     } else {
                         tracing::debug!(
                             request_id = self.request_id(),
@@ -312,9 +311,35 @@ impl BlobSynchronizer {
     }
 }
 
+fn rejected_set(blob_id: &BlobId, message: &str) -> Error {
+    if message.eq_ignore_ascii_case("canceled") {
+        Error::Cancelled
+    } else {
+        Error::Protocol(format!("KV SET {}: {message}", blob_id.to_base64()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_cancel_is_not_a_protocol_failure() {
+        let blob_id = BlobId::digest(b"blob");
+        assert!(matches!(
+            rejected_set(&blob_id, "Canceled"),
+            Error::Cancelled
+        ));
+        assert!(matches!(
+            rejected_set(&blob_id, "canceled"),
+            Error::Cancelled
+        ));
+        let rejected = rejected_set(&blob_id, "hash mismatch");
+        match &rejected {
+            Error::Protocol(message) => assert!(message.contains("hash mismatch"), "{message}"),
+            other => panic!("expected a protocol error, got {other}"),
+        }
+    }
 
     #[test]
     fn set_timeout_allows_slow_cursor_acknowledgements() {
