@@ -131,6 +131,33 @@ impl App {
             tracing::warn!(%error, "failed to restore Cursor integration during startup");
         }
         tracing::info!(%address, "cursor server listening");
+        let maintenance_store = self.store.clone();
+        let maintenance_cache = self.registry.web_cache().clone();
+        let maintenance_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            const RETENTION_DAYS: u64 = 7;
+            const INITIAL_DELAY: Duration = Duration::from_secs(15);
+            const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+            tokio::select! {
+                () = maintenance_shutdown.cancelled() => return,
+                () = tokio::time::sleep(INITIAL_DELAY) => {}
+            }
+            loop {
+                if let Err(error) = maintenance_store
+                    .prune_expired_details(RETENTION_DAYS)
+                    .await
+                {
+                    tracing::warn!(%error, "background SQLite detail pruning failed");
+                }
+                if let Err(error) = maintenance_cache.prune().await {
+                    tracing::warn!(%error, "background web cache pruning failed");
+                }
+                tokio::select! {
+                    () = maintenance_shutdown.cancelled() => break,
+                    () = tokio::time::sleep(PRUNE_INTERVAL) => {}
+                }
+            }
+        });
         let registry = self.registry;
         let harness = self.harness;
         let graceful = shutdown.clone();

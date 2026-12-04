@@ -4,6 +4,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use axum::Router;
@@ -14,6 +15,9 @@ use uuid::Uuid;
 use crate::{config::managed_data_dir, Error, Result};
 
 const CACHE_ROUTE: &str = "/web-cache";
+const MAX_CACHE_FILES: usize = 100;
+const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebCacheEntry {
@@ -70,12 +74,26 @@ impl WebCache {
         tokio::task::spawn_blocking(move || fs::write(path, bytes))
             .await
             .map_err(|error| Error::Store(format!("web cache write task failed: {error}")))??;
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let _ = cache.prune().await;
+        });
         Ok(Some(WebCacheEntry {
             url: format!("http://{address}{CACHE_ROUTE}/{file_name}"),
             file_path,
             size_bytes,
             line_count,
         }))
+    }
+
+    pub async fn prune(&self) -> Result<usize> {
+        let Some(inner) = &self.inner else {
+            return Ok(0);
+        };
+        let directory = inner.directory.clone();
+        tokio::task::spawn_blocking(move || prune_directory(&directory))
+            .await
+            .map_err(|error| Error::Store(format!("web cache prune task failed: {error}")))?
     }
 
     pub fn router(&self) -> Router {
@@ -101,6 +119,50 @@ fn local_address(address: SocketAddr) -> SocketAddr {
         }
         _ => address,
     }
+}
+
+fn prune_directory(directory: &std::path::Path) -> Result<usize> {
+    let now = SystemTime::now();
+    let mut entries = Vec::new();
+    let Ok(read_dir) = fs::read_dir(directory) else {
+        return Ok(0);
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("txt") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        entries.push((path, modified, metadata.len()));
+    }
+    // Keep newest files first.
+    entries.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut removed = 0usize;
+    let mut kept_files = 0usize;
+    let mut kept_bytes = 0u64;
+    for (path, modified, size) in entries {
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > MAX_CACHE_AGE);
+        if expired
+            || kept_files >= MAX_CACHE_FILES
+            || kept_bytes.saturating_add(size) > MAX_CACHE_BYTES
+        {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else {
+            kept_files += 1;
+            kept_bytes = kept_bytes.saturating_add(size);
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

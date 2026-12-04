@@ -1,10 +1,11 @@
-import type { EChartsCoreOption } from "echarts/core";
-import { useEffect, useMemo, useState } from "react";
-import { EChart } from "../charts/EChart";
+import { useEffect, useState } from "react";
 import styles from "./CacheHitRateChart.module.scss";
 
-const valueColor = "#40c463";
-const trackColor = "rgba(139, 148, 158, 0.20)";
+const VALUE_COLOR = "#40c463";
+const TRACK_COLOR = "rgba(139, 148, 158, 0.20)";
+const RADIUS = 63;
+const ARC_LENGTH = Math.PI * RADIUS;
+const ARC_PATH = `M ${100 - RADIUS} 70 A ${RADIUS} ${RADIUS} 0 0 1 ${100 + RADIUS} 70`;
 
 export function CacheHitRateChart({ rate, animationKey = 0 }: { rate: number; animationKey?: number }) {
   const finiteRate = Number.isFinite(rate) ? rate : 0;
@@ -20,43 +21,22 @@ export function CacheHitRateChart({ rate, animationKey = 0 }: { rate: number; an
     return () => cancelAnimationFrame(frame);
   }, [animationKey, percentage]);
 
-  const option = useMemo<EChartsCoreOption>(() => ({
-    animationDuration: 0,
-    animationDurationUpdate: displayedPercentage > 0 ? 1_000 : 0,
-    animationEasing: "cubicOut",
-    animationEasingUpdate: "cubicOut",
-    series: [{
-      type: "gauge",
-      min: 0,
-      max: 100,
-      startAngle: 180,
-      endAngle: 0,
-      center: ["50%", "50%"],
-      radius: "90%",
-      silent: true,
-      pointer: { show: false },
-      progress: {
-        show: true,
-        roundCap: true,
-        width: 11,
-        itemStyle: { color: displayedPercentage > 0 ? valueColor : "transparent" },
-      },
-      axisLine: {
-        roundCap: true,
-        lineStyle: { width: 11, color: [[1, trackColor]] },
-      },
-      axisTick: { show: false },
-      splitLine: { show: false },
-      axisLabel: { show: false },
-      anchor: { show: false },
-      title: { show: false },
-      detail: { show: false },
-      data: [{ value: displayedPercentage }],
-    }],
-  }), [displayedPercentage]);
+  const dashOffset = ARC_LENGTH * (1 - displayedPercentage / 100);
 
   return <div className={styles.root} role="img" aria-label={t("缓存命中率 {rate}", { rate: label })}>
-    <EChart className={styles.chart} option={option} />
+    <svg className={styles.chart} viewBox="0 0 200 140" aria-hidden="true">
+      <path d={ARC_PATH} fill="none" stroke={TRACK_COLOR} strokeWidth={11} strokeLinecap="round" />
+      <path
+        d={ARC_PATH}
+        fill="none"
+        stroke={displayedPercentage > 0 ? VALUE_COLOR : "transparent"}
+        strokeWidth={11}
+        strokeLinecap="round"
+        strokeDasharray={ARC_LENGTH}
+        strokeDashoffset={dashOffset}
+        style={{ transition: displayedPercentage > 0 ? "stroke-dashoffset 1s cubic-bezier(0.22, 1, 0.36, 1)" : "none" }}
+      />
+    </svg>
     <div className={styles.label}>{label}</div>
   </div>;
 }

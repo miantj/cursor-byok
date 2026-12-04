@@ -1,25 +1,27 @@
 [workspace]
 members = [
+    "crates/cursor-proto",
     "server",
     "apps/desktop/src-tauri",
+]
+exclude = [
     "crates/semble-core",
     "support/benchmarks/semble",
 ]
 resolver = "2"
 
-# Keep local Rust builds compact. Full dependency debug info and incremental
-# object caches dominate target/ in this workspace, while line tables for our
-# own crates are enough for normal backtraces and source-level debugging.
+# Keep local Rust builds fast and compact: incremental compilation for our own
+# crates with line-table debug info, while skipping dependency debug info.
 [profile.dev]
 debug = 1
-incremental = false
+incremental = true
 
 [profile.dev.package."*"]
 debug = 0
 
 [profile.test]
 debug = 1
-incremental = false
+incremental = true
 
 [profile.test.package."*"]
 debug = 0

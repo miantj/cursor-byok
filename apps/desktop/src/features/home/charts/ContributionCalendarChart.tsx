@@ -1,5 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { init, Rect, type ElementEvent } from "zrender";
+import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import type { Locale } from "../../../i18n/runtime";
 import { useI18n } from "../../../i18n/store";
 import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
@@ -20,8 +19,7 @@ type CalendarCell = ContributionDay & {
   level: number;
 };
 
-type CellExtra = CalendarCell & {
-  kind: "calendar-cell";
+type RenderedCell = CalendarCell & {
   x: number;
   y: number;
   width: number;
@@ -45,11 +43,11 @@ const DAY_IN_MS = 24 * 60 * 60 * 1000;
 const CALENDAR_CONFIG = {
   cellAspectRatio: 0.9,
   cellGap: 3,
-  resizeTransitionMs: 180,
   rowCount: 7,
   axisLabelGap: 8,
   axisLabelWidth: 28,
 } as const;
+
 function parseDate(date: string) {
   return new Date(`${date}T00:00:00Z`);
 }
@@ -60,10 +58,6 @@ function mondayIndex(date: Date) {
 
 function cellOffset(index: number, cellSize: number) {
   return index * (cellSize + CALENDAR_CONFIG.cellGap);
-}
-
-function isCellExtra(value: unknown): value is CellExtra {
-  return typeof value === "object" && value !== null && (value as CellExtra).kind === "calendar-cell";
 }
 
 function buildCalendarLayout(data: ContributionDay[], locale: Locale) {
@@ -92,177 +86,131 @@ function buildCalendarLayout(data: ContributionDay[], locale: Locale) {
 export function ContributionCalendarChart({ data }: ContributionCalendarChartProps) {
   const { locale } = useI18n();
   const scrollerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLDivElement>(null);
-  const layoutRef = useRef<ReturnType<typeof buildCalendarLayout>>(null);
-  const scheduleDrawRef = useRef<() => void>(() => undefined);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const renderedCellsRef = useRef<RenderedCell[]>([]);
+  const hoveredKeyRef = useRef<string | null>(null);
   const { show: showTooltip, hide: hideTooltip } = useTooltip();
+  const hideTooltipRef = useRef(hideTooltip);
+  hideTooltipRef.current = hideTooltip;
   const [axisLabels, setAxisLabels] = useState<AxisLabel[]>([]);
   const layout = useMemo(() => buildCalendarLayout(data, locale), [data, locale]);
   const tokenFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
-  const tokenFormatterRef = useRef(tokenFormatter);
-  const showTooltipRef = useRef(showTooltip);
-  const hideTooltipRef = useRef(hideTooltip);
-  layoutRef.current = layout;
-  tokenFormatterRef.current = tokenFormatter;
-  showTooltipRef.current = showTooltip;
-  hideTooltipRef.current = hideTooltip;
 
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
-    const node = canvasRef.current;
-    if (!scroller || !node) return;
+    const canvas = canvasRef.current;
+    if (!scroller || !canvas || !layout) return;
 
-    const chart = init(node, {
-      renderer: "canvas",
-      width: 1,
-      height: 1,
-      useDirtyRect: true,
-    });
-
-    const handleMouseOver = (event: ElementEvent) => {
-      const extra = event.target?.extra;
-      if (!isCellExtra(extra)) return;
-      const anchor: TooltipAnchor = {
-        contextElement: node,
-        getBoundingClientRect: () => {
-          const bounds = node.getBoundingClientRect();
-          return new DOMRect(bounds.left + extra.x, bounds.top + extra.y, extra.width, extra.height);
-        },
-      };
-      showTooltipRef.current(anchor, undefined, <div className={styles.tooltipContent}>
-        <strong>{extra.date}</strong>
-        <span>{t("Token 用量：{tokens}", { tokens: tokenFormatterRef.current.format(extra.tokens) })}</span>
-      </div>);
-    };
-    const handleMouseOut = (event: ElementEvent) => {
-      if (isCellExtra(event.target?.extra)) hideTooltipRef.current();
-    };
-
-    chart.on("mouseover", handleMouseOver);
-    chart.on("mouseout", handleMouseOut);
-
-    const cellRects = new Map<string, Rect>();
-    let drawFrame = 0;
-    let lastAvailableWidth = -1;
-    let lastCanvasHeight = -1;
-    let lastLayout: typeof layout = null;
+    let frame = 0;
     const draw = () => {
-      const currentLayout = layoutRef.current;
-      if (!currentLayout) return;
-      const availableWidth = Math.floor(scroller.getBoundingClientRect().width);
-      if (availableWidth <= 0 || (availableWidth === lastAvailableWidth && currentLayout === lastLayout)) return;
-      const gapsWidth = (currentLayout.columnCount - 1) * CALENDAR_CONFIG.cellGap;
-      const cellWidth = Math.max(0, (availableWidth - gapsWidth) / currentLayout.columnCount);
-      const cellHeight = cellWidth / CALENDAR_CONFIG.cellAspectRatio;
-      const width = availableWidth;
-      const height = CALENDAR_CONFIG.rowCount * cellHeight
-        + (CALENDAR_CONFIG.rowCount - 1) * CALENDAR_CONFIG.cellGap;
+      const availableWidth = Math.floor(scroller.clientWidth);
+      if (availableWidth <= 0) return;
+      const totalGapX = Math.max(0, layout.columnCount - 1) * CALENDAR_CONFIG.cellGap;
+      const cellWidth = Math.max(2, (availableWidth - totalGapX) / layout.columnCount);
+      const cellHeight = Math.max(2, cellWidth * CALENDAR_CONFIG.cellAspectRatio);
+      const height = Math.ceil(
+        CALENDAR_CONFIG.rowCount * cellHeight + (CALENDAR_CONFIG.rowCount - 1) * CALENDAR_CONFIG.cellGap,
+      );
 
-      let lastLabelEnd = -Infinity;
-      const nextAxisLabels = currentLayout.monthTicks.flatMap((tick) => {
-        const left = Math.min(
-          cellOffset(tick.column, cellWidth),
-          availableWidth - CALENDAR_CONFIG.axisLabelWidth,
-        );
-        if (left < lastLabelEnd + CALENDAR_CONFIG.axisLabelGap) return [];
-        lastLabelEnd = left + CALENDAR_CONFIG.axisLabelWidth;
-        return [{ ...tick, left }];
-      });
-      setAxisLabels(nextAxisLabels);
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(availableWidth * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvas.style.width = `${availableWidth}px`;
+      canvas.style.height = `${height}px`;
 
-      if (availableWidth !== lastAvailableWidth || height !== lastCanvasHeight) {
-        node.style.width = "100%";
-        node.style.height = `${height}px`;
-        chart.resize({ width, height });
-        lastAvailableWidth = availableWidth;
-        lastCanvasHeight = height;
-      }
-      lastLayout = currentLayout;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, availableWidth, height);
 
-      const currentDates = new Set(currentLayout.cells.map((cell) => cell.date));
-      for (const [date, rect] of cellRects) {
-        if (currentDates.has(date)) continue;
-        chart.remove(rect);
-        cellRects.delete(date);
-      }
-
-      for (const cell of currentLayout.cells) {
+      const radius = Math.min(2, cellWidth * 0.25);
+      const rendered: RenderedCell[] = [];
+      for (const cell of layout.cells) {
         const x = cellOffset(cell.column, cellWidth);
         const y = cellOffset(cell.row, cellHeight);
-        const shape = {
-          x,
-          y,
-          width: cellWidth,
-          height: cellHeight,
-          r: Math.min(3, Math.min(cellWidth, cellHeight) / 4),
-        };
-        const extra = {
-          ...cell,
-          kind: "calendar-cell" as const,
-          x,
-          y,
-          width: cellWidth,
-          height: cellHeight,
-        } satisfies CellExtra;
-        const current = cellRects.get(cell.date);
-
-        if (current) {
-          current.extra = extra;
-          current.stopAnimation();
-          current.animateTo(
-            { shape, style: { fill: levelColors[cell.level] } },
-            { duration: CALENDAR_CONFIG.resizeTransitionMs, easing: "cubicOut" },
-          );
-          continue;
-        }
-
-        const rect = new Rect({
-          shape,
-          style: {
-            fill: levelColors[cell.level],
-            stroke: "rgba(139, 148, 158, 0.10)",
-            lineWidth: 1,
-          },
-          cursor: "default",
-          extra,
-        });
-        cellRects.set(cell.date, rect);
-        chart.add(rect);
+        ctx.fillStyle = levelColors[cell.level];
+        ctx.beginPath();
+        ctx.roundRect(x, y, cellWidth, cellHeight, radius);
+        ctx.fill();
+        rendered.push({ ...cell, x, y, width: cellWidth, height: cellHeight });
       }
-      hideTooltip();
+      renderedCellsRef.current = rendered;
+
+      const labels: AxisLabel[] = [];
+      let lastRight = -Infinity;
+      for (const tick of layout.monthTicks) {
+        const left = cellOffset(tick.column, cellWidth);
+        if (left >= lastRight + CALENDAR_CONFIG.axisLabelGap && left + CALENDAR_CONFIG.axisLabelWidth <= availableWidth + 4) {
+          labels.push({ key: tick.key, text: tick.text, left });
+          lastRight = left + CALENDAR_CONFIG.axisLabelWidth;
+        }
+      }
+      setAxisLabels(labels);
     };
+
     const scheduleDraw = () => {
-      window.cancelAnimationFrame(drawFrame);
-      drawFrame = window.requestAnimationFrame(draw);
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(draw);
     };
-    scheduleDrawRef.current = scheduleDraw;
     const observer = new ResizeObserver(scheduleDraw);
     observer.observe(scroller);
-    scheduleDraw();
+    draw();
 
     return () => {
       hideTooltipRef.current();
       observer.disconnect();
-      window.cancelAnimationFrame(drawFrame);
-      scheduleDrawRef.current = () => undefined;
-      chart.dispose();
+      window.cancelAnimationFrame(frame);
     };
-  }, [layout !== null]);
-
-  useLayoutEffect(() => {
-    scheduleDrawRef.current();
   }, [layout]);
+
+  const handleMouseMove = (event: MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const bounds = canvas.getBoundingClientRect();
+    const x = event.clientX - bounds.left;
+    const y = event.clientY - bounds.top;
+    const hit = renderedCellsRef.current.find(
+      (cell) => x >= cell.x && x <= cell.x + cell.width && y >= cell.y && y <= cell.y + cell.height,
+    );
+    if (!hit) {
+      if (hoveredKeyRef.current !== null) {
+        hoveredKeyRef.current = null;
+        hideTooltip();
+      }
+      return;
+    }
+    if (hoveredKeyRef.current === hit.date) return;
+    hoveredKeyRef.current = hit.date;
+    const anchor: TooltipAnchor = {
+      contextElement: canvas,
+      getBoundingClientRect: () => {
+        const currentBounds = canvas.getBoundingClientRect();
+        return new DOMRect(currentBounds.left + hit.x, currentBounds.top + hit.y, hit.width, hit.height);
+      },
+    };
+    showTooltip(anchor, undefined, <div className={styles.tooltipContent}>
+      <strong>{hit.date}</strong>
+      <span>{t("Token 用量：{tokens}", { tokens: tokenFormatter.format(hit.tokens) })}</span>
+    </div>);
+  };
+
+  const handleMouseLeave = () => {
+    hoveredKeyRef.current = null;
+    hideTooltip();
+  };
 
   if (!layout) return null;
 
   return (
     <section className={styles.root} aria-label={t("过去一年的 Token 用量")}>
       <div ref={scrollerRef} className={styles.scroller}>
-        <div
+        <canvas
           ref={canvasRef}
           className={styles.canvas}
           role="img"
           aria-label={t("过去一年的 Token 用量日历")}
+          onMouseMove={handleMouseMove}
+          onMouseLeave={handleMouseLeave}
         />
         <div className={styles.axis} aria-hidden="true">
           {axisLabels.map((label) => <span key={label.key} style={{ left: label.left }}>{label.text}</span>)}

@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{api::cursor::proxy, cursor::protocol::connect, Error, Result};
 
-pub const BOOTSTRAP_STATSIG_PATH: &str = "/aiserver.v1.AnalyticsService/BootstrapStatsig";
 const AGENT_RETRIES_GATE: &str = "nal_agent_retries";
 const LOCAL_LOOP_GATE: &str = "agent_host_local_loop";
 const LOCAL_RULE: &str = "cursor_byok_agent";

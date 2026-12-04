@@ -57,119 +57,101 @@ fn router_with_proxy(
     Router::new()
         .route("/__byok-api__/healthz", get(health))
         .route("/favicon.ico", get(favicon))
-        .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
-        .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
+        .route(super::routes::RUN_SSE, post(run_sse_handler))
+        .route(super::routes::BIDI_APPEND, post(bidi_handler))
         .route(
-            "/aiserver.v1.AiService/AvailableDocs",
+            super::routes::AVAILABLE_DOCS,
             post(compatibility::available_docs),
         )
         .route(
-            "/aiserver.v1.DashboardService/GetEffectiveUserPlugins",
+            super::routes::EFFECTIVE_USER_PLUGINS,
             post(compatibility::effective_user_plugins),
         )
         .route(
-            "/aiserver.v1.DashboardService/GetUserPrivacyMode",
+            super::routes::USER_PRIVACY_MODE,
             post(compatibility::user_privacy_mode),
         )
         .route(
-            "/agent.v1.AgentService/UpdateConversationMetadata",
+            super::routes::UPDATE_CONVERSATION_METADATA,
             post(compatibility::update_conversation_metadata),
         )
         .route(
-            "/aiserver.v1.AiService/GetServerConfig",
+            super::routes::AI_GET_SERVER_CONFIG,
             post(server_config::get),
         )
+        .route(super::routes::SERVER_CONFIG_GET, post(server_config::get))
         .route(
-            "/aiserver.v1.ServerConfigService/GetServerConfig",
-            post(server_config::get),
-        )
-        .route(
-            "/aiserver.v1.AiService/AvailableModels",
+            super::routes::AVAILABLE_MODELS,
             post(model_catalog::available_models),
         )
         .route(
-            "/agent.v1.AgentService/GetUsableModels",
+            super::routes::AGENT_GET_USABLE_MODELS,
             post(model_catalog::usable_models),
         )
         .route(
-            "/aiserver.v1.AiService/GetUsableModels",
+            super::routes::AI_GET_USABLE_MODELS,
             post(model_catalog::usable_models),
         )
         .route(
-            "/aiserver.v1.AiService/WriteGitCommitMessage",
+            super::routes::WRITE_GIT_COMMIT_MESSAGE,
             post(commit_message::write_git_commit_message),
         )
+        .route(super::routes::IS_CONNECTED, post(is_connected))
         .route(
-            "/aiserver.v1.NetworkService/IsConnected",
-            post(is_connected),
-        )
-        .route(
-            "/agent.v1.AgentService/GetDefaultModelForCli",
+            super::routes::AGENT_DEFAULT_MODEL_FOR_CLI,
             post(model_catalog::default_model_for_cli),
         )
         .route(
-            "/aiserver.v1.AiService/GetDefaultModelForCli",
+            super::routes::AI_DEFAULT_MODEL_FOR_CLI,
             post(model_catalog::default_model_for_cli),
         )
         .route(
-            "/aiserver.v1.AiService/GetDefaultModel",
+            super::routes::AI_DEFAULT_MODEL,
             post(model_catalog::default_model),
         )
         .route(
-            "/aiserver.v1.AiService/GetDefaultModelNudgeData",
+            super::routes::DEFAULT_MODEL_NUDGE_DATA,
             post(model_catalog::default_model_nudge),
         )
         .route(
-            "/agent.v1.AgentService/GetNewChatNudgeParameterizedModelPicker",
+            super::routes::NEW_CHAT_NUDGE_MODEL_PICKER,
             post(model_catalog::new_chat_model_nudge),
         )
+        .route(super::routes::GET_EMAIL, post(account::get_email))
+        .route(super::routes::GET_USER_META, post(account::get_user_meta))
+        .route(super::routes::GET_ME, post(account::get_me))
+        .route(super::routes::GET_TEAMS, post(account::get_teams))
         .route(
-            "/aiserver.v1.AuthService/GetEmail",
-            post(account::get_email),
-        )
-        .route(
-            "/aiserver.v1.AuthService/GetUserMeta",
-            post(account::get_user_meta),
-        )
-        .route("/aiserver.v1.DashboardService/GetMe", post(account::get_me))
-        .route(
-            "/aiserver.v1.DashboardService/GetTeams",
-            post(account::get_teams),
-        )
-        .route(
-            "/aiserver.v1.DashboardService/GetUserProfile",
+            super::routes::GET_USER_PROFILE,
             post(account::get_user_profile),
         )
         .route(
-            "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+            super::routes::GET_CURRENT_PERIOD_USAGE,
             post(account::current_period_usage),
         )
         .route(
-            "/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants",
+            super::routes::GET_USAGE_LIMIT_STATUS,
             post(account::usage_limit_status),
         )
+        .route(super::routes::KNOWLEDGE_BASE_ADD, post(knowledge::add))
+        .route(super::routes::KNOWLEDGE_BASE_LIST, post(knowledge::list))
         .route(
-            "/aiserver.v1.AiService/KnowledgeBaseAdd",
-            post(knowledge::add),
-        )
-        .route(
-            "/aiserver.v1.AiService/KnowledgeBaseList",
-            post(knowledge::list),
-        )
-        .route(
-            "/aiserver.v1.AiService/KnowledgeBaseUpdate",
+            super::routes::KNOWLEDGE_BASE_UPDATE,
             post(knowledge::update),
         )
         .route(
-            "/aiserver.v1.AiService/KnowledgeBaseRemove",
+            super::routes::KNOWLEDGE_BASE_REMOVE,
             post(knowledge::remove),
         )
         .route(
-            analytics::BOOTSTRAP_STATSIG_PATH,
+            super::routes::BOOTSTRAP_STATSIG,
             post(analytics::bootstrap_statsig),
         )
-        .route("/auth/full_stripe_profile", get(account::stripe_profile))
-        .route("/auth/stripe_profile", get(account::stripe_profile))
+        .route(
+            super::routes::FULL_STRIPE_PROFILE,
+            get(account::stripe_profile),
+        )
+        .route(super::routes::STRIPE_PROFILE, get(account::stripe_profile))
         .merge(tab::router())
         .route_layer(DefaultBodyLimit::disable())
         .route_layer(RequestDecompressionLayer::new())

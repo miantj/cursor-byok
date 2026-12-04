@@ -3,7 +3,7 @@ use std::{env, path::PathBuf};
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest directory"));
-    let proto_dir = manifest.join("../protocols/cursor");
+    let proto_dir = manifest.join("../../protocols/cursor");
     let protos = [proto_dir.join("agent_v1.proto")];
     let aiserver_proto = proto_dir.join("aiserver_v1.proto");
 
@@ -47,8 +47,5 @@ fn main() {
             "aiserver Bidi wire schema changed: missing {required}"
         );
     }
-    // The extracted aiserver file currently contains unrelated duplicate message names, so
-    // compiling that entire package would generate invalid Rust. `cursor/proto.rs` defines only
-    // the validated Bidi and ErrorDetails wire subsets; agent_v1.proto remains fully generated.
     println!("cargo:rerun-if-changed={}", aiserver_proto.display());
 }

@@ -1201,6 +1201,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cursor-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protoc-bin-vendored",
+]
+
+[[package]]
 name = "cursor-server"
 version = "0.1.0"
 dependencies = [
@@ -1210,6 +1220,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "cursor-proto",
  "dirs 6.0.0",
  "dom_smoothie",
  "encoding_rs",
@@ -1224,9 +1235,7 @@ dependencies = [
  "parking_lot",
  "pem",
  "prost",
- "prost-build",
  "prost-types",
- "protoc-bin-vendored",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -5655,16 +5664,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "semble-benchmark"
-version = "0.1.0"
-dependencies = [
- "semble-core",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "semble-core"
 version = "0.1.0"
 dependencies = [
@@ -5682,7 +5681,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror 2.0.20",
  "tokenizers",
  "tree-sitter",

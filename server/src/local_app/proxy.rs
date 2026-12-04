@@ -178,53 +178,9 @@ pub fn is_cursor_host(host: &str) -> bool {
     host.ends_with(".cursor.sh")
 }
 
-fn is_local_token_only_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/aiserver.v1.AiService/AvailableDocs"
-            | "/aiserver.v1.DashboardService/GetEffectiveUserPlugins"
-            | "/aiserver.v1.DashboardService/GetUserPrivacyMode"
-            | "/agent.v1.AgentService/UpdateConversationMetadata"
-    )
-}
-
-fn is_local_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/agent.v1.AgentService/RunSSE"
-            | "/aiserver.v1.BidiService/BidiAppend"
-            | "/aiserver.v1.AiService/GetServerConfig"
-            | "/aiserver.v1.ServerConfigService/GetServerConfig"
-            | "/aiserver.v1.AiService/AvailableModels"
-            | "/agent.v1.AgentService/GetUsableModels"
-            | "/aiserver.v1.AiService/GetUsableModels"
-            | "/agent.v1.AgentService/GetDefaultModelForCli"
-            | "/aiserver.v1.AiService/GetDefaultModelForCli"
-            | "/aiserver.v1.AiService/GetDefaultModel"
-            | "/aiserver.v1.AiService/GetDefaultModelNudgeData"
-            | "/agent.v1.AgentService/GetNewChatNudgeParameterizedModelPicker"
-            | "/aiserver.v1.AuthService/GetEmail"
-            | "/aiserver.v1.AuthService/GetUserMeta"
-            | "/aiserver.v1.DashboardService/GetMe"
-            | "/aiserver.v1.DashboardService/GetTeams"
-            | "/aiserver.v1.DashboardService/GetUserProfile"
-            | "/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
-            | "/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants"
-            | "/aiserver.v1.AiService/KnowledgeBaseAdd"
-            | "/aiserver.v1.AiService/KnowledgeBaseList"
-            | "/aiserver.v1.AiService/KnowledgeBaseUpdate"
-            | "/aiserver.v1.AiService/KnowledgeBaseRemove"
-            | "/aiserver.v1.AiService/WriteGitCommitMessage"
-            | "/aiserver.v1.NetworkService/IsConnected"
-            | "/aiserver.v1.AnalyticsService/BootstrapStatsig"
-            | "/auth/full_stripe_profile"
-            | "/auth/stripe_profile"
-    )
-}
-
 fn should_route_locally(path: &str, tab_mode: TabMode, is_local_token: bool) -> bool {
-    is_local_path(path)
-        || (is_local_token && is_local_token_only_path(path))
+    crate::api::cursor::routes::is_local_path(path)
+        || (is_local_token && crate::api::cursor::routes::is_local_token_only_path(path))
         || (is_tab_path(path) && tab_mode != TabMode::Direct)
 }
 

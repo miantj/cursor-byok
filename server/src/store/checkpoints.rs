@@ -25,9 +25,13 @@ impl Store {
         &self,
         checkpoint_id: CheckpointId,
     ) -> Result<Vec<CanonicalMessage>> {
+        if let Some(cached) = self.checkpoint_cache.get(checkpoint_id) {
+            return Ok(cached);
+        }
         let mut tx = self.pool.begin().await?;
         let messages = Self::load_checkpoint_messages_tx(&mut tx, checkpoint_id.0).await?;
         tx.commit().await?;
+        self.checkpoint_cache.put(checkpoint_id, messages.clone());
         Ok(messages)
     }
 
@@ -95,7 +99,9 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?
         {
-            return Ok(CheckpointId(existing));
+            let checkpoint = CheckpointId(existing);
+            self.checkpoint_cache.put(checkpoint, messages.to_vec());
+            return Ok(checkpoint);
         }
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -129,6 +135,7 @@ impl Store {
         let checkpoint =
             Self::insert_checkpoint_tx(&mut tx, conversation_id, parent, additions, digest).await?;
         tx.commit().await?;
+        self.checkpoint_cache.put(checkpoint, messages.to_vec());
         Ok(checkpoint)
     }
 
@@ -157,6 +164,7 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
+        self.checkpoint_cache.put(checkpoint, full);
         Ok(checkpoint)
     }
 
@@ -210,6 +218,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.checkpoint_cache.put(checkpoint, messages.to_vec());
         Ok(checkpoint)
     }
 
@@ -220,8 +229,8 @@ impl Store {
         expected: CheckpointId,
         message: &CanonicalMessage,
     ) -> Result<(CheckpointId, bool)> {
-        let existing = self.load_checkpoint_messages(expected).await?;
-        if let Some(existing) = existing.iter().find(|existing| {
+        let mut full = self.load_checkpoint_messages(expected).await?;
+        if let Some(existing) = full.iter().find(|existing| {
             existing.message_id == message.message_id
                 || message.runtime_event_id.is_some()
                     && existing.runtime_event_id == message.runtime_event_id
@@ -235,16 +244,22 @@ impl Store {
                 )))
             };
         }
-        Ok((
-            self.append_checkpoint(
-                conversation_id,
-                run_id,
-                expected,
-                std::slice::from_ref(message),
-            )
-            .await?,
-            true,
-        ))
+        full.push(message.clone());
+        let digest = message_digest(&full)?;
+        let _write = self.writes.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let checkpoint = Self::append_checkpoint_with_digest_tx(
+            &mut tx,
+            conversation_id,
+            run_id,
+            expected,
+            std::slice::from_ref(message),
+            digest,
+        )
+        .await?;
+        tx.commit().await?;
+        self.checkpoint_cache.put(checkpoint, full);
+        Ok((checkpoint, true))
     }
 
     pub(crate) async fn append_checkpoint_tx(

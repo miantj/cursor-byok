@@ -1,8 +1,7 @@
-import type { EChartsCoreOption } from "echarts/core";
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { TokenUsageGranularity } from "../../../shared/api";
+import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
 import { formatCompactInteger } from "../../../shared/utils/numberFormat";
-import { EChart } from "./EChart";
 import styles from "./DailyTokenUsageChart.module.scss";
 
 export type DailyTokenUsage = {
@@ -13,29 +12,19 @@ export type DailyTokenUsage = {
   outputTokens: number;
 };
 
-type TooltipItem = {
-  dataIndex: number;
-};
-
 const seriesColors = {
   input: "#0091ff",
   cacheRead: "#40c463",
   cacheWrite: "#3A62BA",
   output: "#E7B40B",
 } as const;
-const levelLineColor = "#E7B40B";
-const emptyBarColor = "rgba(139, 148, 158, 0.20)";
-const EMPTY_BAR_RATIO = 1;
-const DATA_HEIGHT_RATIO = 1;
-
-const seriesFocus = {
-  emphasis: { focus: "series" },
-  blur: { itemStyle: { opacity: 0.2 } },
-} as const;
-
-function colorMark(color: string): string {
-  return `<span style="display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background-color:${color};vertical-align:middle"></span>`;
-}
+const LEVEL_LINE_COLOR = "#E7B40B";
+const EMPTY_BAR_COLOR = "rgba(139, 148, 158, 0.20)";
+const CHART_HEIGHT = 200;
+const TOP_PADDING = 8;
+const AXIS_HEIGHT = 26;
+const PLOT_HEIGHT = CHART_HEIGHT - TOP_PADDING - AXIS_HEIGHT;
+const MAX_BAR_WIDTH = 18;
 
 function formatDay(value: Date) {
   return `${value.getUTCMonth() + 1}/${value.getUTCDate()}`;
@@ -73,132 +62,173 @@ export function DailyTokenUsageChart({
   data: DailyTokenUsage[];
   granularity: TokenUsageGranularity;
 }) {
-  const [hovered, setHovered] = useState(false);
-  const maximumTotal = data.reduce((maximum, day) => Math.max(maximum, totalTokens(day)), 0);
-  const axisMaximum = Math.max(1, maximumTotal / DATA_HEIGHT_RATIO);
-  const emptyBarHeight = axisMaximum * EMPTY_BAR_RATIO;
-  const nonZeroTotals = data.map(totalTokens).filter((total) => total !== 0);
-  const averageLevel = nonZeroTotals.length === 0
-    ? 0
-    : nonZeroTotals.reduce((sum, total) => sum + total, 0) / nonZeroTotals.length;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const { show: showTooltip, hide: hideTooltip } = useTooltip();
+  const hideTooltipRef = useRef(hideTooltip);
+  hideTooltipRef.current = hideTooltip;
 
-  const option = useMemo<EChartsCoreOption>(() => ({
-    animationDuration: 450,
-    animationEasing: "cubicOut",
-    grid: { top: 8, right: 0, bottom: 0, left: 0 },
-    tooltip: {
-      trigger: "axis",
-      confine: true,
-      backgroundColor: "var(--vscode-editorHoverWidget-background)",
-      borderColor: "var(--vscode-editorHoverWidget-border)",
-      textStyle: { color: "var(--vscode-foreground)", fontFamily: "Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif" },
-      extraCssText: "border-radius: 8px; box-shadow: 0 12px 32px rgb(0 0 0 / 30%); font-size: var(--daily-token-tooltip-font-size); line-height: 1.5;",
-      axisPointer: {
-        type: "shadow",
-        shadowStyle: { color: "rgba(139, 148, 158, 0.14)" },
-      },
-      formatter: (params: unknown) => {
-        const first = (params as TooltipItem[])[0];
-        const day = data[first.dataIndex];
-        return [
-          formatTooltipTime(day.bucketStartMs, granularity),
-          `${t("总请求")}：${formatCompactInteger(totalTokens(day))}`,
-          `${colorMark(seriesColors.input)}${t("输入（非缓存）")}：${formatCompactInteger(day.inputTokens)}`,
-          `${colorMark(seriesColors.cacheRead)}${t("缓存输入")}：${formatCompactInteger(day.cacheReadTokens)}`,
-          `${colorMark(seriesColors.cacheWrite)}${t("缓存写入")}：${formatCompactInteger(day.cacheWriteTokens)}`,
-          `${colorMark(seriesColors.output)}${t("模型输出")}：${formatCompactInteger(day.outputTokens)}`,
-        ].join("<br/>");
-      },
-    },
-    xAxis: {
-      type: "category",
-      data: data.map(({ bucketStartMs }) => bucketStartMs),
-      axisTick: { show: false },
-      axisLine: { lineStyle: { color: "rgba(139, 148, 158, 0.32)" } },
-      axisLabel: {
-        interval: "auto",
-        hideOverlap: true,
-        formatter: (_value: string, index: number) => formatAxisLabel(data[index].bucketStartMs, granularity),
-        color: "#8c8c8c",
-        fontFamily: "HFKos",
-        margin: 14,
-      },
-    },
-    yAxis: {
-      type: "value",
-      show: false,
-      min: 0,
-      max: axisMaximum,
-    },
-    series: [
-      {
-        name: t("无用量"),
-        type: "bar",
-        stack: "empty-placeholder",
-        data: data.map((day) => totalTokens(day) === 0 ? emptyBarHeight : 0),
-        barMaxWidth: 18,
-        silent: true,
-        z: 0,
-        itemStyle: { color: emptyBarColor, borderRadius: [2, 2, 0, 0] },
-        emphasis: { disabled: true },
-      },
-      {
-        name: t("输入（非缓存）"),
-        type: "bar",
-        stack: "tokens",
-        data: data.map(({ inputTokens }) => inputTokens),
-        barMaxWidth: 18,
-        itemStyle: { color: seriesColors.input },
-        ...seriesFocus,
-      },
-      {
-        name: t("缓存输入"),
-        type: "bar",
-        stack: "tokens",
-        data: data.map(({ cacheReadTokens }) => cacheReadTokens),
-        barMaxWidth: 18,
-        itemStyle: { color: seriesColors.cacheRead },
-        ...seriesFocus,
-      },
-      {
-        name: t("缓存写入"),
-        type: "bar",
-        stack: "tokens",
-        data: data.map(({ cacheWriteTokens }) => cacheWriteTokens),
-        barMaxWidth: 18,
-        itemStyle: { color: seriesColors.cacheWrite },
-        ...seriesFocus,
-      },
-      {
-        name: t("模型输出"),
-        type: "bar",
-        stack: "tokens",
-        data: data.map(({ outputTokens }) => outputTokens),
-        barMaxWidth: 18,
-        barGap: "-100%",
-        itemStyle: { color: seriesColors.output, borderRadius: [2, 2, 0, 0] },
-        markLine: {
-          silent: true,
-          symbol: "none",
-          lineStyle: { color: levelLineColor, opacity: hovered ? 1 : 0, type: "dashed", width: 2 },
-          label: {
-            show: hovered,
-            position: "insideStartTop",
-            formatter: t("平均"),
-            color: levelLineColor,
-            distance: 8,
-          },
-          data: [{ yAxis: averageLevel }],
-        },
-        ...seriesFocus,
-      },
-    ],
-  }), [averageLevel, axisMaximum, data, emptyBarHeight, granularity, hovered]);
+  useLayoutEffect(() => {
+    const node = containerRef.current;
+    if (!node) return;
+    const updateWidth = () => setWidth(Math.floor(node.clientWidth));
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      hideTooltipRef.current();
+    };
+  }, []);
 
-  return <EChart
-    option={option}
-    className={styles.root}
-    onMouseEnter={() => setHovered(true)}
-    onMouseLeave={() => setHovered(false)}
-  />;
+  useEffect(() => () => hideTooltipRef.current(), []);
+
+  const { axisMaximum, averageLevel } = useMemo(() => {
+    const maximum = data.reduce((max, day) => Math.max(max, totalTokens(day)), 0);
+    const nonZero = data.map(totalTokens).filter((total) => total !== 0);
+    const avg = nonZero.length === 0 ? 0 : nonZero.reduce((sum, total) => sum + total, 0) / nonZero.length;
+    return { axisMaximum: Math.max(1, maximum), averageLevel: avg };
+  }, [data]);
+
+  const count = data.length;
+  const slotWidth = count > 0 && width > 0 ? width / count : 0;
+  const barWidth = Math.max(2, Math.min(MAX_BAR_WIDTH, slotWidth * 0.65));
+  const avgY = TOP_PADDING + PLOT_HEIGHT - (averageLevel / axisMaximum) * PLOT_HEIGHT;
+
+  const visibleLabels = useMemo(() => {
+    if (count === 0 || slotWidth <= 0) return new Set<number>();
+    const minSpacing = 42;
+    const step = Math.max(1, Math.ceil(minSpacing / slotWidth));
+    const indices = new Set<number>();
+    for (let index = 0; index < count; index += step) indices.add(index);
+    return indices;
+  }, [count, slotWidth]);
+
+  const showBucketTooltip = (index: number, element: Element) => {
+    const day = data[index];
+    if (!day) return;
+    const anchor: TooltipAnchor = {
+      contextElement: element,
+      getBoundingClientRect: () => element.getBoundingClientRect(),
+    };
+    showTooltip(anchor, undefined, <div className={styles.tooltip}>
+      <strong>{formatTooltipTime(day.bucketStartMs, granularity)}</strong>
+      <span>{t("总请求")}：{formatCompactInteger(totalTokens(day))}</span>
+      <span><i className={styles.dot} style={{ backgroundColor: seriesColors.input }} />{t("输入（非缓存）")}：{formatCompactInteger(day.inputTokens)}</span>
+      <span><i className={styles.dot} style={{ backgroundColor: seriesColors.cacheRead }} />{t("缓存输入")}：{formatCompactInteger(day.cacheReadTokens)}</span>
+      <span><i className={styles.dot} style={{ backgroundColor: seriesColors.cacheWrite }} />{t("缓存写入")}：{formatCompactInteger(day.cacheWriteTokens)}</span>
+      <span><i className={styles.dot} style={{ backgroundColor: seriesColors.output }} />{t("模型输出")}：{formatCompactInteger(day.outputTokens)}</span>
+    </div>);
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className={styles.root}
+      onMouseLeave={() => {
+        setHoveredIndex(null);
+        hideTooltip();
+      }}
+    >
+      {width > 0 && count > 0 ? (
+        <svg className={styles.svg} width={width} height={CHART_HEIGHT} viewBox={`0 0 ${width} ${CHART_HEIGHT}`}>
+          <line
+            x1={0}
+            y1={TOP_PADDING + PLOT_HEIGHT}
+            x2={width}
+            y2={TOP_PADDING + PLOT_HEIGHT}
+            stroke="rgba(139, 148, 158, 0.32)"
+            strokeWidth={1}
+          />
+          {data.map((day, index) => {
+            const total = totalTokens(day);
+            const slotX = index * slotWidth;
+            const barX = slotX + (slotWidth - barWidth) / 2;
+            const baseY = TOP_PADDING + PLOT_HEIGHT;
+            const isHovered = hoveredIndex === index;
+            const segments = [
+              { key: "input", value: day.inputTokens, color: seriesColors.input },
+              { key: "cacheRead", value: day.cacheReadTokens, color: seriesColors.cacheRead },
+              { key: "cacheWrite", value: day.cacheWriteTokens, color: seriesColors.cacheWrite },
+              { key: "output", value: day.outputTokens, color: seriesColors.output },
+            ];
+            let cursorY = baseY;
+            return (
+              <g
+                key={day.bucketStartMs}
+                onMouseEnter={(event) => {
+                  setHoveredIndex(index);
+                  showBucketTooltip(index, event.currentTarget);
+                }}
+              >
+                <rect
+                  x={slotX}
+                  y={TOP_PADDING}
+                  width={slotWidth}
+                  height={PLOT_HEIGHT}
+                  fill={isHovered ? "rgba(139, 148, 158, 0.14)" : "transparent"}
+                />
+                {total === 0 ? (
+                  <rect
+                    x={barX}
+                    y={TOP_PADDING}
+                    width={barWidth}
+                    height={PLOT_HEIGHT}
+                    rx={2}
+                    fill={EMPTY_BAR_COLOR}
+                  />
+                ) : (
+                  segments.map((segment) => {
+                    if (segment.value <= 0) return null;
+                    const rawHeight = Math.max(1, (segment.value / axisMaximum) * PLOT_HEIGHT);
+                    const prevY = cursorY;
+                    cursorY = Math.max(TOP_PADDING, cursorY - rawHeight);
+                    const drawHeight = Math.max(0, prevY - cursorY);
+                    if (drawHeight <= 0) return null;
+                    return (
+                      <rect
+                        key={segment.key}
+                        x={barX}
+                        y={cursorY}
+                        width={barWidth}
+                        height={drawHeight}
+                        fill={segment.color}
+                      />
+                    );
+                  })
+                )}
+                {visibleLabels.has(index) ? (
+                  <text
+                    x={slotX + slotWidth / 2}
+                    y={TOP_PADDING + PLOT_HEIGHT + 16}
+                    textAnchor="middle"
+                    className={styles.axisLabel}
+                  >
+                    {formatAxisLabel(day.bucketStartMs, granularity)}
+                  </text>
+                ) : null}
+              </g>
+            );
+          })}
+          {hoveredIndex !== null && averageLevel > 0 ? (
+            <g pointerEvents="none">
+              <line
+                x1={0}
+                y1={avgY}
+                x2={width}
+                y2={avgY}
+                stroke={LEVEL_LINE_COLOR}
+                strokeWidth={2}
+                strokeDasharray="4 4"
+              />
+              <text x={8} y={Math.max(TOP_PADDING + 12, avgY - 6)} className={styles.avgLabel}>
+                {t("平均")}
+              </text>
+            </g>
+          ) : null}
+        </svg>
+      ) : null}
+    </div>
+  );
 }

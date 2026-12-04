@@ -4,10 +4,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
-use super::Store;
+use super::{now_ms, Store};
 
 #[cfg(test)]
 mod tests;
+
+const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrunedStorageStats {
+    pub deleted_requests: u64,
+    pub deleted_response_chunks: u64,
+    pub deleted_traces: u64,
+    pub deleted_blobs: u64,
+}
+
+impl PrunedStorageStats {
+    pub fn total_deleted(self) -> u64 {
+        self.deleted_requests
+            + self.deleted_response_chunks
+            + self.deleted_traces
+            + self.deleted_blobs
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct StatisticsStorage {
@@ -59,7 +78,7 @@ impl Store {
     ) -> Result<StatisticsStorage> {
         // Conversation and trace writes resume only after deletion and compaction both finish.
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         match scope {
             StatisticsStorageScope::Details => {
                 Self::clear_detail_storage_tx(&mut transaction).await?;
@@ -110,6 +129,100 @@ impl Store {
             .execute(&mut **transaction)
             .await?;
         Self::clear_trace_artifacts_tx(transaction).await
+    }
+
+    /// Removes disposable heavy payloads older than `retention_days` while
+    /// preserving all `llm_calls` summary rows (tokens, cost, latency) and
+    /// active conversation checkpoints.
+    pub async fn prune_expired_details(&self, retention_days: u64) -> Result<PrunedStorageStats> {
+        let retention_ms = i64::try_from(retention_days)
+            .unwrap_or(7)
+            .saturating_mul(MILLIS_PER_DAY);
+        let cutoff_ms = now_ms().saturating_sub(retention_ms);
+        let stats = {
+            let _write = self.writes.lock().await;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let deleted_requests = sqlx::query(
+                "DELETE FROM llm_call_requests
+                 WHERE call_id IN (SELECT call_id FROM llm_calls WHERE created_at_ms < ?)",
+            )
+            .bind(cutoff_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            let deleted_response_chunks = sqlx::query(
+                "DELETE FROM llm_call_response_chunks
+                 WHERE call_id IN (SELECT call_id FROM llm_calls WHERE created_at_ms < ?)",
+            )
+            .bind(cutoff_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            sqlx::query(
+                "CREATE TEMP TABLE IF NOT EXISTS prune_expired_blob_ids(
+                    blob_id BLOB PRIMARY KEY
+                 )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM prune_expired_blob_ids")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT OR IGNORE INTO prune_expired_blob_ids(blob_id)
+                 SELECT a.blob_id
+                 FROM cursor_run_trace_artifacts a
+                 INNER JOIN cursor_run_traces t ON t.request_id = a.request_id
+                 WHERE t.received_at_ms < ?",
+            )
+            .bind(cutoff_ms)
+            .execute(&mut *tx)
+            .await?;
+            let deleted_traces =
+                sqlx::query("DELETE FROM cursor_run_traces WHERE received_at_ms < ?")
+                    .bind(cutoff_ms)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            let deleted_blobs = sqlx::query(
+                "DELETE FROM blobs
+                 WHERE blob_id IN (SELECT blob_id FROM prune_expired_blob_ids)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM cursor_run_trace_artifacts a WHERE a.blob_id = blobs.blob_id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM blob_edges e
+                       WHERE e.parent_blob_id = blobs.blob_id OR e.child_blob_id = blobs.blob_id
+                   )",
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            sqlx::query("DROP TABLE prune_expired_blob_ids")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            PrunedStorageStats {
+                deleted_requests,
+                deleted_response_chunks,
+                deleted_traces,
+                deleted_blobs,
+            }
+        };
+        if stats.total_deleted() > 0 {
+            let _ = sqlx::query("PRAGMA main.wal_checkpoint(PASSIVE)")
+                .execute(&self.pool)
+                .await;
+            tracing::info!(
+                retention_days,
+                deleted_requests = stats.deleted_requests,
+                deleted_response_chunks = stats.deleted_response_chunks,
+                deleted_traces = stats.deleted_traces,
+                deleted_blobs = stats.deleted_blobs,
+                "pruned expired SQLite detail payloads"
+            );
+        }
+        Ok(stats)
     }
 
     async fn clear_trace_artifacts_tx(

@@ -461,8 +461,10 @@ async fn local_or_forward(
     proxy::forward(Extension(upstream), request).await
 }
 
+const MAX_UNARY_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 async fn consume_body(request: Request<Body>) -> Result<()> {
-    to_bytes(request.into_body(), usize::MAX)
+    to_bytes(request.into_body(), MAX_UNARY_BODY_BYTES)
         .await
         .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
     Ok(())
