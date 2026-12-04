@@ -41,16 +41,22 @@ export function SettingsPage() {
   const [editingTab, setEditingTab] = useState(false);
   const [savingTab, setSavingTab] = useState(false);
   useEffect(() => {
-    const report = (cause: unknown) => message(cause instanceof Error ? cause.message : String(cause));
-    void api.statisticsStorage().then(setStorage).catch(report);
+    let active = true;
+    const report = (cause: unknown) => {
+      if (active) message(cause instanceof Error ? cause.message : String(cause));
+    };
+    void api.statisticsStorage().then((next) => { if (active) setStorage(next); }).catch(report);
     void api.proxySettings().then((next) => {
+      if (!active) return;
       setOutboundProxy(next);
       setProxyDraft({ mode: next.mode, address: next.address, auth_enabled: next.auth_enabled, username: next.username, password: "" });
     }).catch(report);
     void api.tabSettings().then((next) => {
+      if (!active) return;
       setTabSettings(next);
       setTabDraft(next);
     }).catch(report);
+    return () => { active = false; };
   }, [message]);
   useEffect(() => {
     setProxyPort(String(ports.proxy_port));
@@ -58,7 +64,11 @@ export function SettingsPage() {
   }, [ports.proxy_port, ports.service_port]);
 
   const parsePort = (value: string, label: string) => {
-    const port = Number(value);
+    const trimmed = value.trim();
+    if (!trimmed) {
+      throw new Error(`${label}${t("必须是 0–65535 之间的整数")}`);
+    }
+    const port = Number(trimmed);
     if (!Number.isInteger(port) || port < 0 || port > 65_535) {
       throw new Error(`${label}${t("必须是 0–65535 之间的整数")}`);
     }

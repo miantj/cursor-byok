@@ -62,7 +62,7 @@ impl Store {
         }
         let now = now_ms();
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for (hash, input) in &normalized {
             insert_model_with_conflict(&mut transaction, hash, input, now, false).await?;
         }
@@ -90,7 +90,7 @@ impl Store {
         }
         let now = now_ms();
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut inserted = 0;
         for (hash, input) in &normalized {
             inserted += usize::from(
@@ -110,13 +110,7 @@ impl Store {
         let next_hash = model_hash(&input)?;
         let now = now_ms();
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
-        if next_hash != current_hash {
-            sqlx::query("UPDATE llm_calls SET model_hash = NULL WHERE model_hash = ?")
-                .bind(current_hash)
-                .execute(&mut *transaction)
-                .await?;
-        }
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             r#"UPDATE model_configs SET
                 model_hash = ?, sort_order = ?, display_name = ?, group_name = ?, model_type = ?, base_url = ?,
@@ -168,11 +162,7 @@ impl Store {
 
     pub async fn delete_model(&self, hash: &str) -> Result<()> {
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("UPDATE llm_calls SET model_hash = NULL WHERE model_hash = ?")
-            .bind(hash)
-            .execute(&mut *transaction)
-            .await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("DELETE FROM model_configs WHERE model_hash = ?")
             .bind(hash)
             .execute(&mut *transaction)
@@ -185,27 +175,29 @@ impl Store {
     }
 
     pub async fn reorder_models(&self, model_hashes: &[String]) -> Result<Vec<ModelConfig>> {
-        let current = self.models().await?;
-        let current_hashes = current
-            .iter()
-            .map(|model| model.model_hash.as_str())
-            .collect::<HashSet<_>>();
+        let now = now_ms();
+        let _write = self.writes.lock().await;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current_hashes =
+            sqlx::query_scalar::<_, String>("SELECT model_hash FROM model_configs")
+                .fetch_all(&mut *transaction)
+                .await?
+                .into_iter()
+                .collect::<HashSet<_>>();
         let requested_hashes = model_hashes
             .iter()
             .map(String::as_str)
             .collect::<HashSet<_>>();
-        if model_hashes.len() != current.len()
-            || requested_hashes.len() != current.len()
-            || requested_hashes != current_hashes
+        if model_hashes.len() != current_hashes.len()
+            || requested_hashes.len() != current_hashes.len()
+            || !requested_hashes
+                .iter()
+                .all(|hash| current_hashes.contains(*hash))
         {
             return Err(Error::Config(
                 "model configuration changed; refresh and try sorting again".into(),
             ));
         }
-
-        let now = now_ms();
-        let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
         for (index, hash) in model_hashes.iter().enumerate() {
             sqlx::query(
                 "UPDATE model_configs SET sort_order = ?, updated_at_ms = ? WHERE model_hash = ?",

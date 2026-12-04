@@ -110,6 +110,7 @@ pub async fn client(store: &Store) -> Result<reqwest::Client> {
     Ok(client_builder(store).await?.build()?)
 }
 
+#[cfg(feature = "semble-search")]
 pub async fn blocking_client_builder(store: &Store) -> Result<reqwest::blocking::ClientBuilder> {
     let settings = store.proxy_settings_secret().await?;
     let mut builder = reqwest::blocking::Client::builder().use_native_tls();

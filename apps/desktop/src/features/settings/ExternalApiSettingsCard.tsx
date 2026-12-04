@@ -14,10 +14,15 @@ export function ExternalApiSettingsCard({ servicePort }: { servicePort: number }
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    let active = true;
     void api.externalApiSettings().then((settings) => {
+      if (!active) return;
       setSaved(settings);
       setDraft(settings);
-    }).catch((cause: unknown) => message(cause instanceof Error ? cause.message : String(cause)));
+    }).catch((cause: unknown) => {
+      if (active) message(cause instanceof Error ? cause.message : String(cause));
+    });
+    return () => { active = false; };
   }, [message]);
 
   const save = async () => {

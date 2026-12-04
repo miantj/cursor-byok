@@ -337,7 +337,6 @@ async fn resume_context_is_projected_and_unchanged_context_is_not_repeated() {
             } else {
                 pb::conversation_action::Action::ResumeAction(pb::ResumeAction {
                     request_context: Some(rules(rule)),
-                    ..Default::default()
                 })
             }),
             ..Default::default()

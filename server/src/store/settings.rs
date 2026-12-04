@@ -301,7 +301,6 @@ impl Store {
     }
 
     pub async fn set_proxy_settings(&self, input: ProxySettingsInput) -> Result<ProxySettings> {
-        let existing = self.proxy_settings_secret().await?;
         let address = input.address.trim().to_owned();
         if input.mode.is_custom() {
             let parsed = url::Url::parse(&address)
@@ -313,6 +312,8 @@ impl Store {
             }
             reqwest::Proxy::all(&address)?;
         }
+        let _write = self.writes.lock().await;
+        let existing = self.proxy_settings_secret().await?;
         let password = if input.auth_enabled {
             input
                 .password
@@ -329,14 +330,19 @@ impl Store {
             password,
         };
         let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
         sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
             .bind(PROXY_SETTINGS_KEY)
             .bind(value_json)
             .bind(now_ms())
             .execute(&self.pool)
             .await?;
-        self.proxy_settings().await
+        Ok(ProxySettings {
+            mode: settings.mode,
+            address: settings.address,
+            auth_enabled: settings.auth_enabled,
+            username: settings.username,
+            has_password: !settings.password.is_empty(),
+        })
     }
 
     pub async fn tab_settings(&self) -> Result<TabSettings> {
@@ -395,8 +401,12 @@ impl Store {
     }
 
     pub async fn set_port_settings(&self, settings: PortSettings) -> Result<()> {
-        let value_json = serde_json::to_string(&settings)?;
         let _write = self.writes.lock().await;
+        self.write_port_settings(&settings).await
+    }
+
+    async fn write_port_settings(&self, settings: &PortSettings) -> Result<()> {
+        let value_json = serde_json::to_string(settings)?;
         sqlx::query(
             "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
         )
@@ -409,15 +419,17 @@ impl Store {
     }
 
     pub async fn set_service_port(&self, port: u16) -> Result<()> {
+        let _write = self.writes.lock().await;
         let mut settings = self.port_settings().await?;
         settings.service_port = port;
-        self.set_port_settings(settings).await
+        self.write_port_settings(&settings).await
     }
 
     pub async fn set_proxy_port(&self, port: u16) -> Result<()> {
+        let _write = self.writes.lock().await;
         let mut settings = self.port_settings().await?;
         settings.proxy_port = port;
-        self.set_port_settings(settings).await
+        self.write_port_settings(&settings).await
     }
 
     pub async fn desktop_settings(&self) -> Result<DesktopSettings> {

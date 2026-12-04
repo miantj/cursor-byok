@@ -79,6 +79,7 @@ struct Inner {
     store: Store,
     ca: CaManager,
     ca_initialization: Mutex<()>,
+    lifecycle: Mutex<()>,
     backend_addr: RwLock<Option<SocketAddr>>,
     tab_mode: Arc<RwLock<TabMode>>,
     proxy: Mutex<ProxyRuntime>,
@@ -91,6 +92,7 @@ impl CursorHarness {
                 store,
                 ca: CaManager::managed()?,
                 ca_initialization: Mutex::new(()),
+                lifecycle: Mutex::new(()),
                 backend_addr: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
                 proxy: Mutex::new(ProxyRuntime::default()),
@@ -113,11 +115,23 @@ impl CursorHarness {
         settings::clear_stale_managed_settings()
     }
 
+    async fn ca_state(&self) -> Result<CaState> {
+        let manager = self.inner.ca.clone();
+        tokio::task::spawn_blocking(move || manager.state())
+            .await
+            .map_err(|error| Error::Store(format!("CA state check task failed: {error}")))?
+    }
+
     pub async fn status(&self) -> Result<CursorHarnessStatus> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        self.status_locked().await
+    }
+
+    async fn status_locked(&self) -> Result<CursorHarnessStatus> {
         let models = self.inner.store.models().await?;
         let configured_models = models.len();
         let enabled_models = configured_models;
-        let ca = self.inner.ca.state()?;
+        let ca = self.ca_state().await?;
         if self.inner.store.cursor_takeover_enabled().await?
             && matches!(ca, CaState::Ready)
             && self.inner.backend_addr.read().is_some()
@@ -158,14 +172,15 @@ impl CursorHarness {
     }
 
     pub async fn set_enabled(&self, enabled: bool) -> Result<CursorHarnessStatus> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
         if enabled {
-            self.inner.store.set_cursor_takeover_enabled(true).await?;
             self.enable().await?;
+            self.inner.store.set_cursor_takeover_enabled(true).await?;
         } else {
             self.inner.store.set_cursor_takeover_enabled(false).await?;
             self.disable().await?;
         }
-        self.status().await
+        self.status_locked().await
     }
 
     pub async fn set_tab_settings(&self, settings: TabSettings) -> Result<TabSettings> {
@@ -175,7 +190,7 @@ impl CursorHarness {
     }
 
     async fn enable(&self) -> Result<()> {
-        if !matches!(self.inner.ca.state()?, CaState::Ready) {
+        if !matches!(self.ca_state().await?, CaState::Ready) {
             return Err(Error::Config(
                 "initialize and trust the CA before enabling Cursor".into(),
             ));

@@ -164,7 +164,7 @@ impl BlobSynchronizer {
                 result: sender,
             },
         );
-        self.inner.handle.emit(&pb::AgentServerMessage {
+        if let Err(error) = self.inner.handle.emit(&pb::AgentServerMessage {
             ttft_breakdown: None,
             message: Some(pb::agent_server_message::Message::KvServerMessage(
                 pb::KvServerMessage {
@@ -177,7 +177,10 @@ impl BlobSynchronizer {
                     )),
                 },
             )),
-        })?;
+        }) {
+            self.inner.get_requests.lock().await.remove(&id);
+            return Err(error);
+        }
         let cancellation = self.inner.handle.disconnect_token();
         let result = tokio::select! {
             result = receiver => result.map_err(|_| Error::Protocol("KV GET response channel closed".into()))?,

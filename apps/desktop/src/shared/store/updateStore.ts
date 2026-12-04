@@ -42,10 +42,15 @@ export const updateStore = {
 
   async check(): Promise<string | null> {
     if (!hasNativeAppLifecycle()) return null;
+    if (snapshot.installing) return snapshot.availableVersion;
     if (pendingCheck) return pendingCheck;
     update({ checking: true });
     pendingCheck = (async () => {
       const next = await checkForUpdate();
+      if (snapshot.installing) {
+        if (next && next !== availableUpdate) await next.close();
+        return snapshot.availableVersion;
+      }
       await replaceAvailableUpdate(next);
       return next?.version ?? null;
     })();
@@ -59,7 +64,7 @@ export const updateStore = {
 
   async install(): Promise<void> {
     const current = availableUpdate;
-    if (!current) return;
+    if (!current || snapshot.installing) return;
     update({ installing: true });
     try {
       await installUpdate(current);

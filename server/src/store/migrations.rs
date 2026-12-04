@@ -92,13 +92,11 @@ fn select_migrator(applied: &[AppliedMigration]) -> (Migrator, MigrationLineEndi
 }
 
 pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
-    tracing::info!("running database migrations with diagnostics");
-    log_database_files(database_path);
-    log_sqlite_state(pool).await?;
-
+    let started = Instant::now();
+    tracing::debug!("running database migrations with diagnostics");
     let applied = load_applied_migrations(pool).await?;
     let (migrator, line_endings) = select_migrator(&applied);
-    tracing::info!(
+    tracing::debug!(
         line_endings = line_endings.label(),
         "selected database migration line endings"
     );
@@ -120,12 +118,12 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
         .map(|migration| format!("{:04} {}", migration.version, migration.description))
         .collect::<Vec<_>>();
 
-    tracing::info!(known = ?known, "embedded database migrations");
+    tracing::debug!(known = ?known, "embedded database migrations");
     if applied.is_empty() {
-        tracing::info!("no applied database migrations were found");
+        tracing::debug!("no applied database migrations were found");
     } else {
         for migration in &applied {
-            tracing::info!(
+            tracing::debug!(
                 version = migration.version,
                 description = %migration.description,
                 success = migration.success,
@@ -135,7 +133,11 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
             );
         }
     }
-    tracing::info!(pending = ?pending, pending_count = pending.len(), "pending database migrations");
+    if !pending.is_empty() {
+        log_database_files(database_path);
+        log_sqlite_state(pool).await?;
+        tracing::info!(pending = ?pending, pending_count = pending.len(), "pending database migrations");
+    }
 
     let invalid_history = applied.iter().any(|applied| {
         let Some(known) = migrator
@@ -173,7 +175,12 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
     }
 
     run_stage("final migration history validation", migrator.run(pool)).await?;
-    tracing::info!("database migrations completed");
+    tracing::info!(
+        applied_count = applied.len(),
+        pending_count = pending.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "database migrations completed"
+    );
     Ok(())
 }
 

@@ -449,7 +449,7 @@ async fn cancelled_user_message_is_not_run_again_until_a_new_message() {
         .unwrap();
     let mut append_seqno = 1;
     let started = tokio::time::Instant::now();
-    while provider.requests().len() < 1 {
+    while provider.requests().is_empty() {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "provider was not called"

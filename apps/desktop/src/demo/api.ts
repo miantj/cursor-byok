@@ -6,7 +6,6 @@ import type {
   Model,
   Overview,
   OverviewTokenUsageBucket,
-  PluginRuntimeStatus,
   ProxySettings,
   StatisticsStorage,
   TabSettings,
@@ -133,16 +132,6 @@ export function installDemoApi() {
       return method === "DELETE" ? empty() : json(models[0]);
     }
     if (path === "/overview") return json(createOverview(url.searchParams));
-    if (path === "/plugins") return json([]);
-    if (path === "/plugins/runtime") return json({
-      state: "ready",
-      version: "demo",
-      target: null,
-      phase: null,
-      downloaded_bytes: 0,
-      total_bytes: null,
-      error: null,
-    } satisfies PluginRuntimeStatus);
     if (path === "/llm-calls") return json(calls);
     if (path.startsWith("/llm-calls/")) return json(createCallDetail(path.slice("/llm-calls/".length)));
     if (path === "/harness/cursor/status") return json(harnessStatus);
@@ -184,8 +173,17 @@ export function installDemoApi() {
     }
     if (path === "/settings/proxy" && method === "GET") return json(proxySettings);
     if (path === "/settings/proxy") {
-      const next = body as Partial<ProxySettings>;
-      proxySettings = { ...proxySettings, ...next, has_password: Boolean(next.has_password) };
+      const next = body as Partial<ProxySettings & { password?: string }>;
+      const hasPassword = next.auth_enabled
+        ? Boolean(next.password?.length) || proxySettings.has_password
+        : false;
+      proxySettings = {
+        mode: next.mode ?? proxySettings.mode,
+        address: next.address ?? proxySettings.address,
+        auth_enabled: next.auth_enabled ?? proxySettings.auth_enabled,
+        username: next.username ?? proxySettings.username,
+        has_password: hasPassword,
+      };
       return json(proxySettings);
     }
     if (path === "/settings/tab" && method === "GET") return json(tabSettings);
@@ -195,6 +193,24 @@ export function installDemoApi() {
     }
     if (path === "/settings/desktop" && method === "GET") return json({ silent_start: false, show_dock_icon: true });
     if (path === "/settings/desktop") return json(body);
+    if (path === "/settings/commit" && method === "GET") {
+      return json({
+        model_hash: null,
+        prompt: "",
+        default_prompt: "Generate a concise Conventional Commit message.",
+        using_default_prompt: true,
+      });
+    }
+    if (path === "/settings/commit") {
+      const next = body as { model_hash?: string | null; prompt?: string };
+      const prompt = next.prompt ?? "";
+      return json({
+        model_hash: next.model_hash ?? null,
+        prompt,
+        default_prompt: "Generate a concise Conventional Commit message.",
+        using_default_prompt: prompt.trim().length === 0,
+      });
+    }
     if (path === "/desktop/open-external-url") {
       const target = (body as { url?: string } | null)?.url;
       if (target) {
@@ -203,7 +219,6 @@ export function installDemoApi() {
       }
       return empty();
     }
-    if (path.endsWith("/dismissals")) return empty();
 
     return json({ message: `Unhandled demo endpoint: ${method} ${path}` }, 404);
   };

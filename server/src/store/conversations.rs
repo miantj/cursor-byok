@@ -20,11 +20,16 @@ impl Store {
         .bind(conversation_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|row| Conversation {
-            conversation_id: conversation_id.clone(),
-            current_checkpoint_id: CheckpointId(row.get(0)),
-            active_run_id: row.get::<Option<String>, _>(1).map(RunId),
-        }))
+        row.map(|row| -> Result<Conversation> {
+            let checkpoint_id = row.try_get::<Option<i64>, _>(0)?.unwrap_or(0);
+            let active_run_id = row.try_get::<Option<String>, _>(1)?.map(RunId);
+            Ok(Conversation {
+                conversation_id: conversation_id.clone(),
+                current_checkpoint_id: CheckpointId(checkpoint_id),
+                active_run_id,
+            })
+        })
+        .transpose()
     }
 
     pub(crate) async fn ensure_conversation_tx(

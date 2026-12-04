@@ -141,6 +141,7 @@ impl NativeForwarder {
             .collect::<serde_json::Map<_, _>>();
         let client = self.clients.provider_client(self.request_timeout).await?;
         let recorder = CallRecorder::start(self.store.clone(), new_call).await?;
+        let cancel_guard = recorder.cancel_on_drop();
         recorder
             .request(Value::Object(logged_headers), &body)
             .await?;
@@ -163,7 +164,7 @@ impl NativeForwarder {
         let headers = response.headers().clone();
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         if stream && status.is_success() {
-            Ok(self.stream_response(protocol, response, recorder, status, &headers))
+            Ok(self.stream_response(protocol, response, recorder, cancel_guard, status, &headers))
         } else {
             let bytes = match response.bytes().await {
                 Ok(bytes) => bytes,
@@ -204,12 +205,13 @@ impl NativeForwarder {
         protocol: Protocol,
         response: reqwest::Response,
         recorder: CallRecorder,
+        cancel_guard: crate::provider::CancelOnDrop,
         status: StatusCode,
         headers: &HeaderMap,
     ) -> Response {
         let idle_timeout = self.stream_idle_timeout;
         let output = try_stream! {
-            let _cancel = recorder.cancel_on_drop();
+            let _cancel = cancel_guard;
             let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
             let observer = tokio::spawn(observe_events(protocol, receiver));
             let mut upstream = response.bytes_stream();
@@ -256,7 +258,17 @@ fn build_response(status: StatusCode, headers: &HeaderMap, body: Body) -> Respon
     for (name, value) in headers {
         if !matches!(
             name.as_str(),
-            "content-length" | "content-encoding" | "transfer-encoding" | "connection"
+            "content-length"
+                | "content-encoding"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "proxy-connection"
         ) {
             response.headers_mut().append(name, value.clone());
         }

@@ -132,13 +132,24 @@ async fn forward_request(
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
 
-    tracing::info!(
-        method = %parts.method,
-        path,
-        %status,
-        elapsed_ms = started.elapsed().as_millis(),
-        "forwarded Cursor backend request"
-    );
+    let elapsed_ms = started.elapsed().as_millis();
+    if !status.is_success() || elapsed_ms >= 2_000 {
+        tracing::warn!(
+            method = %parts.method,
+            path,
+            %status,
+            elapsed_ms,
+            "forwarded Cursor backend request"
+        );
+    } else {
+        tracing::debug!(
+            method = %parts.method,
+            path,
+            %status,
+            elapsed_ms,
+            "forwarded Cursor backend request"
+        );
+    }
     Ok(response)
 }
 

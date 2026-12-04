@@ -92,8 +92,13 @@ impl ProxyRuntime {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
         }
         self.port = None;
         if let Some(release) = self.release.take() {
@@ -168,7 +173,7 @@ impl HttpHandler for CursorRelay {
 
 pub fn is_cursor_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(host.as_str(), "api2.cursor.sh" | "api3.cursor.sh") || host.ends_with(".cursor.sh")
+    host.ends_with(".cursor.sh")
 }
 
 fn is_local_path(path: &str) -> bool {

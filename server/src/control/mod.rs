@@ -3,7 +3,6 @@ mod calls;
 mod harness;
 mod models;
 mod overview;
-mod plugins;
 mod service;
 mod settings;
 
@@ -39,8 +38,12 @@ pub fn proxy_web_router(service: ControlService, target: Url) -> Router {
 }
 
 fn frontend_proxy_router(target: Url) -> Router {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let state = FrontendProxy {
-        client: reqwest::Client::new(),
+        client,
         target: target.as_str().trim_end_matches('/').to_string(),
     };
     Router::new()
@@ -94,7 +97,7 @@ async fn proxy_frontend(
             && name != header::TRANSFER_ENCODING
             && name != header::CONTENT_LENGTH
         {
-            response.headers_mut().insert(name, value.clone());
+            response.headers_mut().append(name, value.clone());
         }
     }
     response
@@ -131,53 +134,6 @@ pub fn api_router(service: ControlService) -> Router {
         )
         .route("/__byok-api__/api/llm-calls", get(calls::list))
         .route("/__byok-api__/api/llm-calls/{call_id}", get(calls::detail))
-        .route("/__byok-api__/api/plugins", get(plugins::list))
-        .route(
-            "/__byok-api__/api/plugins/runtime",
-            get(plugins::runtime_status)
-                .post(plugins::initialize_runtime)
-                .delete(plugins::cancel_runtime_initialization),
-        )
-        .route(
-            "/__byok-api__/api/plugins/oauth/{session_id}/poll",
-            post(plugins::oauth_poll),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}",
-            axum::routing::delete(plugins::remove),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/resources/{resource_type}/add/{method_id}/begin",
-            post(plugins::oauth_begin),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/resources/{resource_type}/import",
-            post(plugins::import),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/resources/{resource_type}/export",
-            get(plugins::export_resources),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/resources/{resource_type}/{resource_id}",
-            axum::routing::delete(plugins::delete_resource),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/resources/{resource_type}/{resource_id}/actions/{action_id}",
-            post(plugins::action),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/resources/{resource_type}/{resource_id}/refresh",
-            post(plugins::refresh_resource),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/providers/{provider_id}/models/sync",
-            post(plugins::sync_models),
-        )
-        .route(
-            "/__byok-api__/api/plugins/{plugin_id}/providers/{provider_id}/models/enabled",
-            put(plugins::set_model_enabled),
-        )
         .route(
             "/__byok-api__/api/settings/observability",
             get(settings::get).put(settings::update),
@@ -260,12 +216,8 @@ fn local_origin(origin: &HeaderValue) -> bool {
         Some(Host::Domain(host)) => {
             host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("tauri.localhost")
         }
-        Some(Host::Ipv4(address)) => {
-            address.is_loopback() || address.is_private() || address.is_link_local()
-        }
-        Some(Host::Ipv6(address)) => {
-            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
-        }
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
         None => false,
     }
 }

@@ -90,6 +90,7 @@ impl RequestContextSynchronizer {
             id,
         };
 
+        let started = std::time::Instant::now();
         tracing::info!(
             request_id = self.handle.request_id(),
             conversation_id,
@@ -113,11 +114,19 @@ impl RequestContextSynchronizer {
         })?;
 
         let cancellation = self.handle.disconnect_token();
-        tokio::select! {
+        let result = tokio::select! {
             result = receiver => result.map_err(|_| Error::Protocol("request context response channel closed".into()))?,
             _ = cancellation.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep(Duration::from_secs(60)) => Err(Error::Protocol("request context timed out".into())),
-        }
+        };
+        tracing::info!(
+            request_id = self.handle.request_id(),
+            conversation_id,
+            elapsed_ms = started.elapsed().as_millis(),
+            ok = result.is_ok(),
+            "received Cursor context response"
+        );
+        result
     }
 
     pub(crate) fn handle_client(&self, message: &pb::ExecClientMessage) -> bool {

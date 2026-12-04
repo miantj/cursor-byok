@@ -81,6 +81,8 @@ impl TransportLifecycle {
     pub(crate) async fn wait_admissions_drained(&self) {
         loop {
             let notified = self.inner.admissions_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.state.lock().admissions == 0 {
                 return;
             }
@@ -118,6 +120,8 @@ impl TransportLifecycle {
     pub(crate) async fn wait_closed(&self) {
         loop {
             let notified = self.inner.closed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.state.lock().state == TransportState::Closed {
                 return;
             }

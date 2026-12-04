@@ -105,9 +105,9 @@ struct ChunkBuffer {
     generation: u64,
 }
 
-const MAX_BUFFERED_CHUNKS: usize = 32;
-const MAX_BUFFERED_BYTES: usize = 256 * 1024;
-const MAX_BUFFER_AGE: std::time::Duration = std::time::Duration::from_millis(50);
+const MAX_BUFFERED_CHUNKS: usize = 128;
+const MAX_BUFFERED_BYTES: usize = 512 * 1024;
+const MAX_BUFFER_AGE: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl CallRecorder {
     pub async fn start(store: Store, mut call: NewLlmCall) -> Result<Self> {

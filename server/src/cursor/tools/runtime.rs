@@ -277,12 +277,13 @@ impl CursorToolRuntime {
     }
 
     pub async fn drain_running(&self) -> Vec<u32> {
-        let mut entries = self.execs.lock().await;
-        let mut ids = entries.drain().map(|(id, _)| id).collect::<Vec<_>>();
+        let mut ids = {
+            let mut entries = self.execs.lock().await;
+            entries.drain().map(|(id, _)| id).collect::<Vec<_>>()
+        };
         ids.sort_unstable();
         self.interactions.lock().await.clear();
         self.completed.lock().await.clear();
-        self.interrupted.lock().await.clear();
         ids
     }
 
@@ -331,12 +332,6 @@ impl CursorToolRuntime {
         let mut abort_ids = abort_ids;
         abort_ids.sort_unstable();
         abort_ids
-    }
-
-    pub async fn running_exec_ids(&self) -> Vec<u32> {
-        let mut ids = self.execs.lock().await.keys().copied().collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids
     }
 
     pub async fn running_task_exec_id(&self, call_id: &str) -> Option<u32> {

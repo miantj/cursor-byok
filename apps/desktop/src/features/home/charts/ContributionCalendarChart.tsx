@@ -99,7 +99,13 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
   const [axisLabels, setAxisLabels] = useState<AxisLabel[]>([]);
   const layout = useMemo(() => buildCalendarLayout(data, locale), [data, locale]);
   const tokenFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
+  const tokenFormatterRef = useRef(tokenFormatter);
+  const showTooltipRef = useRef(showTooltip);
+  const hideTooltipRef = useRef(hideTooltip);
   layoutRef.current = layout;
+  tokenFormatterRef.current = tokenFormatter;
+  showTooltipRef.current = showTooltip;
+  hideTooltipRef.current = hideTooltip;
 
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
@@ -123,13 +129,13 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
           return new DOMRect(bounds.left + extra.x, bounds.top + extra.y, extra.width, extra.height);
         },
       };
-      showTooltip(anchor, undefined, <div className={styles.tooltipContent}>
+      showTooltipRef.current(anchor, undefined, <div className={styles.tooltipContent}>
         <strong>{extra.date}</strong>
-        <span>{t("Token 用量：{tokens}", { tokens: tokenFormatter.format(extra.tokens) })}</span>
+        <span>{t("Token 用量：{tokens}", { tokens: tokenFormatterRef.current.format(extra.tokens) })}</span>
       </div>);
     };
     const handleMouseOut = (event: ElementEvent) => {
-      if (isCellExtra(event.target?.extra)) hideTooltip();
+      if (isCellExtra(event.target?.extra)) hideTooltipRef.current();
     };
 
     chart.on("mouseover", handleMouseOver);
@@ -235,6 +241,7 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
     scheduleDraw();
 
     return () => {
+      hideTooltipRef.current();
       observer.disconnect();
       window.cancelAnimationFrame(drawFrame);
       scheduleDrawRef.current = () => undefined;

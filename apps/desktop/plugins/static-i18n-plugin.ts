@@ -459,6 +459,7 @@ export function staticI18nPlugin(): Plugin {
     },
     transform(code, id) {
       if (!isSourceFile(id) || isExcludedFile(sourceRoot, id)) return null
+      if (!/\bt\s*\(/.test(code)) return null
       const analysis = analyzeTCalls(code, normalizePath(stripQuery(id)), sourceRoot)
       if (!analysis.replacements.length) return null
       return { code: injectRuntimeImport(code, analysis.replacements), map: null }

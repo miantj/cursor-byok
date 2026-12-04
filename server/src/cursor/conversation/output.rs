@@ -138,7 +138,9 @@ impl ConversationOutput {
             if !self.superseded.is_cancelled() {
                 self.abort_execs().await;
                 let (category, summary) = match error {
-                    Error::Provider(_) | Error::Http(_) => ("provider", error.to_string()),
+                    Error::Provider(_) | Error::ProviderResponse { .. } | Error::Http(_) => {
+                        ("provider", error.to_string())
+                    }
                     Error::Store(_) | Error::Database(_) | Error::Migration(_) => {
                         ("store", error.to_string())
                     }
@@ -846,6 +848,9 @@ impl ConversationOutput {
             Error::Protocol("Cursor user message action has no UserMessage".into())
         })?;
         let injection_id = format!("user-message:{}", user_message.message_id);
+        if self.injection_ids.contains(&injection_id) {
+            return Ok(());
+        }
         typed.request_context = Some(request_context.clone());
         let runtime = compile_user_message_action(
             &typed,

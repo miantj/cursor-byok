@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, pluginText, type Overview } from "../../shared/api";
+import { api, type Overview } from "../../shared/api";
 import { ContributionCalendarChart } from "./charts/ContributionCalendarChart";
 import { DailyTokenUsageChart } from "./charts/DailyTokenUsageChart";
 import { HomeMetrics } from "./metrics/HomeMetrics";
@@ -10,9 +10,8 @@ import { PageActions } from "../../shell/PageActions";
 import { appStore, useAppStore } from "../../shared/store/appStore";
 import { formatDateInput, formatTimeInput, parseDateInput, parseTimeInput } from "../../shared/utils/parseTimeInput";
 import { modelProviderName } from "../../shared/utils/modelProvider";
-import { claudeIcon, flatColorOrganizationIcon, openAiIcon } from "../../shared/ui/icons";
+import { claudeIcon, openAiIcon } from "../../shared/ui/icons";
 import { message } from "../../shared/ui/message";
-import { useI18n } from "../../i18n/store";
 
 type TimeRange = { startMs: number; endMs: number };
 
@@ -54,8 +53,7 @@ function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new D
 }
 
 export function HomePage() {
-  const { overview, busy, models, plugins } = useAppStore();
-  const { locale } = useI18n();
+  const { overview, busy, models } = useAppStore();
   const [preset, setPreset] = useState<OverviewRangePreset>("month");
   const [quick, setQuick] = useState<QuickPreset | null>(null);
   const [customRange, setCustomRange] = useState<TimeRange | null>(null);
@@ -79,12 +77,12 @@ export function HomePage() {
     }).then((next) => {
       if (active) setRangeOverview(next);
     }).catch((error: unknown) => {
-      if (active) message(error);
+      if (active) message(error instanceof Error ? error.message : String(error));
     }).finally(() => {
       if (active) setRangeBusy(false);
     });
     return () => { active = false; };
-  }, [preset, customRange, overview, refreshVersion, appliedModels]);
+  }, [preset, customRange, refreshVersion, appliedModels]);
 
   const filteredOverview = rangeOverview ?? overview;
   const dailyTokenUsage = filteredOverview.token_usage_series.map((bucket) => ({
@@ -94,7 +92,7 @@ export function HomePage() {
     cacheWriteTokens: bucket.cache_write_tokens,
     outputTokens: bucket.output_tokens,
   }));
-  const contribution = contributionCalendarData(filteredOverview, selectedRange?.endMs ?? Date.now());
+  const contribution = contributionCalendarData(overview, Date.now());
   const metrics = {
     llmCalls: filteredOverview.metrics.llm_calls,
     successfulCalls: filteredOverview.metrics.successful_calls,
@@ -157,23 +155,12 @@ export function HomePage() {
     setRefreshVersion((version) => version + 1);
   };
   const iconFor = (type: string) => type === "anthropic" ? claudeIcon : openAiIcon;
-  const modelOptions = [
-    ...models.map((model) => ({
-      value: model.model_hash,
-      label: model.display_name,
-      group: modelProviderName(model),
-      icon: iconFor(model.type),
-    })),
-    ...plugins.flatMap((plugin) => plugin.providers.flatMap((provider) =>
-      provider.configured ? provider.models.filter((model) => model.enabled).map((model) => ({
-        value: model.id,
-        label: model.displayName,
-        group: pluginText(provider.displayName, locale) || model.pluginName,
-        iconSrc: model.icon || undefined,
-        icon: model.icon ? undefined : flatColorOrganizationIcon,
-      })) : [],
-    )),
-  ];
+  const modelOptions = models.map((model) => ({
+    value: model.model_hash,
+    label: model.display_name,
+    group: modelProviderName(model),
+    icon: iconFor(model.type),
+  }));
   const sections: VirtualPageSection[] = [
     {
       key: "daily-token-usage",

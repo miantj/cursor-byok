@@ -52,6 +52,8 @@ impl PromptCompiler {
 
     fn tools(&self, mode: Mode, suppress_subagent_progress: bool) -> Vec<ToolDefinition> {
         let mut tools = self.assets.mode(mode).tools.clone();
+        #[cfg(not(feature = "semble-search"))]
+        tools.retain(|tool| !matches!(tool.name.as_str(), "SembleSearch" | "SembleFindRelated"));
         if mode == Mode::Subagent && suppress_subagent_progress {
             tools.retain(|tool| tool.name != "UpdateCurrentStep");
         }

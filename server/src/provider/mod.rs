@@ -21,6 +21,7 @@ pub use event::*;
 pub use openai_chat::OpenAiChatProvider;
 pub use openai_responses::OpenAiResponsesProvider;
 pub use recorder::CallRecorder;
+pub(crate) use recorder::CancelOnDrop;
 pub(crate) use router::custom_headers;
 
 pub(crate) fn native_usage(
@@ -31,9 +32,6 @@ pub(crate) fn native_usage(
         crate::model::ProviderType::OpenAiChat => openai_chat::openai_usage(value),
         crate::model::ProviderType::OpenAiResponses => openai_responses::responses_usage(value),
         crate::model::ProviderType::Anthropic => anthropic::anthropic_usage(value),
-        crate::model::ProviderType::Plugin => {
-            unreachable!("plugin calls have no native HTTP protocol")
-        }
     }
 }
 pub use router::{build as build_provider, ProviderRouter};
@@ -176,19 +174,6 @@ fn merge_extra_params(body: &mut serde_json::Value, extra: &serde_json::Value) -
         }
         body.insert(name.clone(), value.clone());
     }
-    Ok(())
-}
-
-fn apply_body_allowlist(
-    body: &mut serde_json::Value,
-    allowed: Option<&std::collections::HashSet<String>>,
-) -> Result<()> {
-    let Some(allowed) = allowed else {
-        return Ok(());
-    };
-    body.as_object_mut()
-        .ok_or_else(|| crate::Error::Provider("provider request body must be an object".into()))?
-        .retain(|name, _| allowed.contains(name));
     Ok(())
 }
 

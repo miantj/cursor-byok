@@ -70,12 +70,14 @@ pub(super) fn try_lock() -> Result<Option<File>> {
 }
 
 fn open_lock() -> Result<File> {
+    let dir = config::managed_data_dir()?;
+    std::fs::create_dir_all(&dir)?;
     Ok(OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(config::managed_data_dir()?.join("cursor-proxy.lock"))?)
+        .open(dir.join("cursor-proxy.lock"))?)
 }
 
 fn spawn_releaser(url: &str) -> Result<Child> {

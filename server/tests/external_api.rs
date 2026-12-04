@@ -20,7 +20,6 @@ use cursor_server::{
         OPENAI_RESPONSES_ENDPOINT,
     },
     network::NetworkClients,
-    plugin::{PluginRegistry, PluginRuntime},
     provider::{FinishReason, ModelEvent, ProviderRouter},
     store::ExternalApiSettings,
 };
@@ -62,20 +61,16 @@ async fn setup() -> (
 ) {
     let (directory, store) = fixtures::temp_store().await;
     store.create_model(&model_input()).await.unwrap();
-    let runtime = PluginRuntime::managed().unwrap();
-    let plugins = PluginRegistry::managed(store.clone(), runtime.clone(), "0.1.0".into()).unwrap();
     let provider = fake_provider::FakeProvider::default();
     let shared_provider = Arc::new(provider.clone());
     let control = control::ControlService::new(
         store.clone(),
         shared_provider.clone(),
-        runtime,
-        plugins.clone(),
         NetworkClients::new(store.clone()),
     )
     .unwrap();
-    let router = byok::router(store.clone(), plugins, shared_provider, None)
-        .merge(control::api_router(control));
+    let router =
+        byok::router(store.clone(), shared_provider, None).merge(control::api_router(control));
     (router, provider, store, directory)
 }
 
@@ -606,10 +601,8 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
         })
         .await
         .unwrap();
-    let runtime = PluginRuntime::managed().unwrap();
-    let plugins = PluginRegistry::managed(store.clone(), runtime, "0.1.0".into()).unwrap();
     let fake = fake_provider::FakeProvider::default();
-    let inner = byok::router(store.clone(), plugins.clone(), Arc::new(fake.clone()), None);
+    let inner = byok::router(store.clone(), Arc::new(fake.clone()), None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, inner).await.unwrap() });
@@ -637,14 +630,12 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
     }
     let provider = ProviderRouter::new(
         store.clone(),
-        plugins.clone(),
         NetworkClients::new(store.clone()),
         Duration::from_secs(10),
         Duration::from_secs(10),
     );
     let outer = byok::router(
         store.clone(),
-        plugins,
         Arc::new(provider),
         Some(byok::NativeForwarder::new(
             store.clone(),
@@ -762,8 +753,6 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
         })
         .await
         .unwrap();
-    let runtime = PluginRuntime::managed().unwrap();
-    let plugins = PluginRegistry::managed(store.clone(), runtime, "0.1.0".into()).unwrap();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(HeaderMap, Value)>();
     let upstream = Router::new().route(
         "/{*path}",
@@ -834,7 +823,6 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
             let (status, body) = send(
                 byok::router(
                     store.clone(),
-                    plugins.clone(),
                     Arc::new(fake_provider::FakeProvider::default()),
                     Some(byok::NativeForwarder::new(
                         store.clone(),
@@ -875,7 +863,6 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
     let (status, body) = send(
         byok::router(
             store.clone(),
-            plugins,
             Arc::new(fake_provider::FakeProvider::default()),
             Some(byok::NativeForwarder::new(
                 store.clone(),

@@ -269,24 +269,24 @@ impl Store {
     pub(crate) async fn fail_abandoned_runs(&self) -> Result<()> {
         let _write = self.writes.lock().await;
         let now = now_ms();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE llm_calls SET status = 'error', finished_at_ms = ?,
              duration_ms = MAX(0, ? - created_at_ms),
              error_kind = 'process',
              error_message = 'server stopped while the call was still active'
-             WHERE status = 'running'
-               AND run_id IN (SELECT run_id FROM runs WHERE status = 'running')",
+             WHERE status = 'running'",
         )
         .bind(now)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "UPDATE conversations SET active_run_id = NULL, updated_at_ms = ?
              WHERE active_run_id IN (SELECT run_id FROM runs WHERE status = 'running')",
         )
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "UPDATE runs SET status = 'failed', failure_category = 'process',
@@ -295,8 +295,9 @@ impl Store {
              WHERE status = 'running'",
         )
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 

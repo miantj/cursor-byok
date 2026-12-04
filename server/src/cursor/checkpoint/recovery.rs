@@ -12,13 +12,13 @@ impl CheckpointBuilder {
     pub async fn import_prefetched(&self, blobs: &[pb::PreFetchedBlob]) -> Result<()> {
         for blob in blobs {
             let expected = BlobId::from_bytes(&blob.id)?;
-            let actual = self.store.put_blob(&blob.value, &[]).await?;
-            if expected != actual {
+            if BlobId::digest(&blob.value) != expected {
                 return Err(Error::Protocol(format!(
                     "prefetched Blob hash mismatch: {}",
                     expected.to_base64()
                 )));
             }
+            self.store.put_blob(&blob.value, &[]).await?;
         }
         Ok(())
     }

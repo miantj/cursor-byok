@@ -1,18 +1,18 @@
-import { useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 import { TooltipProvider } from "./shared/ui/Tooltip";
 import { MessageProvider } from "./shared/ui/MessageProvider";
 import { useMessage } from "./shared/ui/message";
 import { AppFrame } from "./shell/AppFrame";
 import { AppLayout } from "./shell/AppLayout";
-import { CallsPage } from "./features/calls/CallsPage";
-import { CallDetailsPage } from "./features/calls/CallDetailsPage";
-import { CursorSettingsPage } from "./features/models/CursorSettingsPage";
-import { HomePage } from "./features/home/HomePage";
-import { PluginManagementPage } from "./features/plugins/PluginManagementPage";
-import { SettingsPage } from "./features/settings/SettingsPage";
 import { useAppStore } from "./shared/store/appStore";
 import { updateStore } from "./shared/store/updateStore";
+
+const CallsPage = lazy(() => import("./features/calls/CallsPage").then((m) => ({ default: m.CallsPage })));
+const CallDetailsPage = lazy(() => import("./features/calls/CallDetailsPage").then((m) => ({ default: m.CallDetailsPage })));
+const CursorSettingsPage = lazy(() => import("./features/models/CursorSettingsPage").then((m) => ({ default: m.CursorSettingsPage })));
+const HomePage = lazy(() => import("./features/home/HomePage").then((m) => ({ default: m.HomePage })));
+const SettingsPage = lazy(() => import("./features/settings/SettingsPage").then((m) => ({ default: m.SettingsPage })));
 
 const AUTO_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000;
 
@@ -20,19 +20,20 @@ export function App() {
   return (
     <TooltipProvider>
       <HashRouter>
-        <Routes>
-          <Route path="calls/:callId" element={<CallDetailsPage />} />
-          <Route element={<AppFrame />}>
-            <Route element={<AppLayout />}>
-              <Route index element={<HomePage />} />
-              <Route path="calls" element={<CallsPage />} />
-              <Route path="harness/cursor" element={<CursorSettingsPage />} />
-              <Route path="plugins" element={<PluginManagementPage />} />
-              <Route path="settings" element={<SettingsPage />} />
+        <Suspense fallback={null}>
+          <Routes>
+            <Route path="calls/:callId" element={<CallDetailsPage />} />
+            <Route element={<AppFrame />}>
+              <Route element={<AppLayout />}>
+                <Route index element={<HomePage />} />
+                <Route path="calls" element={<CallsPage />} />
+                <Route path="harness/cursor" element={<CursorSettingsPage />} />
+                <Route path="settings" element={<SettingsPage />} />
+              </Route>
+              <Route path="*" element={<Navigate to="/" replace />} />
             </Route>
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Route>
-        </Routes>
+          </Routes>
+        </Suspense>
       </HashRouter>
       <AppMessages />
     </TooltipProvider>

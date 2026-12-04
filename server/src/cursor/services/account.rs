@@ -13,7 +13,7 @@ use crate::{
     local_app, Result,
 };
 
-use super::{entitlement::FreeEntitlementCache, model_catalog};
+use super::entitlement::FreeEntitlementCache;
 
 const LOCAL_AUTH_ID: &str = "cursor-local-user";
 const LOCAL_EMAIL: &str = "cursor@ai.com";
@@ -331,19 +331,13 @@ pub async fn usage_limit_status(
     if status.allowed_model_ids.is_empty() && status.allowed_model_tags.is_empty() {
         return Ok(upstream.into_response());
     }
-    let mut model_ids = registry
+    let model_ids = registry
         .store()
         .models()
         .await?
         .into_iter()
         .map(|model| model.model_hash)
         .collect::<Vec<_>>();
-    model_ids.extend(
-        model_catalog::configured_plugin_models(&registry)
-            .await
-            .into_iter()
-            .map(|model| model.id),
-    );
     let mut changed = false;
     for id in model_ids {
         if !status.allowed_model_ids.contains(&id) {

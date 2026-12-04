@@ -1,5 +1,5 @@
 //! Installs and manages the local certificate authority.
-use std::{fs, path::PathBuf};
+use std::{fs, io::Write, path::PathBuf};
 
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -8,7 +8,7 @@ use std::process::Command;
 mod windows;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -175,7 +175,14 @@ fn parse_issuer(cert: &str, key: &str) -> Result<Issuer<'static, KeyPair>> {
 
 fn write_atomic(path: &std::path::Path, data: &[u8], _mode: u32) -> Result<()> {
     let temp = path.with_extension("tmp");
-    fs::write(&temp, data)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(_mode);
+    let mut file = options.open(&temp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
     #[cfg(unix)]
     fs::set_permissions(&temp, fs::Permissions::from_mode(_mode))?;
     fs::rename(&temp, path)?;

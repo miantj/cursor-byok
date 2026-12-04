@@ -15,8 +15,15 @@ pub(super) async fn start(
     context: &ExecContext,
 ) -> Result<ToolStart> {
     let id = runtime.reserve_edit_read(call, context).await?;
+    let message = match codec::edit_read_request(id, call) {
+        Ok(message) => message,
+        Err(error) => {
+            runtime.discard_exec(id).await;
+            return Err(error);
+        }
+    };
     Ok(ToolStart {
-        messages: vec![codec::edit_read_request(id, call)?],
+        messages: vec![message],
         completion: None,
     })
 }

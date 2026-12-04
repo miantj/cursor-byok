@@ -196,19 +196,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn add_cursor_trace_response_chunk(
-        &self,
-        request_id: &str,
-        source: &str,
-        data: &[u8],
-    ) -> Result<()> {
-        self.add_cursor_trace_response_chunks(
-            request_id,
-            &[BufferedCursorTraceChunk::new(source, data)],
-        )
-        .await
-    }
-
     pub(crate) async fn add_cursor_trace_response_chunks(
         &self,
         request_id: &str,

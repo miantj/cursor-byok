@@ -95,6 +95,7 @@ impl RunEngine {
         cancellation: &CancellationToken,
     ) -> (RunOutcome, Option<Usage>) {
         let mut usage = None;
+        let anchor_started = std::time::Instant::now();
         let mut context_usage_anchor = match self
             .store
             .latest_context_usage(prepared.conversation_id.as_str())
@@ -105,6 +106,7 @@ impl RunEngine {
         };
         tracing::info!(
             checkpoint_id = checkpoint.0,
+            context_usage_lookup_ms = anchor_started.elapsed().as_millis(),
             "Run claimed conversation ownership"
         );
         if !prepared.initial_messages.is_empty() {
@@ -726,7 +728,7 @@ impl RunEngine {
                     Err(outcome) => return (outcome, usage),
                 };
                 if !closing_insertions.is_empty() {
-                    checkpoint = match super::messages::append_batches(
+                    let inserted = match super::messages::append_batches(
                         &self.store,
                         prepared,
                         client,
@@ -736,11 +738,16 @@ impl RunEngine {
                     )
                     .await
                     {
-                        Ok((next, _)) => next,
+                        Ok((next, inserted)) => {
+                            checkpoint = next;
+                            inserted
+                        }
                         Err(outcome) => return (outcome, usage),
                     };
-                    client.phase.resume_running();
-                    continue 'model;
+                    if inserted {
+                        client.phase.resume_running();
+                        continue 'model;
+                    }
                 }
                 let (barrier, ready) = CommitBarrier::before_continue();
                 if emit(

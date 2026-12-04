@@ -309,12 +309,12 @@ async fn consume_stream(
             }
         };
         if let Err(message) = result {
-            return Err(failure(
-                RunFailure::Protocol(message.into()),
-                text,
-                reasoning,
-                usage,
-            ));
+            let failure_kind = if message == CLIENT_EVENT_CHANNEL_CLOSED {
+                RunFailure::Client(message.into())
+            } else {
+                RunFailure::Protocol(message.into())
+            };
+            return Err(failure(failure_kind, text, reasoning, usage));
         }
     }
 
@@ -368,6 +368,8 @@ async fn consume_stream(
     })
 }
 
+const CLIENT_EVENT_CHANNEL_CLOSED: &str = "client event channel closed";
+
 async fn send(
     client: &mpsc::Sender<RunEvent>,
     event: RunEvent,
@@ -375,7 +377,7 @@ async fn send(
     client
         .send(event)
         .await
-        .map_err(|_| "client event channel closed")
+        .map_err(|_| CLIENT_EVENT_CHANNEL_CLOSED)
 }
 
 async fn interrupt_cycle(

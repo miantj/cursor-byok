@@ -261,11 +261,7 @@ async fn bidi_handler(
             if request.subagent_type_name.as_deref() == Some("bugbot"))
         && registry.local(&decoded.request_id).await.is_some();
     let local = if let Some(model_id) = decoded.model_id() {
-        // 插件模型 ID 只在本地有意义,永远不转发到 Cursor 官方上游。
-        if local_bugbot
-            || model_id.starts_with(crate::plugin::ADAPTER_ID_PREFIX)
-            || registry.store().model(model_id).await?.is_some()
-        {
+        if local_bugbot || registry.store().model(model_id).await?.is_some() {
             tracing::info!(
                 request_id = decoded.request_id,
                 model_id,

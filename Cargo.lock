@@ -1253,7 +1253,6 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "x509-parser",
- "zip",
 ]
 
 [[package]]

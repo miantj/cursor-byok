@@ -87,7 +87,6 @@ async fn canceled_checkpoint_set_ends_as_canceled_before_the_model_runs() {
                                 pb::SetBlobResult {
                                     error: Some(pb::Error {
                                         message: "Canceled".into(),
-                                        ..Default::default()
                                     }),
                                 },
                             )),

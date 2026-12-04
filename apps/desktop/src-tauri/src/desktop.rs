@@ -44,7 +44,7 @@ fn open_terminal_with_command(command: String) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let _ = command;
-        Command::new("open").args(["-a", "Terminal"]).status()?;
+        Command::new("open").args(["-a", "Terminal"]).spawn()?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
@@ -124,7 +124,7 @@ fn create_main_window(
         .parse()
         .expect("local frontend URL");
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::External(url))
-        .title("Cursor BYOK")
+        .title("Grok Build BYOK")
         .inner_size(820.0, 558.0)
         .min_inner_size(820.0, 558.0)
         .center()
@@ -167,20 +167,20 @@ pub fn run() -> ExitCode {
     };
     #[cfg(unix)]
     {
-        let open_file_limit = match crate::resource_limits::raise_open_file_limit() {
-            Ok(limit) => limit,
-            Err(error) => {
-                diagnostics.report_fatal(&error);
-                return ExitCode::FAILURE;
-            }
-        };
-        tracing::info!(
-            requested = crate::resource_limits::REQUESTED_OPEN_FILE_LIMIT,
-            previous = open_file_limit.previous,
-            effective = open_file_limit.effective,
-            hard = open_file_limit.hard,
-            "open file limit configured"
-        );
+        match crate::resource_limits::raise_open_file_limit() {
+            Ok(open_file_limit) => tracing::info!(
+                requested = crate::resource_limits::REQUESTED_OPEN_FILE_LIMIT,
+                previous = open_file_limit.previous,
+                effective = open_file_limit.effective,
+                hard = open_file_limit.hard,
+                "open file limit configured"
+            ),
+            Err(error) => tracing::warn!(
+                requested = crate::resource_limits::REQUESTED_OPEN_FILE_LIMIT,
+                %error,
+                "failed to raise open file limit; continuing with system default"
+            ),
+        }
     }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -212,12 +212,7 @@ pub fn run() -> ExitCode {
                 tauri_plugin_autostart::MacosLauncher::LaunchAgent,
                 Some(vec![AUTOSTART_ARG]),
             ))?;
-            let config = {
-                let mut config = Config::desktop()?;
-                // 插件的 minAppVersion 按桌面应用版本判定,而不是内嵌 server 库的版本。
-                config.app_version = env!("CARGO_PKG_VERSION").into();
-                config
-            };
+            let config = Config::desktop()?;
             #[cfg(dev)]
             let config = {
                 let mut config = config;
@@ -281,7 +276,7 @@ pub fn run() -> ExitCode {
         // 转发服务继续在托盘后台运行;code 为 Some 时是显式退出请求。
         RunEvent::ExitRequested { code, api, .. } => match code {
             None => api.prevent_exit(),
-            Some(_) => {
+            Some(exit_code) => {
                 let runtime = app.state::<DesktopRuntime>();
                 if !runtime.exiting.swap(true, Ordering::AcqRel) {
                     api.prevent_exit();
@@ -301,7 +296,7 @@ pub fn run() -> ExitCode {
                                 Err(_) => tracing::warn!("desktop server shutdown timed out"),
                             }
                         }
-                        app.exit(0);
+                        app.exit(exit_code);
                     });
                 }
             }

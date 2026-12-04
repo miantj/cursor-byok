@@ -101,6 +101,10 @@ fn is_local_cursor_token(token: &str) -> bool {
 }
 
 pub(super) fn local_token() -> Result<String> {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(token) = TOKEN.get() {
+        return Ok(token.clone());
+    }
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
         "sub": SUBJECT,
@@ -110,7 +114,8 @@ pub(super) fn local_token() -> Result<String> {
         "scope": "openid profile email",
         "exp": 4070908800_u64
     }))?);
-    Ok(format!("{header}.{payload}.{SUBJECT}"))
+    let token = format!("{header}.{payload}.{SUBJECT}");
+    Ok(TOKEN.get_or_init(|| token).clone())
 }
 
 #[cfg(test)]

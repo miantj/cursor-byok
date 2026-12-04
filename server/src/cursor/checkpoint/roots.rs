@@ -23,10 +23,13 @@ impl CheckpointBuilder {
             .and_then(|roots| changed_system_root(roots, &wire_messages));
         if let Some(message) = replacement {
             let id = self.sync.persist(&message, &[]).await?;
-            self.roots
-                .as_mut()
-                .ok_or_else(|| Error::Protocol("Cursor root frontier was not initialized".into()))?
-                .ids[0] = id;
+            let roots = self.roots.as_mut().ok_or_else(|| {
+                Error::Protocol("Cursor root frontier was not initialized".into())
+            })?;
+            roots.ids[0] = id;
+            if roots.base_count == 0 && !roots.generated.is_empty() {
+                roots.generated[0] = message;
+            }
         }
         let roots = self
             .roots

@@ -36,11 +36,23 @@ pub(super) async fn start(
                 });
             };
             let id = runtime.reserve_exec(call, context).await?;
-            codec::mcp_meta_request(id, call, server, route)?
+            match codec::mcp_meta_request(id, call, server, route) {
+                Ok(message) => message,
+                Err(error) => {
+                    runtime.discard_exec(id).await;
+                    return Err(error);
+                }
+            }
         }
         _ => {
             let id = runtime.reserve_exec(call, context).await?;
-            codec::request(id, call, context)?
+            match codec::request(id, call, context) {
+                Ok(message) => message,
+                Err(error) => {
+                    runtime.discard_exec(id).await;
+                    return Err(error);
+                }
+            }
         }
     };
     Ok(ToolStart {
@@ -66,8 +78,15 @@ pub(super) async fn start_dynamic(
     let id = runtime
         .reserve_dynamic_mcp(call, context, definition)
         .await?;
+    let message = match codec::mcp_request(id, call, definition) {
+        Ok(message) => message,
+        Err(error) => {
+            runtime.discard_exec(id).await;
+            return Err(error);
+        }
+    };
     Ok(ToolStart {
-        messages: vec![codec::mcp_request(id, call, definition)?],
+        messages: vec![message],
         completion: None,
     })
 }
