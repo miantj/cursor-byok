@@ -1485,6 +1485,7 @@ async fn injected_user_context_interrupts_automatic_compaction() {
     let seed_answer = "x".repeat(400_000);
     provider.push(text_response(&seed_answer));
     provider.push_pending();
+    provider.push(text_response("compacted summary after injection"));
     provider.push(text_response("continued after compacting injection"));
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1593,7 +1594,7 @@ async fn injected_user_context_interrupts_automatic_compaction() {
     }
 
     let requests = provider.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(
         requests[1]
             .prompt
@@ -1603,12 +1604,24 @@ async fn injected_user_context_interrupts_automatic_compaction() {
         requests[1].prompt.instructions,
         requests[1].history
     );
+    assert!(
+        requests[2]
+            .prompt
+            .instructions
+            .starts_with("Summarize the conversation for the next model turn."),
+        "third request was not restarted compaction: instructions={:?}, history={:?}",
+        requests[2].prompt.instructions,
+        requests[2].history
+    );
     assert!(!serde_json::to_string(&requests[1].history)
         .unwrap()
         .contains("injected follow-up"));
     assert!(serde_json::to_string(&requests[2].history)
         .unwrap()
         .contains("injected follow-up"));
+    assert!(serde_json::to_string(&requests[3].history)
+        .unwrap()
+        .contains("compacted summary after injection"));
     assert!(saw_continued);
 }
 

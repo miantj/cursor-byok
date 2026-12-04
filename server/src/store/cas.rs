@@ -53,6 +53,27 @@ impl Store {
         Ok(blob_id)
     }
 
+    pub async fn put_blobs_batch(&self, blobs: &[(BlobId, &[u8])]) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let _write = self.writes.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = now_ms();
+        for (blob_id, data) in blobs {
+            sqlx::query(
+                "INSERT OR IGNORE INTO blobs(blob_id, data, created_at_ms) VALUES (?, ?, ?)",
+            )
+            .bind(blob_id.as_bytes().as_slice())
+            .bind(*data)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(crate) async fn put_blob_tx(
         tx: &mut Transaction<'_, Sqlite>,
         blob_id: &BlobId,

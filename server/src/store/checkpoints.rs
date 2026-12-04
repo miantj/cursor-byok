@@ -86,6 +86,17 @@ impl Store {
         messages: &[CanonicalMessage],
     ) -> Result<CheckpointId> {
         let digest = message_digest(messages)?;
+        if let Some(existing) = sqlx::query_scalar::<_, i64>(
+            "SELECT checkpoint_id FROM conversation_checkpoints
+             WHERE conversation_id = ? AND state_digest = ?",
+        )
+        .bind(conversation_id.as_str())
+        .bind(digest.as_slice())
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            return Ok(CheckpointId(existing));
+        }
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current = Self::ensure_conversation_tx(&mut tx, conversation_id).await?;

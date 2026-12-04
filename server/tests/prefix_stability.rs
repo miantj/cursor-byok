@@ -545,7 +545,9 @@ fn subagent_uses_the_agent_prompt_and_only_the_captured_tool_delta() {
             "SwitchMode",
             "UpdateCurrentStep",
             "CallMcpTool",
+            #[cfg(feature = "semble-search")]
             "SembleSearch",
+            #[cfg(feature = "semble-search")]
             "SembleFindRelated",
         ]
     );

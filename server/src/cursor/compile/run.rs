@@ -72,9 +72,12 @@ pub(crate) async fn prepare(
         local_rules_dir,
         parent,
     } = dependencies;
+    let prepare_started = std::time::Instant::now();
+    let prefetched_started = std::time::Instant::now();
     checkpoint
         .import_prefetched(&request.pre_fetched_blobs)
         .await?;
+    let prefetched_ms = prefetched_started.elapsed().as_millis();
     let conversation_id = ConversationId::new(
         request
             .conversation_id
@@ -144,6 +147,7 @@ pub(crate) async fn prepare(
         RunKind::Root
     };
     let is_subagent = matches!(&kind, RunKind::Subagent { .. });
+    let hydrate_started = std::time::Instant::now();
     let mut base_messages = if request.conversation_state.is_some() {
         Some(
             checkpoint
@@ -153,6 +157,7 @@ pub(crate) async fn prepare(
     } else {
         None
     };
+    let hydrate_ms = hydrate_started.elapsed().as_millis();
     if let Some(trace) = blob_sync.trace() {
         let hydrated_messages = base_messages.as_deref().unwrap_or_default();
         let hydrated_images = hydrated_messages
@@ -186,10 +191,12 @@ pub(crate) async fn prepare(
         let encoded = serde_json::to_vec(&summary)?;
         trace.artifact("history_projection", "byok_server", &encoded, summary);
     }
+    let context_started = std::time::Instant::now();
     let mut request_context = context::hydrate(request, context_sync).await?;
     if let Some(rules_dir) = local_rules_dir {
         context::merge_local_rules(&mut request_context, rules_dir);
     }
+    let context_ms = context_started.elapsed().as_millis();
     let request_context = request_context;
     let ActionProjection {
         mode: mode_number,
@@ -234,6 +241,7 @@ pub(crate) async fn prepare(
     } else {
         checkpoint_prompt.clone()
     };
+    let checkpoint_started = std::time::Instant::now();
     let proposed_base_checkpoint_id = match base_messages.as_mut() {
         Some(messages) if !messages.is_empty() => {
             validate_prompt_root(messages)?;
@@ -252,6 +260,21 @@ pub(crate) async fn prepare(
         }
         None => proposed_base_checkpoint_id,
     };
+    let checkpoint_ms = checkpoint_started.elapsed().as_millis();
+    let total_prepare_ms = prepare_started.elapsed().as_millis();
+    if total_prepare_ms >= 500 {
+        tracing::info!(
+            request_id,
+            conversation_id = conversation_id.as_str(),
+            prefetched_blobs = request.pre_fetched_blobs.len(),
+            prefetched_ms,
+            hydrate_ms,
+            context_ms,
+            checkpoint_ms,
+            total_ms = total_prepare_ms,
+            "prepared Cursor Run"
+        );
+    }
     let loaded_history = match &base_messages {
         Some(_) => None,
         None => Some(store.load_checkpoint_messages(base_checkpoint_id).await?),

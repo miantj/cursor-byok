@@ -10,6 +10,10 @@ use super::CheckpointBuilder;
 
 impl CheckpointBuilder {
     pub async fn import_prefetched(&self, blobs: &[pb::PreFetchedBlob]) -> Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let mut verified = Vec::with_capacity(blobs.len());
         for blob in blobs {
             let expected = BlobId::from_bytes(&blob.id)?;
             if BlobId::digest(&blob.value) != expected {
@@ -18,29 +22,34 @@ impl CheckpointBuilder {
                     expected.to_base64()
                 )));
             }
-            self.store.put_blob(&blob.value, &[]).await?;
+            verified.push((expected, blob.value.as_slice()));
         }
-        Ok(())
+        self.store.put_blobs_batch(&verified).await
     }
 
     pub async fn hydrate_messages(
         &self,
         state: Option<&pb::ConversationStateStructure>,
     ) -> Result<Vec<CanonicalMessage>> {
-        let mut messages = Vec::new();
         let Some(state) = state else {
-            return Ok(messages);
+            return Ok(Vec::new());
         };
-        for (ordinal, raw_id) in state.root_prompt_messages_json.iter().enumerate() {
-            let id = BlobId::from_bytes(raw_id)?;
-            let Some(data) = self.sync.get(&id).await? else {
-                return Err(Error::Protocol(format!(
-                    "missing message Blob {}",
-                    id.to_base64()
-                )));
-            };
+        let ids = state
+            .root_prompt_messages_json
+            .iter()
+            .map(|raw_id| BlobId::from_bytes(raw_id))
+            .collect::<Result<Vec<_>>>()?;
+        let fetched = futures_util::future::try_join_all(ids.iter().map(|id| async move {
+            self.sync
+                .get(id)
+                .await?
+                .ok_or_else(|| Error::Protocol(format!("missing message Blob {}", id.to_base64())))
+        }))
+        .await?;
+        let mut messages = Vec::with_capacity(ids.len());
+        for (ordinal, (id, data)) in ids.iter().zip(fetched.iter()).enumerate() {
             messages.push(messages::decode(
-                &data,
+                data,
                 format!("cursor-root:{}:{ordinal}", id.to_base64()),
             )?);
         }

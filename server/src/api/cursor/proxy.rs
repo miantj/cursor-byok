@@ -133,7 +133,7 @@ async fn forward_request(
     *response.headers_mut() = response_headers;
 
     let elapsed_ms = started.elapsed().as_millis();
-    if !status.is_success() || elapsed_ms >= 2_000 {
+    if !status.is_success() || elapsed_ms >= 5_000 {
         tracing::warn!(
             method = %parts.method,
             path,
