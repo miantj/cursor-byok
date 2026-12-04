@@ -4,10 +4,6 @@ members = [
     "server",
     "apps/desktop/src-tauri",
 ]
-exclude = [
-    "crates/semble-core",
-    "support/benchmarks/semble",
-]
 resolver = "2"
 
 # Keep local Rust builds fast and compact: incremental compilation for our own

@@ -13,10 +13,6 @@ name = "cursor_server"
 name = "cursor-server"
 path = "src/bin/cursor-server.rs"
 
-[features]
-default = []
-semble-search = ["dep:semble-core", "reqwest/blocking"]
-
 [dependencies]
 async-stream = "0.3"
 axum = "0.8"
@@ -46,7 +42,6 @@ scraper = "0.24"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-semble-core = { path = "../crates/semble-core", optional = true }
 sha1 = "0.10"
 sha2 = "0.10"
 similar = "2"
