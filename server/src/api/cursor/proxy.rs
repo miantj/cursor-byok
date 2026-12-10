@@ -7,6 +7,7 @@ use axum::{
     http::{header, Request, Response},
 };
 
+use super::routes;
 use crate::Result;
 
 const CURSOR_UPSTREAM: &str = "https://api2.cursor.sh";
@@ -107,7 +108,7 @@ async fn forward_request(
             .request(parts.method.clone(), url)
             .headers(headers)
             .body(reqwest::Body::wrap_stream(body.into_data_stream())),
-        CURSOR_RESPONSE_HEADERS_TIMEOUT,
+        response_headers_timeout(&path),
     )
     .await;
 
@@ -133,7 +134,12 @@ async fn forward_request(
     *response.headers_mut() = response_headers;
 
     let elapsed_ms = started.elapsed().as_millis();
-    if !status.is_success() || elapsed_ms >= 5_000 {
+    let slow_threshold_ms = if is_long_lived_upstream_path(&path) {
+        30_000
+    } else {
+        10_000
+    };
+    if !status.is_success() || elapsed_ms >= slow_threshold_ms {
         tracing::warn!(
             method = %parts.method,
             path,
@@ -185,7 +191,7 @@ pub async fn forward_buffered(
             .request(parts.method, url)
             .headers(headers)
             .body(body),
-        CURSOR_RESPONSE_HEADERS_TIMEOUT,
+        Some(CURSOR_RESPONSE_HEADERS_TIMEOUT),
     )
     .await?;
     let status = upstream.status();
@@ -199,10 +205,25 @@ pub async fn forward_buffered(
     })
 }
 
+fn is_long_lived_upstream_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    matches!(
+        path,
+        routes::BIDI_APPEND | routes::RUN_SSE | routes::WRITE_GIT_COMMIT_MESSAGE
+    )
+}
+
+fn response_headers_timeout(path: &str) -> Option<Duration> {
+    (!is_long_lived_upstream_path(path)).then_some(CURSOR_RESPONSE_HEADERS_TIMEOUT)
+}
+
 async fn send_upstream(
     request: reqwest::RequestBuilder,
-    header_timeout: Duration,
+    header_timeout: Option<Duration>,
 ) -> Result<reqwest::Response> {
+    let Some(header_timeout) = header_timeout else {
+        return Ok(request.send().await?);
+    };
     match tokio::time::timeout(header_timeout, request.send()).await {
         Ok(Ok(response)) => Ok(response),
         Ok(Err(error)) => Err(error.into()),
@@ -265,7 +286,28 @@ fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::send_upstream;
+    use super::{
+        response_headers_timeout, send_upstream, CURSOR_RESPONSE_HEADERS_TIMEOUT,
+    };
+    use crate::api::cursor::routes;
+
+    #[test]
+    fn long_lived_paths_skip_short_response_header_timeout() {
+        assert_eq!(response_headers_timeout(routes::BIDI_APPEND), None);
+        assert_eq!(
+            response_headers_timeout(&format!("{}?foo=bar", routes::BIDI_APPEND)),
+            None
+        );
+        assert_eq!(response_headers_timeout(routes::RUN_SSE), None);
+        assert_eq!(
+            response_headers_timeout(routes::WRITE_GIT_COMMIT_MESSAGE),
+            None
+        );
+        assert_eq!(
+            response_headers_timeout(routes::GET_TEAMS),
+            Some(CURSOR_RESPONSE_HEADERS_TIMEOUT)
+        );
+    }
 
     #[tokio::test]
     async fn header_wait_stops_when_the_upstream_never_replies() {
@@ -278,7 +320,7 @@ mod tests {
         let started = Instant::now();
         let error = send_upstream(
             reqwest::Client::new().get(format!("http://{address}/")),
-            Duration::from_millis(200),
+            Some(Duration::from_millis(200)),
         )
         .await
         .unwrap_err();

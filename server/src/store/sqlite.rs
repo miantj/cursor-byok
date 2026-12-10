@@ -16,7 +16,16 @@ use super::{migrations, writer::WriteCoordinator};
 
 const CHECKPOINT_CACHE_CAPACITY: usize = 32;
 
-type CheckpointCacheEntry = (CheckpointId, Arc<Vec<CanonicalMessage>>);
+/// Messages are shared across checkpoints so consecutive checkpoints of a
+/// conversation keep one copy of their shared prefix instead of duplicating it.
+pub(crate) type SharedMessages = Arc<[Arc<CanonicalMessage>]>;
+type CheckpointCacheEntry = (CheckpointId, SharedMessages);
+
+pub(crate) fn shared_messages(
+    messages: impl IntoIterator<Item = CanonicalMessage>,
+) -> SharedMessages {
+    messages.into_iter().map(Arc::new).collect()
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct CheckpointCache {
@@ -24,24 +33,38 @@ pub(crate) struct CheckpointCache {
 }
 
 impl CheckpointCache {
-    pub(crate) fn get(&self, id: CheckpointId) -> Option<Vec<CanonicalMessage>> {
+    pub(crate) fn get(&self, id: CheckpointId) -> Option<SharedMessages> {
         let mut entries = self.entries.lock();
         let position = entries.iter().position(|(key, _)| *key == id)?;
         let entry = entries.remove(position)?;
-        let messages = entry.1.as_ref().clone();
+        let messages = entry.1.clone();
         entries.push_front(entry);
         Some(messages)
     }
 
-    pub(crate) fn put(&self, id: CheckpointId, messages: Vec<CanonicalMessage>) {
+    pub(crate) fn put(&self, id: CheckpointId, messages: SharedMessages) {
         let mut entries = self.entries.lock();
         if let Some(position) = entries.iter().position(|(key, _)| *key == id) {
             entries.remove(position);
         }
-        entries.push_front((id, Arc::new(messages)));
+        entries.push_front((id, messages));
         while entries.len() > CHECKPOINT_CACHE_CAPACITY {
             entries.pop_back();
         }
+    }
+
+    pub(crate) fn put_extended(
+        &self,
+        id: CheckpointId,
+        base: &SharedMessages,
+        additions: impl IntoIterator<Item = CanonicalMessage>,
+    ) {
+        let messages: SharedMessages = base
+            .iter()
+            .cloned()
+            .chain(additions.into_iter().map(Arc::new))
+            .collect();
+        self.put(id, messages);
     }
 }
 
@@ -59,9 +82,9 @@ impl Store {
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .pragma("cache_size", "-16000")
+            .pragma("cache_size", "-64000")
             .pragma("temp_store", "MEMORY")
-            .pragma("mmap_size", "67108864")
+            .pragma("mmap_size", "134217728")
             .busy_timeout(Duration::from_secs(5));
         let database_path = options.get_filename().to_owned();
         let pool = SqlitePoolOptions::new()

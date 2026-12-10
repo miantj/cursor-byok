@@ -695,14 +695,27 @@ fn spawn_run_request(
 ) {
     tokio::spawn(async move {
         let _finished = FinishGeneration(generation.finished.clone());
+        let log_cancelled = |stage: &'static str, conversation_id: Option<&str>| {
+            tracing::info!(
+                request_id = handle.request_id(),
+                conversation_id,
+                generation = generation.id,
+                stage,
+                "Cursor Run cancelled before starting"
+            );
+        };
         if let Some(previous_finished) = previous_finished {
             tokio::select! {
                 biased;
-                _ = generation.superseded.cancelled() => return,
+                _ = generation.superseded.cancelled() => {
+                    log_cancelled("waiting_previous", None);
+                    return;
+                }
                 _ = previous_finished.cancelled() => {}
             }
         }
         if generation.superseded.is_cancelled() {
+            log_cancelled("before_prepare", None);
             return;
         }
 
@@ -713,7 +726,10 @@ fn spawn_run_request(
         );
         let prepared = tokio::select! {
             biased;
-            _ = generation.superseded.cancelled() => return,
+            _ = generation.superseded.cancelled() => {
+                log_cancelled("prepare", None);
+                return;
+            }
             prepared = compile::prepare(
                 handle.request_id(),
                 &request,
@@ -732,6 +748,7 @@ fn spawn_run_request(
             Ok(prepared) => prepared,
             Err(error) => {
                 if generation.superseded.is_cancelled() {
+                    log_cancelled("prepare_error", None);
                     return;
                 }
                 let finish = if matches!(error, crate::Error::Cancelled) {
@@ -833,6 +850,7 @@ fn spawn_run_request(
             }
         }
         if generation.superseded.is_cancelled() {
+            log_cancelled("after_prepare", Some(prepared.conversation_id.as_str()));
             return;
         }
 
@@ -844,6 +862,12 @@ fn spawn_run_request(
             )
             .await
         {
+            tracing::info!(
+                request_id = handle.request_id(),
+                conversation_id = %prepared.conversation_id,
+                generation = generation.id,
+                "Cursor Run skipped after recent user stop"
+            );
             if !generation.superseded.is_cancelled() {
                 let _ = handle.emit(&crate::cursor::protocol::events::turn_ended(None));
                 let _ = handle
@@ -866,6 +890,7 @@ fn spawn_run_request(
         let (port, core, run_handle) = crate::run::channel(run_id.clone(), 256);
         *generation.run.lock() = Some(run_handle.clone());
         if generation.superseded.is_cancelled() {
+            log_cancelled("before_activate", Some(conversation_id.as_str()));
             run_handle.cancel();
             *generation.run.lock() = None;
             return;

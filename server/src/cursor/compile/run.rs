@@ -148,6 +148,7 @@ pub(crate) async fn prepare(
     };
     let is_subagent = matches!(&kind, RunKind::Subagent { .. });
     let hydrate_started = std::time::Instant::now();
+    let remote_gets_before = blob_sync.remote_get_count();
     let mut base_messages = if request.conversation_state.is_some() {
         Some(
             checkpoint
@@ -157,6 +158,9 @@ pub(crate) async fn prepare(
     } else {
         None
     };
+    let remote_blobs = blob_sync
+        .remote_get_count()
+        .saturating_sub(remote_gets_before);
     let hydrate_ms = hydrate_started.elapsed().as_millis();
     if let Some(trace) = blob_sync.trace() {
         let hydrated_messages = base_messages.as_deref().unwrap_or_default();
@@ -268,6 +272,7 @@ pub(crate) async fn prepare(
             conversation_id = conversation_id.as_str(),
             prefetched_blobs = request.pre_fetched_blobs.len(),
             prefetched_ms,
+            remote_blobs,
             hydrate_ms,
             context_ms,
             checkpoint_ms,

@@ -1437,6 +1437,161 @@ async fn duplicate_tool_call_id_across_rounds_does_not_wedge_the_run() {
     assert_eq!(provider.requests().len(), 3);
 }
 
+#[tokio::test]
+async fn concurrent_tool_results_settling_together_do_not_fail_completion_barrier() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    let mut first_turn = vec![ModelEvent::Start {
+        model_call_id: "model-round-burst".into(),
+    }];
+    for index in 0..5 {
+        first_turn.push(ModelEvent::ToolCallStart {
+            index,
+            call_id: format!("burst-call-{index}"),
+            name: "Read".into(),
+        });
+        first_turn.push(ModelEvent::ToolCallArgumentsDelta {
+            index,
+            delta: format!(r#"{{"path":"/tmp/f{index}"}}"#),
+        });
+        first_turn.push(ModelEvent::ToolCallEnd { index });
+    }
+    first_turn.push(ModelEvent::Done(FinishReason::ToolUse));
+    provider.push(first_turn);
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "model-round-final".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("all five done".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let handle = registry.get_or_create("burst-tool-request").await.unwrap();
+    let mut output = handle.subscribe();
+    handle
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(client_run()),
+        })
+        .await
+        .unwrap();
+    let mut seqno = 1;
+    let mut pending_execs = Vec::new();
+    let end_stream_payload: Vec<u8>;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), output.recv())
+            .await
+            .expect("burst tool round must complete without hanging")
+            .unwrap();
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            end_stream_payload = payload.to_vec();
+            break;
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                handle
+                    .command(TransportCommand::Append {
+                        seqno,
+                        message: Box::new(kv_ack(kv.id)),
+                    })
+                    .await
+                    .unwrap();
+                seqno += 1;
+            }
+            Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
+                pending_execs.push(exec.id);
+                // Flush all 5 tool results back-to-back once every call is dispatched
+                // so the engine settles the DB round while earlier MessagesCommitted
+                // events are still queued for the output loop.
+                if pending_execs.len() == 5 {
+                    for exec_id in pending_execs.drain(..) {
+                        handle
+                            .command(TransportCommand::Append {
+                                seqno,
+                                message: Box::new(pb::AgentClientMessage {
+                                    message: Some(
+                                        pb::agent_client_message::Message::ExecClientMessage(
+                                            pb::ExecClientMessage {
+                                                id: exec_id,
+                                                exec_id: String::new(),
+                                                message: Some(
+                                                    pb::exec_client_message::Message::ReadResult(
+                                                        pb::ReadResult {
+                                                            result: Some(
+                                                                pb::read_result::Result::Success(
+                                                                    pb::ReadSuccess {
+                                                                        path: "/tmp/f".into(),
+                                                                        total_lines: 1,
+                                                                        file_size: 1,
+                                                                        output: Some(
+                                                                            pb::read_success::Output::Content(
+                                                                                "ok".into(),
+                                                                            ),
+                                                                        ),
+                                                                        ..Default::default()
+                                                                    },
+                                                                ),
+                                                            ),
+                                                        },
+                                                    ),
+                                                ),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                    ),
+                                }),
+                            })
+                            .await
+                            .unwrap();
+                        seqno += 1;
+                        handle
+                            .command(TransportCommand::Append {
+                                seqno,
+                                message: Box::new(pb::AgentClientMessage {
+                                    message: Some(
+                                        pb::agent_client_message::Message::ExecClientControlMessage(
+                                            pb::ExecClientControlMessage {
+                                                message: Some(
+                                                    pb::exec_client_control_message::Message::StreamClose(
+                                                        pb::ExecClientStreamClose { id: exec_id },
+                                                    ),
+                                                ),
+                                            },
+                                        ),
+                                    ),
+                                }),
+                            })
+                            .await
+                            .unwrap();
+                        seqno += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let end_json: serde_json::Value = serde_json::from_slice(&end_stream_payload).unwrap();
+    assert!(
+        end_json.get("error").is_none(),
+        "expected clean completion without protocol error, got {end_json}"
+    );
+    assert_eq!(provider.requests().len(), 2);
+}
+
 fn client_run() -> pb::AgentClientMessage {
     let user = pb::UserMessage {
         text: "read it".into(),

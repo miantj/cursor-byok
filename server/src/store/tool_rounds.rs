@@ -11,12 +11,6 @@ use crate::{
 
 use super::{now_ms, Store};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolRoundStatus {
-    Pending,
-    Settled,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolRoundSnapshot {
     pub round_id: ToolRoundId,
@@ -25,7 +19,6 @@ pub struct ToolRoundSnapshot {
     pub assistant: ToolRoundAssistant,
     pub calls: Vec<ToolCall>,
     pub completed_call_ids: Vec<String>,
-    pub status: ToolRoundStatus,
     pub version: u64,
     pub created_at_ms: u64,
 }
@@ -128,9 +121,10 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Error::Store(format!("unknown tool round: {round_id}")))?;
-        if round.get::<&str, _>(1) != "pending" {
+        let status = round.get::<&str, _>(1);
+        if status != "pending" {
             return Err(Error::Store(format!(
-                "tool round is already settled: {round_id}"
+                "tool round is already {status}: {round_id}"
             )));
         }
         let assistant: ToolRoundAssistant = serde_json::from_str(round.get(0))?;
@@ -208,14 +202,16 @@ impl Store {
             }),
             runtime_event_id: None,
         };
-        let checkpoint = Self::append_checkpoint_tx(
-            &mut tx,
-            conversation_id,
-            run_id,
-            CheckpointId(head),
-            &[assistant_message, result_message],
-        )
-        .await?;
+        let additions = [assistant_message, result_message];
+        let (checkpoint, base) = self
+            .append_checkpoint_tx(
+                &mut tx,
+                conversation_id,
+                run_id,
+                CheckpointId(head),
+                &additions,
+            )
+            .await?;
 
         sqlx::query(
             "UPDATE tool_round_calls SET status = 'completed', completion_seq = ?,
@@ -250,6 +246,8 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.checkpoint_cache
+            .put_extended(checkpoint, &base, additions);
         Ok(ToolCommit {
             checkpoint_id: checkpoint,
             tool_round_version: (version + 1) as u64,
@@ -260,7 +258,7 @@ impl Store {
 
     pub async fn tool_round(&self, round_id: &ToolRoundId) -> Result<Option<ToolRoundSnapshot>> {
         let Some(round) = sqlx::query(
-            "SELECT run_id, base_checkpoint_id, assistant_json, status, version, created_at_ms
+            "SELECT run_id, base_checkpoint_id, assistant_json, version, created_at_ms
              FROM tool_rounds WHERE round_id = ?",
         )
         .bind(round_id.as_str())
@@ -301,13 +299,8 @@ impl Store {
             assistant: serde_json::from_str(round.get(2))?,
             calls,
             completed_call_ids: completed,
-            status: if round.get::<&str, _>(3) == "settled" {
-                ToolRoundStatus::Settled
-            } else {
-                ToolRoundStatus::Pending
-            },
-            version: round.get::<i64, _>(4) as u64,
-            created_at_ms: round.get::<i64, _>(5) as u64,
+            version: round.get::<i64, _>(3) as u64,
+            created_at_ms: round.get::<i64, _>(4) as u64,
         }))
     }
 }

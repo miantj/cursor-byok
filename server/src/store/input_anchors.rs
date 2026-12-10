@@ -13,6 +13,17 @@ impl Store {
         input_id: &str,
         base_checkpoint_id: CheckpointId,
     ) -> Result<CheckpointId> {
+        if let Some(anchored) = sqlx::query_scalar::<_, i64>(
+            "SELECT base_checkpoint_id FROM input_anchors
+             WHERE conversation_id = ? AND input_id = ?",
+        )
+        .bind(conversation_id.as_str())
+        .bind(input_id)
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            return Ok(CheckpointId(anchored));
+        }
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(

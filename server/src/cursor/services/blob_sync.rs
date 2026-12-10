@@ -2,13 +2,15 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
 };
 
-use tokio::sync::{oneshot, Mutex};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
 
 use crate::{
     cursor::protocol::proto::agent::v1 as pb,
@@ -22,6 +24,7 @@ type BlobSetSender = oneshot::Sender<Result<()>>;
 
 const SET_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const GET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_CONCURRENT_REMOTE_GETS: usize = 32;
 
 #[derive(Clone)]
 pub struct BlobSynchronizer {
@@ -36,6 +39,7 @@ struct Inner {
     set_requests: Mutex<HashMap<u32, PendingSet>>,
     acked_blobs: Mutex<HashSet<BlobId>>,
     get_requests: Mutex<HashMap<u32, PendingGet>>,
+    remote_gets: AtomicUsize,
 }
 
 struct PendingSet {
@@ -49,6 +53,29 @@ struct PendingGet {
     result: oneshot::Sender<Result<Option<Vec<u8>>>>,
 }
 
+struct PendingRequestGuard<'a, T> {
+    map: &'a Mutex<HashMap<u32, T>>,
+    id: Option<u32>,
+}
+
+impl<'a, T> PendingRequestGuard<'a, T> {
+    fn new(map: &'a Mutex<HashMap<u32, T>>, id: u32) -> Self {
+        Self { map, id: Some(id) }
+    }
+
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl<T> Drop for PendingRequestGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.map.lock().remove(&id);
+        }
+    }
+}
+
 impl BlobSynchronizer {
     pub fn new(request_id: String, store: Store, handle: TransportHandle) -> Self {
         Self {
@@ -60,8 +87,13 @@ impl BlobSynchronizer {
                 set_requests: Mutex::new(HashMap::new()),
                 acked_blobs: Mutex::new(HashSet::new()),
                 get_requests: Mutex::new(HashMap::new()),
+                remote_gets: AtomicUsize::new(0),
             }),
         }
+    }
+
+    pub fn remote_get_count(&self) -> usize {
+        self.inner.remote_gets.load(Ordering::Relaxed)
     }
 
     pub fn request_id(&self) -> &str {
@@ -96,12 +128,12 @@ impl BlobSynchronizer {
     }
 
     async fn ensure_set(&self, blob_id: &BlobId, data: &[u8]) -> Result<()> {
-        if self.inner.acked_blobs.lock().await.contains(blob_id) {
+        if self.inner.acked_blobs.lock().contains(blob_id) {
             return Ok(());
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        self.inner.set_requests.lock().await.insert(
+        self.inner.set_requests.lock().insert(
             id,
             PendingSet {
                 blob_id: blob_id.clone(),
@@ -109,7 +141,8 @@ impl BlobSynchronizer {
                 result: sender,
             },
         );
-        if let Err(error) = self.inner.handle.emit(&pb::AgentServerMessage {
+        let mut guard = PendingRequestGuard::new(&self.inner.set_requests, id);
+        self.inner.handle.emit(&pb::AgentServerMessage {
             ttft_breakdown: None,
             message: Some(pb::agent_server_message::Message::KvServerMessage(
                 pb::KvServerMessage {
@@ -123,47 +156,121 @@ impl BlobSynchronizer {
                     )),
                 },
             )),
-        }) {
-            self.inner.set_requests.lock().await.remove(&id);
-            return Err(error);
-        }
+        })?;
         let cancellation = self.inner.handle.disconnect_token();
-        let result = tokio::select! {
-            result = receiver => result.map_err(|_| Error::Protocol("KV SET response channel closed".into()))?,
+        tokio::select! {
+            result = receiver => {
+                guard.disarm();
+                result.map_err(|_| Error::Protocol("KV SET response channel closed".into()))?
+            }
             _ = cancellation.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep(SET_TIMEOUT) => Err(Error::Protocol(format!("KV SET timed out: {}", blob_id.to_base64()))),
-        };
-        if result.is_err() {
-            self.inner.set_requests.lock().await.remove(&id);
         }
-        result
     }
 
     pub async fn get(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>> {
         if let Some(data) = self.inner.store.get_blob(blob_id).await? {
-            if let Some(trace) = self.inner.handle.trace() {
-                trace.linked_blob(
-                    "blob_get",
-                    "byok_server",
-                    blob_id,
-                    serde_json::json!({
-                        "byte_count": data.len(),
-                        "source": "local_store",
-                        "status": "found",
-                    }),
-                );
-            }
+            self.trace_local_get(blob_id, data.len());
             return Ok(Some(data));
         }
+        let data = self.fetch_remote_raw(blob_id).await?;
+        if let Some(bytes) = data.as_deref() {
+            self.inner.store.put_blob(bytes, &[]).await?;
+        }
+        self.trace_remote_ok(blob_id, data.as_deref());
+        Ok(data)
+    }
+
+    pub async fn get_many(&self, blob_ids: &[BlobId]) -> Result<Vec<Option<Vec<u8>>>> {
+        if blob_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cached = self.inner.store.get_blobs_batch(blob_ids).await?;
+        if self.inner.handle.trace().is_some() {
+            for blob_id in blob_ids {
+                if let Some(bytes) = cached.get(blob_id) {
+                    self.trace_local_get(blob_id, bytes.len());
+                }
+            }
+        }
+
+        let mut missing = Vec::new();
+        let mut has_duplicates = false;
+        let mut seen = HashSet::with_capacity(blob_ids.len());
+        for blob_id in blob_ids {
+            if !seen.insert(blob_id) {
+                has_duplicates = true;
+            } else if !cached.contains_key(blob_id) {
+                missing.push(blob_id.clone());
+            }
+        }
+
+        if !missing.is_empty() {
+            let fetched: Vec<(BlobId, Option<Vec<u8>>)> = stream::iter(missing)
+                .map(|id| {
+                    let sync = self.clone();
+                    async move {
+                        let data = sync.fetch_remote_raw(&id).await?;
+                        Ok::<_, Error>((id, data))
+                    }
+                })
+                .buffer_unordered(MAX_CONCURRENT_REMOTE_GETS)
+                .try_collect()
+                .await?;
+            let to_persist: Vec<(BlobId, &[u8])> = fetched
+                .iter()
+                .filter_map(|(id, data)| data.as_deref().map(|bytes| (id.clone(), bytes)))
+                .collect();
+            if !to_persist.is_empty() {
+                self.inner.store.put_blobs_batch(&to_persist).await?;
+            }
+            for (id, data) in fetched {
+                self.trace_remote_ok(&id, data.as_deref());
+                if let Some(data) = data {
+                    cached.insert(id, data);
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(blob_ids.len());
+        for blob_id in blob_ids {
+            let data = if has_duplicates {
+                cached.get(blob_id).cloned()
+            } else {
+                cached.remove(blob_id)
+            };
+            results.push(data);
+        }
+        Ok(results)
+    }
+
+    fn trace_local_get(&self, blob_id: &BlobId, byte_count: usize) {
+        if let Some(trace) = self.inner.handle.trace() {
+            trace.linked_blob(
+                "blob_get",
+                "byok_server",
+                blob_id,
+                serde_json::json!({
+                    "byte_count": byte_count,
+                    "source": "local_store",
+                    "status": "found",
+                }),
+            );
+        }
+    }
+
+    async fn fetch_remote_raw(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>> {
+        self.inner.remote_gets.fetch_add(1, Ordering::Relaxed);
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
-        self.inner.get_requests.lock().await.insert(
+        self.inner.get_requests.lock().insert(
             id,
             PendingGet {
                 blob_id: blob_id.clone(),
                 result: sender,
             },
         );
+        let mut guard = PendingRequestGuard::new(&self.inner.get_requests, id);
         if let Err(error) = self.inner.handle.emit(&pb::AgentServerMessage {
             ttft_breakdown: None,
             message: Some(pb::agent_server_message::Message::KvServerMessage(
@@ -178,21 +285,28 @@ impl BlobSynchronizer {
                 },
             )),
         }) {
-            self.inner.get_requests.lock().await.remove(&id);
+            self.trace_remote_error(blob_id, &error);
             return Err(error);
         }
         let cancellation = self.inner.handle.disconnect_token();
         let result = tokio::select! {
-            result = receiver => result.map_err(|_| Error::Protocol("KV GET response channel closed".into()))?,
+            result = receiver => {
+                guard.disarm();
+                result.map_err(|_| Error::Protocol("KV GET response channel closed".into()))?
+            }
             _ = cancellation.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep(GET_TIMEOUT) => Err(Error::Protocol(format!("KV GET timed out: {}", blob_id.to_base64()))),
         };
-        if result.is_err() {
-            self.inner.get_requests.lock().await.remove(&id);
+        if let Err(error) = &result {
+            self.trace_remote_error(blob_id, error);
         }
+        result
+    }
+
+    fn trace_remote_ok(&self, blob_id: &BlobId, data: Option<&[u8]>) {
         if let Some(trace) = self.inner.handle.trace() {
-            match &result {
-                Ok(Some(data)) => {
+            match data {
+                Some(data) => {
                     trace.linked_blob(
                         "blob_get",
                         "cursor_client",
@@ -204,7 +318,7 @@ impl BlobSynchronizer {
                         }),
                     );
                 }
-                Ok(None) => {
+                None => {
                     trace.artifact(
                         "blob_get",
                         "cursor_client",
@@ -215,21 +329,23 @@ impl BlobSynchronizer {
                         }),
                     );
                 }
-                Err(error) => {
-                    trace.artifact(
-                        "blob_get",
-                        "cursor_client",
-                        &[],
-                        serde_json::json!({
-                            "blob_id": blob_id.to_base64(),
-                            "status": "error",
-                            "error": error.to_string(),
-                        }),
-                    );
-                }
             }
         }
-        result
+    }
+
+    fn trace_remote_error(&self, blob_id: &BlobId, error: &Error) {
+        if let Some(trace) = self.inner.handle.trace() {
+            trace.artifact(
+                "blob_get",
+                "cursor_client",
+                &[],
+                serde_json::json!({
+                    "blob_id": blob_id.to_base64(),
+                    "status": "error",
+                    "error": error.to_string(),
+                }),
+            );
+        }
     }
 
     pub async fn cache_received(&self, blob_id: &BlobId, data: &[u8]) -> Result<()> {
@@ -248,7 +364,7 @@ impl BlobSynchronizer {
     pub async fn handle_client(&self, message: pb::KvClientMessage) -> Result<()> {
         match message.message {
             Some(pb::kv_client_message::Message::SetBlobResult(result)) => {
-                if let Some(pending) = self.inner.set_requests.lock().await.remove(&message.id) {
+                if let Some(pending) = self.inner.set_requests.lock().remove(&message.id) {
                     if let Some(error) = result.error {
                         let rejected = rejected_set(&pending.blob_id, &error.message);
                         if !matches!(rejected, Error::Cancelled) {
@@ -269,7 +385,7 @@ impl BlobSynchronizer {
                             elapsed_ms = pending.sent_at.elapsed().as_millis(),
                             "Cursor acknowledged Blob SET"
                         );
-                        self.inner.acked_blobs.lock().await.insert(pending.blob_id);
+                        self.inner.acked_blobs.lock().insert(pending.blob_id);
                         let _ = pending.result.send(Ok(()));
                     }
                 } else {
@@ -281,7 +397,7 @@ impl BlobSynchronizer {
                 }
             }
             Some(pb::kv_client_message::Message::GetBlobResult(result)) => {
-                if let Some(pending) = self.inner.get_requests.lock().await.remove(&message.id) {
+                if let Some(pending) = self.inner.get_requests.lock().remove(&message.id) {
                     let value = if let Some(error) = result.error {
                         Err(Error::Protocol(format!("KV GET: {}", error.message)))
                     } else if let Some(data) = result.blob_data {
@@ -293,7 +409,6 @@ impl BlobSynchronizer {
                                 actual.to_base64()
                             )))
                         } else {
-                            self.inner.store.put_blob(&data, &[]).await?;
                             Ok(Some(data))
                         }
                     } else {
@@ -352,5 +467,19 @@ mod tests {
     #[test]
     fn get_timeout_allows_slow_cursor_responses() {
         assert_eq!(GET_TIMEOUT, Duration::from_secs(10 * 60));
+    }
+
+    #[test]
+    fn pending_request_guard_removes_entry_unless_disarmed() {
+        let map = Mutex::new(HashMap::new());
+        map.lock().insert(1, "dropped");
+        map.lock().insert(2, "disarmed");
+        {
+            let _dropped = PendingRequestGuard::new(&map, 1);
+            let mut disarmed = PendingRequestGuard::new(&map, 2);
+            disarmed.disarm();
+        }
+        assert!(!map.lock().contains_key(&1));
+        assert!(map.lock().contains_key(&2));
     }
 }

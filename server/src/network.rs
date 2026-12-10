@@ -11,6 +11,8 @@ use crate::{
 
 const LOCAL_NO_PROXY: &str = "localhost,127.0.0.0/8,::1";
 const CURSOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CURSOR_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const CURSOR_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct NetworkClients {
@@ -57,6 +59,8 @@ impl NetworkClients {
         let client = client_builder(&self.store)
             .await?
             .connect_timeout(CURSOR_CONNECT_TIMEOUT)
+            .pool_idle_timeout(CURSOR_POOL_IDLE_TIMEOUT)
+            .tcp_keepalive(CURSOR_TCP_KEEPALIVE)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         cache.cursor = Some(client.clone());

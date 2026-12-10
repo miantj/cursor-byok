@@ -253,7 +253,7 @@ pub async fn available_models(
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
-    tracing::info!(
+    tracing::debug!(
         model_count = models.len(),
         "appending BYOK models to Cursor AvailableModels"
     );
@@ -280,7 +280,7 @@ pub async fn usable_models(
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = registry.store().models().await?;
-    tracing::info!(
+    tracing::debug!(
         model_count = models.len(),
         "appending BYOK models to Cursor GetUsableModels"
     );

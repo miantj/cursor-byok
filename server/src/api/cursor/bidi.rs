@@ -187,18 +187,20 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
 
 fn decode_agent_message(encoding: &str, payload: &[u8]) -> Result<agent::AgentClientMessage> {
     agent::AgentClientMessage::decode(payload).map_err(|error| {
-        // Dump failing wire bytes once so schema drift can be diagnosed offline.
-        let dump = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".cursor-byok-v3/logs/last-failed-bidi-agent.bin");
-        let _ = std::fs::write(&dump, payload);
-        let _ = std::fs::write(
-            dump.with_extension("txt"),
-            format!(
-                "encoding={encoding}\nlen={}\nerror={error}\nhex={}\n",
-                payload.len(),
-                hex::encode(payload)
-            ),
-        );
+        #[cfg(not(test))]
+        if let Ok(data_dir) = crate::config::managed_data_dir() {
+            // Dump failing wire bytes once so schema drift can be diagnosed offline.
+            let dump = data_dir.join("logs/last-failed-bidi-agent.bin");
+            let _ = std::fs::write(&dump, payload);
+            let _ = std::fs::write(
+                dump.with_extension("txt"),
+                format!(
+                    "encoding={encoding}\nlen={}\nerror={error}\nhex={}\n",
+                    payload.len(),
+                    hex::encode(payload)
+                ),
+            );
+        }
         Error::Protocol(format!(
             "invalid BidiAppend AgentClientMessage (encoding={encoding}, len={}): {error}",
             payload.len()
@@ -220,7 +222,8 @@ pub async fn append(
     {
         return Err(Error::Protocol("Cursor parent ids are required".into()));
     }
-    let handle = if request.model_id().is_some() {
+    let is_follow_up = request.model_id().is_none();
+    let handle = if !is_follow_up {
         registry
             .get_or_create_for_append(&request.request_id, true)
             .await?
@@ -231,7 +234,13 @@ pub async fn append(
     } else {
         return Err(Error::RunNotFound(request.request_id));
     };
-    let _admission = handle.admit()?;
+    let _admission = match handle.admit() {
+        Ok(admission) => admission,
+        Err(Error::RunNotFound(_)) if is_follow_up && !handle.accepting_appends() => {
+            return Ok(ai::BidiAppendResponse {});
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(conversation_id) = request.conversation_id() {
         handle.set_conversation_id(conversation_id)?;
     }
@@ -242,15 +251,27 @@ pub async fn append(
         request.message.message.as_ref(),
         Some(agent::agent_client_message::Message::ClientHeartbeat(_))
     ) {
-        handle.emit(&events::heartbeat())?;
+        match handle.emit(&events::heartbeat()) {
+            Ok(()) => {}
+            Err(Error::RunNotFound(_)) if is_follow_up && !handle.accepting_appends() => {
+                return Ok(ai::BidiAppendResponse {});
+            }
+            Err(error) => return Err(error),
+        }
     }
-    handle
+    match handle
         .command(TransportCommand::Append {
             seqno: request.seqno,
             message: Box::new(request.message),
         })
-        .await?;
-    Ok(ai::BidiAppendResponse {})
+        .await
+    {
+        Ok(()) => Ok(ai::BidiAppendResponse {}),
+        Err(Error::RunNotFound(_)) if is_follow_up && !handle.accepting_appends() => {
+            Ok(ai::BidiAppendResponse {})
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn append_response() -> axum::http::Response<axum::body::Body> {
@@ -305,5 +326,59 @@ mod tests {
         assert_eq!(state.user_time_zone.as_deref(), Some("Asia/Shanghai"));
         assert_eq!(state.turns_cleared, Some(true));
         assert_eq!(request.emit_model_call_usage, Some(true));
+    }
+
+    #[tokio::test]
+    async fn follow_up_append_during_transport_closing_is_ignored() {
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::{
+            cursor::{
+                prompting::{PromptAssets, PromptCompiler},
+                transport::TransportRegistry,
+            },
+            model::ModelInvocation,
+            provider::{Provider, ProviderStream},
+            store::Store,
+        };
+
+        struct UnusedProvider;
+        impl Provider for UnusedProvider {
+            fn stream(&self, _: ModelInvocation, _: CancellationToken) -> ProviderStream {
+                panic!("closing append must not start a provider")
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("bidi.db").display()
+        ))
+        .await
+        .unwrap();
+        let registry = TransportRegistry::new(
+            store,
+            Arc::new(UnusedProvider),
+            PromptCompiler::new(PromptAssets::embedded().unwrap()),
+        );
+        let handle = registry.get_or_create("closing-req").await.unwrap();
+        handle.begin_close();
+
+        super::append(
+            &registry,
+            super::DecodedAppend {
+                request_id: "closing-req".into(),
+                seqno: 1,
+                message: pb::AgentClientMessage {
+                    message: Some(pb::agent_client_message::Message::ClientHeartbeat(
+                        pb::ClientHeartbeat {},
+                    )),
+                },
+            },
+            None,
+        )
+        .await
+        .expect("tail BidiAppend during closing window should succeed");
     }
 }

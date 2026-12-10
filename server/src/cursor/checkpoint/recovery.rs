@@ -39,17 +39,14 @@ impl CheckpointBuilder {
             .iter()
             .map(|raw_id| BlobId::from_bytes(raw_id))
             .collect::<Result<Vec<_>>>()?;
-        let fetched = futures_util::future::try_join_all(ids.iter().map(|id| async move {
-            self.sync
-                .get(id)
-                .await?
-                .ok_or_else(|| Error::Protocol(format!("missing message Blob {}", id.to_base64())))
-        }))
-        .await?;
+        let fetched = self.sync.get_many(&ids).await?;
         let mut messages = Vec::with_capacity(ids.len());
-        for (ordinal, (id, data)) in ids.iter().zip(fetched.iter()).enumerate() {
+        for (ordinal, (id, data)) in ids.iter().zip(fetched.into_iter()).enumerate() {
+            let data = data.ok_or_else(|| {
+                Error::Protocol(format!("missing message Blob {}", id.to_base64()))
+            })?;
             messages.push(messages::decode(
-                data,
+                &data,
                 format!("cursor-root:{}:{ordinal}", id.to_base64()),
             )?);
         }

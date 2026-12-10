@@ -1,4 +1,6 @@
 //! Persists immutable internal Conversation checkpoints.
+use std::sync::Arc;
+
 use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, Transaction};
 
@@ -7,7 +9,11 @@ use crate::{
     Error, Result,
 };
 
-use super::{now_ms, Store};
+use super::{
+    now_ms,
+    sqlite::{shared_messages, SharedMessages},
+    Store,
+};
 
 impl Store {
     pub async fn ensure_conversation(
@@ -25,14 +31,38 @@ impl Store {
         &self,
         checkpoint_id: CheckpointId,
     ) -> Result<Vec<CanonicalMessage>> {
+        let messages = self.load_checkpoint_messages_shared(checkpoint_id).await?;
+        Ok(messages
+            .iter()
+            .map(|message| message.as_ref().clone())
+            .collect())
+    }
+
+    pub(crate) async fn load_checkpoint_messages_shared(
+        &self,
+        checkpoint_id: CheckpointId,
+    ) -> Result<SharedMessages> {
         if let Some(cached) = self.checkpoint_cache.get(checkpoint_id) {
             return Ok(cached);
         }
         let mut tx = self.pool.begin().await?;
         let messages = Self::load_checkpoint_messages_tx(&mut tx, checkpoint_id.0).await?;
         tx.commit().await?;
-        self.checkpoint_cache.put(checkpoint_id, messages.clone());
-        Ok(messages)
+        let shared = shared_messages(messages);
+        self.checkpoint_cache.put(checkpoint_id, shared.clone());
+        Ok(shared)
+    }
+
+    async fn load_checkpoint_messages_shared_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        checkpoint_id: CheckpointId,
+    ) -> Result<SharedMessages> {
+        if let Some(cached) = self.checkpoint_cache.get(checkpoint_id) {
+            return Ok(cached);
+        }
+        let messages = Self::load_checkpoint_messages_tx(tx, checkpoint_id.0).await?;
+        Ok(shared_messages(messages))
     }
 
     pub async fn load_current_messages(
@@ -59,10 +89,16 @@ impl Store {
         additions: &[CanonicalMessage],
     ) -> Result<(CheckpointId, usize)> {
         let mut checkpoint = base_checkpoint_id;
-        let mut messages = self.load_checkpoint_messages(checkpoint).await?;
+        let base = self.load_checkpoint_messages_shared(checkpoint).await?;
+        let mut messages: Vec<&CanonicalMessage> = base.iter().map(Arc::as_ref).collect();
+        let mut hasher = Sha256::new();
+        for message in &messages {
+            hash_message(&mut hasher, message)?;
+        }
         for (index, addition) in additions.iter().enumerate() {
-            messages.push(addition.clone());
-            let digest = message_digest(&messages)?;
+            messages.push(addition);
+            hash_message(&mut hasher, addition)?;
+            let digest: [u8; 32] = hasher.clone().finalize().into();
             let child = sqlx::query_scalar::<_, i64>(
                 "SELECT checkpoint_id FROM conversation_checkpoints
                  WHERE conversation_id = ? AND parent_checkpoint_id = ? AND state_digest = ?",
@@ -76,7 +112,13 @@ impl Store {
             let Some(child) = child else {
                 return Ok((checkpoint, index));
             };
-            if self.load_checkpoint_messages(child).await? != messages {
+            let child_messages = self.load_checkpoint_messages_shared(child).await?;
+            if child_messages.len() != messages.len()
+                || !child_messages
+                    .iter()
+                    .zip(messages.iter())
+                    .all(|(left, right)| left.as_ref() == *right)
+            {
                 return Ok((checkpoint, index));
             }
             checkpoint = child;
@@ -100,8 +142,26 @@ impl Store {
         .await?
         {
             let checkpoint = CheckpointId(existing);
-            self.checkpoint_cache.put(checkpoint, messages.to_vec());
+            if self.checkpoint_cache.get(checkpoint).is_none() {
+                self.checkpoint_cache
+                    .put(checkpoint, shared_messages(messages.iter().cloned()));
+            }
             return Ok(checkpoint);
+        }
+        // Warm the current checkpoint outside the global write lock so the
+        // write transaction does not hold SQLite exclusively during recursive
+        // lineage reads and JSON deserialization.
+        if let Some(current_id) = sqlx::query_scalar::<_, i64>(
+            "SELECT current_checkpoint_id FROM conversations
+             WHERE conversation_id = ? AND current_checkpoint_id IS NOT NULL",
+        )
+        .bind(conversation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            let _ = self
+                .load_checkpoint_messages_shared(CheckpointId(current_id))
+                .await?;
         }
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -119,8 +179,15 @@ impl Store {
             return Ok(CheckpointId(existing));
         }
 
-        let current_messages = Self::load_checkpoint_messages_tx(&mut tx, current.0).await?;
-        let (parent, additions) = if messages.starts_with(&current_messages) {
+        let current_messages = self
+            .load_checkpoint_messages_shared_tx(&mut tx, current)
+            .await?;
+        let extends_current = messages.len() >= current_messages.len()
+            && messages
+                .iter()
+                .zip(current_messages.iter())
+                .all(|(left, right)| left == right.as_ref());
+        let (parent, additions) = if extends_current {
             (current, &messages[current_messages.len()..])
         } else {
             let root: i64 = sqlx::query_scalar(
@@ -135,7 +202,16 @@ impl Store {
         let checkpoint =
             Self::insert_checkpoint_tx(&mut tx, conversation_id, parent, additions, digest).await?;
         tx.commit().await?;
-        self.checkpoint_cache.put(checkpoint, messages.to_vec());
+        if extends_current {
+            self.checkpoint_cache.put_extended(
+                checkpoint,
+                &current_messages,
+                additions.iter().cloned(),
+            );
+        } else {
+            self.checkpoint_cache
+                .put(checkpoint, shared_messages(messages.iter().cloned()));
+        }
         Ok(checkpoint)
     }
 
@@ -149,9 +225,8 @@ impl Store {
         if additions.is_empty() {
             return Ok(expected);
         }
-        let mut full = self.load_checkpoint_messages(expected).await?;
-        full.extend_from_slice(additions);
-        let digest = message_digest(&full)?;
+        let base = self.load_checkpoint_messages_shared(expected).await?;
+        let digest = message_digest_iter(base.iter().map(Arc::as_ref).chain(additions))?;
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let checkpoint = Self::append_checkpoint_with_digest_tx(
@@ -164,7 +239,8 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
-        self.checkpoint_cache.put(checkpoint, full);
+        self.checkpoint_cache
+            .put_extended(checkpoint, &base, additions.iter().cloned());
         Ok(checkpoint)
     }
 
@@ -218,7 +294,8 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        self.checkpoint_cache.put(checkpoint, messages.to_vec());
+        self.checkpoint_cache
+            .put(checkpoint, shared_messages(messages.iter().cloned()));
         Ok(checkpoint)
     }
 
@@ -229,13 +306,13 @@ impl Store {
         expected: CheckpointId,
         message: &CanonicalMessage,
     ) -> Result<(CheckpointId, bool)> {
-        let mut full = self.load_checkpoint_messages(expected).await?;
-        if let Some(existing) = full.iter().find(|existing| {
+        let base = self.load_checkpoint_messages_shared(expected).await?;
+        if let Some(existing) = base.iter().find(|existing| {
             existing.message_id == message.message_id
                 || message.runtime_event_id.is_some()
                     && existing.runtime_event_id == message.runtime_event_id
         }) {
-            return if existing == message {
+            return if existing.as_ref() == message {
                 Ok((expected, false))
             } else {
                 Err(Error::Store(format!(
@@ -244,8 +321,8 @@ impl Store {
                 )))
             };
         }
-        full.push(message.clone());
-        let digest = message_digest(&full)?;
+        let digest =
+            message_digest_iter(base.iter().map(Arc::as_ref).chain(std::iter::once(message)))?;
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let checkpoint = Self::append_checkpoint_with_digest_tx(
@@ -258,21 +335,24 @@ impl Store {
         )
         .await?;
         tx.commit().await?;
-        self.checkpoint_cache.put(checkpoint, full);
+        self.checkpoint_cache
+            .put_extended(checkpoint, &base, std::iter::once(message.clone()));
         Ok((checkpoint, true))
     }
 
     pub(crate) async fn append_checkpoint_tx(
+        &self,
         tx: &mut Transaction<'_, Sqlite>,
         conversation_id: &ConversationId,
         run_id: &RunId,
         expected: CheckpointId,
         additions: &[CanonicalMessage],
-    ) -> Result<CheckpointId> {
-        let mut full = Self::load_checkpoint_messages_tx(tx, expected.0).await?;
-        full.extend_from_slice(additions);
-        let digest = message_digest(&full)?;
-        Self::append_checkpoint_with_digest_tx(
+    ) -> Result<(CheckpointId, SharedMessages)> {
+        let base = self
+            .load_checkpoint_messages_shared_tx(tx, expected)
+            .await?;
+        let digest = message_digest_iter(base.iter().map(Arc::as_ref).chain(additions))?;
+        let checkpoint = Self::append_checkpoint_with_digest_tx(
             tx,
             conversation_id,
             run_id,
@@ -280,7 +360,8 @@ impl Store {
             additions,
             digest,
         )
-        .await
+        .await?;
+        Ok((checkpoint, base))
     }
 
     async fn append_checkpoint_with_digest_tx(
@@ -374,11 +455,224 @@ impl Store {
 }
 
 pub(crate) fn message_digest(messages: &[CanonicalMessage]) -> Result<[u8; 32]> {
+    message_digest_iter(messages.iter())
+}
+
+fn hash_message(hasher: &mut Sha256, message: &CanonicalMessage) -> Result<()> {
+    let bytes = serde_json::to_vec(message)?;
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+    Ok(())
+}
+
+fn message_digest_iter<'a>(
+    messages: impl IntoIterator<Item = &'a CanonicalMessage>,
+) -> Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     for message in messages {
-        let bytes = serde_json::to_vec(message)?;
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(bytes);
+        hash_message(&mut hasher, message)?;
     }
     Ok(hasher.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        model::{
+            ModelLatency, ModelSpec, Origin, PreparedRun, PromptSpec, ReasoningSpec, Role,
+            RunAction, RunKind, ToolCall, ToolResult, ToolRoundAssistant, ToolRoundId,
+        },
+        store::sqlite::CheckpointCache,
+    };
+
+    fn user_message(id: &str, text: &str) -> CanonicalMessage {
+        CanonicalMessage::text(id, Role::User, Origin::User, text)
+    }
+
+    async fn temp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoints.db");
+        let store = Store::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (dir, store)
+    }
+
+    fn prepared_run(
+        run_id: &str,
+        conversation_id: &ConversationId,
+        base: CheckpointId,
+    ) -> PreparedRun {
+        PreparedRun {
+            run_id: RunId::new(run_id),
+            cursor_request_id: Some("req".into()),
+            conversation_id: conversation_id.clone(),
+            kind: RunKind::Root,
+            model: ModelSpec {
+                model_id: "test-model".into(),
+                display_name: None,
+                reasoning: ReasoningSpec::default(),
+                latency: ModelLatency::Standard,
+                max_output_tokens: None,
+                context_window_tokens: None,
+                supports_image_generation: false,
+                extra_params: serde_json::Value::Null,
+            },
+            prompt: PromptSpec {
+                instructions: String::new(),
+                tools: Vec::new(),
+            },
+            initial_messages: Vec::new(),
+            action: RunAction::Start,
+            base_checkpoint_id: base,
+        }
+    }
+
+    #[test]
+    fn checkpoint_cache_evicts_lru_and_shares_extended_prefix() {
+        let cache = CheckpointCache::default();
+        let base = shared_messages([user_message("m1", "first")]);
+        cache.put(CheckpointId(1), base.clone());
+        cache.put_extended(CheckpointId(2), &base, [user_message("m2", "second")]);
+
+        let cached_parent = cache.get(CheckpointId(1)).unwrap();
+        let cached_child = cache.get(CheckpointId(2)).unwrap();
+        assert_eq!(cached_child.len(), 2);
+        assert!(Arc::ptr_eq(&cached_parent[0], &cached_child[0]));
+
+        // Touching id=1 keeps it hot while 3..=33 push out id=2 first.
+        let _ = cache.get(CheckpointId(1));
+        for id in 3..=33 {
+            cache.put(CheckpointId(id), shared_messages([]));
+        }
+        assert!(cache.get(CheckpointId(1)).is_some());
+        assert!(cache.get(CheckpointId(2)).is_none());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_writes_share_prefix_arcs_across_all_paths() {
+        let (_dir, store) = temp_store().await;
+        let conversation = ConversationId::new("shared-conv");
+        let m1 = user_message("m1", "hello");
+        let m2 = user_message("m2", "append");
+        let m3 = user_message("m3", "once");
+
+        let c1 = store
+            .import_checkpoint(&conversation, std::slice::from_ref(&m1))
+            .await
+            .unwrap();
+        let c1_cached = store.checkpoint_cache.get(c1).unwrap();
+
+        // Re-importing an existing checkpoint must preserve its shared entry.
+        let c1_again = store
+            .import_checkpoint(&conversation, std::slice::from_ref(&m1))
+            .await
+            .unwrap();
+        assert_eq!(c1_again, c1);
+        assert!(Arc::ptr_eq(
+            &c1_cached[0],
+            &store.checkpoint_cache.get(c1).unwrap()[0]
+        ));
+
+        let claimed = store
+            .claim_run(&prepared_run("run-1", &conversation, c1))
+            .await
+            .unwrap();
+        assert_eq!(claimed.head_checkpoint_id, c1);
+
+        let c2 = store
+            .append_checkpoint(
+                &conversation,
+                &claimed.run_id,
+                c1,
+                std::slice::from_ref(&m2),
+            )
+            .await
+            .unwrap();
+        let c2_cached = store.checkpoint_cache.get(c2).unwrap();
+        assert_eq!(c2_cached.len(), 2);
+        assert!(Arc::ptr_eq(&c1_cached[0], &c2_cached[0]));
+
+        let (c3, inserted) = store
+            .append_message_once(&conversation, &claimed.run_id, c2, &m3)
+            .await
+            .unwrap();
+        assert!(inserted);
+        let c3_cached = store.checkpoint_cache.get(c3).unwrap();
+        assert_eq!(c3_cached.len(), 3);
+        assert!(Arc::ptr_eq(&c1_cached[0], &c3_cached[0]));
+        assert!(Arc::ptr_eq(&c2_cached[1], &c3_cached[1]));
+
+        // Tool round commit must populate the cache and share all prior messages.
+        let round_id = ToolRoundId::new("round-1");
+        store
+            .create_tool_round(
+                &round_id,
+                &claimed.run_id,
+                c3,
+                &ToolRoundAssistant {
+                    text: String::new(),
+                    thinking: String::new(),
+                    model_call_id: "call-1".into(),
+                    replay_state: None,
+                },
+                &[ToolCall {
+                    index: 0,
+                    call_id: "call-1".into(),
+                    model_call_id: "call-1".into(),
+                    name: "Read".into(),
+                    arguments_text: r#"{"path":"a.rs"}"#.into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                    argument_error: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+        let commit = store
+            .commit_tool_result(
+                &conversation,
+                &claimed.run_id,
+                &round_id,
+                &ToolResult {
+                    call_id: "call-1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    image: None,
+                },
+            )
+            .await
+            .unwrap();
+        let c4_cached = store.checkpoint_cache.get(commit.checkpoint_id).unwrap();
+        assert_eq!(c4_cached.len(), 5);
+        assert!(Arc::ptr_eq(&c1_cached[0], &c4_cached[0]));
+        assert!(Arc::ptr_eq(&c2_cached[1], &c4_cached[1]));
+        assert!(Arc::ptr_eq(&c3_cached[2], &c4_cached[2]));
+
+        // Importing a checkpoint extending current head shares the cached prefix.
+        let mut extended = store
+            .load_checkpoint_messages(commit.checkpoint_id)
+            .await
+            .unwrap();
+        extended.push(user_message("m4", "imported-tail"));
+        let c5 = store
+            .import_checkpoint(&conversation, &extended)
+            .await
+            .unwrap();
+        let c5_cached = store.checkpoint_cache.get(c5).unwrap();
+        assert_eq!(c5_cached.len(), 6);
+        for index in 0..5 {
+            assert!(Arc::ptr_eq(&c4_cached[index], &c5_cached[index]));
+        }
+
+        // Prefix matching agrees with stored lineage.
+        let (matched, count) = store
+            .match_checkpoint_prefix(&conversation, c1, &[m2, m3])
+            .await
+            .unwrap();
+        assert_eq!((matched, count), (c3, 2));
+    }
 }

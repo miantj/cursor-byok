@@ -52,15 +52,29 @@ impl Store {
             return Ok(());
         }
 
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT payload_json FROM messages
-             WHERE conversation_id = ? AND (message_id = ? OR runtime_event_id = ?)",
-        )
-        .bind(conversation_id.as_str())
-        .bind(&message.message_id)
-        .bind(&message.runtime_event_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+        let existing: Option<String> = match message.runtime_event_id.as_deref() {
+            Some(event_id) => {
+                sqlx::query_scalar(
+                    "SELECT payload_json FROM messages
+                     WHERE conversation_id = ? AND (message_id = ? OR runtime_event_id = ?)",
+                )
+                .bind(conversation_id.as_str())
+                .bind(&message.message_id)
+                .bind(event_id)
+                .fetch_optional(&mut **tx)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT payload_json FROM messages
+                     WHERE conversation_id = ? AND message_id = ?",
+                )
+                .bind(conversation_id.as_str())
+                .bind(&message.message_id)
+                .fetch_optional(&mut **tx)
+                .await?
+            }
+        };
         match existing {
             Some(existing) if existing == payload => Ok(()),
             Some(_) => Err(Error::Store(format!(

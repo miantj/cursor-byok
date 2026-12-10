@@ -51,8 +51,11 @@ pub(crate) fn error_detail(error: &dyn std::error::Error) -> String {
     let mut detail = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
-        detail.push_str(": ");
-        detail.push_str(&cause.to_string());
+        let cause_text = cause.to_string();
+        if !cause_text.is_empty() && !detail.ends_with(&cause_text) {
+            detail.push_str(": ");
+            detail.push_str(&cause_text);
+        }
         source = cause.source();
     }
     detail
@@ -174,6 +177,15 @@ mod tests {
     #[test]
     fn error_detail_keeps_the_source_chain() {
         assert_eq!(error_detail(&Wrap(Leaf)), "sending: reset");
+    }
+
+    #[test]
+    fn error_detail_deduplicates_inlined_source_display() {
+        let error = Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "operation timed out",
+        ));
+        assert_eq!(error_detail(&error), "io error: operation timed out");
     }
 
     #[tokio::test]

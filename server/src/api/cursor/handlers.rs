@@ -36,7 +36,7 @@ mod bugbot_tests;
 #[path = "model_selection_tests.rs"]
 mod model_selection_tests;
 
-const MISSING_MODEL_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const MISSING_MODEL_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub fn router(
     registry: TransportRegistry,

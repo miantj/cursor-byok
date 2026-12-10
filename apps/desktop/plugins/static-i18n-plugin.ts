@@ -404,14 +404,26 @@ function analyzeTCalls(
   return { records, replacements }
 }
 
-function collectCatalog(sourceRoot: string) {
+interface CachedTransform {
+  code: string
+  replacements: CallReplacement[]
+}
+
+function collectCatalog(
+  sourceRoot: string,
+  cache?: Map<string, CachedTransform>
+) {
   const records: MessageRecord[] = []
   walkSourceFiles(sourceRoot, (filePath) => {
     const cleanPath = normalizePath(filePath)
     if (!isSourceFile(cleanPath) || isExcludedFile(sourceRoot, cleanPath)) return
-    records.push(
-      ...analyzeTCalls(fs.readFileSync(cleanPath, "utf8"), cleanPath, sourceRoot).records
-    )
+    const code = fs.readFileSync(cleanPath, "utf8")
+    if (!/\bt\s*\(/.test(code)) return
+    const analysis = analyzeTCalls(code, cleanPath, sourceRoot)
+    records.push(...analysis.records)
+    if (cache && analysis.replacements.length) {
+      cache.set(cleanPath, { code, replacements: analysis.replacements })
+    }
   })
   return mergeMessageRecords(records)
 }
@@ -443,6 +455,7 @@ function injectRuntimeImport(code: string, replacements: CallReplacement[]): str
 
 export function staticI18nPlugin(): Plugin {
   let sourceRoot = path.join(process.cwd(), "src")
+  const transformCache = new Map<string, CachedTransform>()
   const shouldScan =
     process.argv.includes("--scan") || process.env.STATIC_I18N_SCAN === "true"
 
@@ -453,16 +466,22 @@ export function staticI18nPlugin(): Plugin {
       sourceRoot = path.join(config.root, "src")
     },
     buildStart() {
-      const catalog = collectCatalog(sourceRoot)
+      transformCache.clear()
+      const catalog = collectCatalog(sourceRoot, transformCache)
       if (shouldScan) syncCatalogFiles(sourceRoot, catalog)
       validateTranslations(sourceRoot, catalog.entries, !shouldScan)
     },
     transform(code, id) {
       if (!isSourceFile(id) || isExcludedFile(sourceRoot, id)) return null
       if (!/\bt\s*\(/.test(code)) return null
-      const analysis = analyzeTCalls(code, normalizePath(stripQuery(id)), sourceRoot)
-      if (!analysis.replacements.length) return null
-      return { code: injectRuntimeImport(code, analysis.replacements), map: null }
+      const cleanPath = normalizePath(stripQuery(id))
+      const cached = transformCache.get(cleanPath)
+      const replacements =
+        cached && cached.code === code
+          ? cached.replacements
+          : analyzeTCalls(code, cleanPath, sourceRoot).replacements
+      if (!replacements.length) return null
+      return { code: injectRuntimeImport(code, replacements), map: null }
     }
   }
 }

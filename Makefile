@@ -1,6 +1,6 @@
 LOCAL_TAURI_SIGNING_KEY := $(CURDIR)/.tauri/cursor-byok.local.key
 
-.PHONY: check dev-web dev-server dev-desktop build-web build-server build-desktop build-docker
+.PHONY: check dev-web dev-server dev-desktop build-web build-server build-desktop build-desktop-release build-docker
 
 check:
 	cargo fmt --all -- --check
@@ -35,7 +35,14 @@ $(LOCAL_TAURI_SIGNING_KEY):
 	@apps/desktop/node_modules/.bin/tauri signer generate --ci --write-keys "$@" >/dev/null
 	@chmod 600 "$@" "$@.pub"
 
-build-desktop: $(LOCAL_TAURI_SIGNING_KEY)
+build-desktop:
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		npm --prefix apps/desktop run tauri:build -- --bundles app --no-sign --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --profile local-release; \
+	else \
+		npm --prefix apps/desktop run tauri:build -- --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --profile local-release; \
+	fi
+
+build-desktop-release: $(LOCAL_TAURI_SIGNING_KEY)
 	TAURI_SIGNING_PRIVATE_KEY="$(LOCAL_TAURI_SIGNING_KEY)" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" npm --prefix apps/desktop run tauri:build
 endif
 

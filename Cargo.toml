@@ -27,3 +27,16 @@ opt-level = "z"
 lto = "thin"
 strip = "symbols"
 panic = "abort"
+
+# Fast local desktop packaging: keep third-party crates optimized while enabling
+# incremental compilation and skipping cross-crate LTO for workspace crates.
+[profile.local-release]
+inherits = "release"
+opt-level = 0
+lto = false
+codegen-units = 256
+incremental = true
+strip = "none"
+
+[profile.local-release.package."*"]
+opt-level = 2

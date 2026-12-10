@@ -289,6 +289,25 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
+            "UPDATE tool_round_calls SET status = 'cancelled'
+             WHERE status = 'pending'
+               AND round_id IN (
+                   SELECT round_id FROM tool_rounds
+                   WHERE status = 'pending'
+                     AND run_id IN (SELECT run_id FROM runs WHERE status = 'running')
+               )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tool_rounds SET status = 'cancelled', updated_at_ms = ?
+             WHERE status = 'pending'
+               AND run_id IN (SELECT run_id FROM runs WHERE status = 'running')",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
             "UPDATE runs SET status = 'failed', failure_category = 'process',
              failure_summary = 'server stopped while the run was still active',
              updated_at_ms = ?
@@ -374,6 +393,24 @@ impl Store {
         .bind(now)
         .bind(call_error_kind)
         .bind(call_error_message)
+        .bind(run_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tool_round_calls SET status = 'cancelled'
+             WHERE status = 'pending'
+               AND round_id IN (
+                   SELECT round_id FROM tool_rounds WHERE run_id = ? AND status = 'pending'
+               )",
+        )
+        .bind(run_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tool_rounds SET status = 'cancelled', updated_at_ms = ?
+             WHERE run_id = ? AND status = 'pending'",
+        )
+        .bind(now)
         .bind(run_id.as_str())
         .execute(&mut *tx)
         .await?;
@@ -594,5 +631,127 @@ mod tests {
         assert_eq!(status, "failed");
         assert_eq!(summary, "server stopped while the run was still active");
         assert_eq!(active, None);
+    }
+
+    #[tokio::test]
+    async fn finish_and_abandon_cancel_pending_tool_rounds() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        let conversation = ConversationId::new("conversation");
+        let checkpoint = store.ensure_conversation(&conversation).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO runs (run_id, conversation_id, base_checkpoint_id, head_checkpoint_id,
+             run_kind, status, created_at_ms, updated_at_ms)
+             VALUES ('cancelled-run', 'conversation', ?, ?, 'root', 'running', 1, 1)",
+        )
+        .bind(checkpoint.0)
+        .bind(checkpoint.0)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE conversations SET active_run_id = 'cancelled-run'
+             WHERE conversation_id = 'conversation'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tool_rounds (round_id, run_id, base_checkpoint_id, assistant_json,
+             status, created_at_ms, updated_at_ms)
+             VALUES ('cancelled-round', 'cancelled-run', ?, '{}', 'pending', 1, 1)",
+        )
+        .bind(checkpoint.0)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tool_round_calls
+             (round_id, call_index, call_id, model_call_id, name, arguments_json, status)
+             VALUES
+             ('cancelled-round', 0, 'done-call', 'm1', 'Read', '{}', 'completed'),
+             ('cancelled-round', 1, 'pending-call', 'm1', 'Read', '{}', 'pending')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        store
+            .finish_run(
+                &RunId::new("cancelled-run"),
+                RunStatus::Cancelled,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let round_status: String =
+            sqlx::query_scalar("SELECT status FROM tool_rounds WHERE round_id = 'cancelled-round'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let done_call_status: String = sqlx::query_scalar(
+            "SELECT status FROM tool_round_calls WHERE round_id = 'cancelled-round' AND call_id = 'done-call'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let pending_call_status: String = sqlx::query_scalar(
+            "SELECT status FROM tool_round_calls WHERE round_id = 'cancelled-round' AND call_id = 'pending-call'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(round_status, "cancelled");
+        assert_eq!(done_call_status, "completed");
+        assert_eq!(pending_call_status, "cancelled");
+
+        // Also verify fail_abandoned_runs on reconnect cancels orphaned pending tool rounds.
+        sqlx::query(
+            "INSERT INTO runs (run_id, conversation_id, base_checkpoint_id, head_checkpoint_id,
+             run_kind, status, created_at_ms, updated_at_ms)
+             VALUES ('abandoned-run', 'conversation', ?, ?, 'root', 'running', 2, 2)",
+        )
+        .bind(checkpoint.0)
+        .bind(checkpoint.0)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tool_rounds (round_id, run_id, base_checkpoint_id, assistant_json,
+             status, created_at_ms, updated_at_ms)
+             VALUES ('abandoned-round', 'abandoned-run', ?, '{}', 'pending', 2, 2)",
+        )
+        .bind(checkpoint.0)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tool_round_calls
+             (round_id, call_index, call_id, model_call_id, name, arguments_json, status)
+             VALUES ('abandoned-round', 0, 'abandoned-call', 'm2', 'Read', '{}', 'pending')",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        drop(store);
+
+        let store = Store::connect(&url).await.unwrap();
+        let abandoned_round: String =
+            sqlx::query_scalar("SELECT status FROM tool_rounds WHERE round_id = 'abandoned-round'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        let abandoned_call: String = sqlx::query_scalar(
+            "SELECT status FROM tool_round_calls WHERE round_id = 'abandoned-round' AND call_id = 'abandoned-call'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(abandoned_round, "cancelled");
+        assert_eq!(abandoned_call, "cancelled");
     }
 }

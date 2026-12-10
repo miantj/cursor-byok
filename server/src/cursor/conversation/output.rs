@@ -31,7 +31,7 @@ use crate::{
     },
     model::{ConversationId, ToolCall, ToolRoundId, Usage},
     run::{CommandResult, CommitCause, RunEvent, RunFailure, RunHandle, RunOutcome, RunSession},
-    store::{Store, ToolRoundStatus},
+    store::Store,
     Error, Result,
 };
 
@@ -296,11 +296,11 @@ impl ConversationOutput {
                         presentation.discard_model_output();
                     }
                     RunEvent::ModelAttemptFailed { attempt, message } => {
-                        tracing::warn!(
+                        tracing::debug!(
                             run_id = %self.run.run_id(),
                             attempt,
                             %message,
-                            "retrying model call from current checkpoint"
+                            "clearing partial cursor tool presentation for model retry"
                         );
                         presentation.finish_model_attempt();
                         for call in calls.values_mut() {
@@ -556,27 +556,28 @@ impl ConversationOutput {
                         if let CommitCause::ToolResult {
                             call_id,
                             interrupted,
+                            settled,
                         } = &state.cause
                         {
-                            let snapshot = self
-                                .store
-                                .tool_round(active_round.as_ref().ok_or_else(|| {
-                                    Error::Protocol("tool commit has no active round".into())
-                                })?)
-                                .await?
-                                .ok_or_else(|| {
-                                    Error::Store("active tool round disappeared".into())
-                                })?;
-                            let call = snapshot
-                                .calls
-                                .iter()
-                                .find(|call| call.call_id == *call_id)
-                                .ok_or_else(|| {
-                                    Error::Protocol(format!(
-                                        "committed call is absent from tool round: {call_id}"
-                                    ))
-                                })?;
                             if !interrupted {
+                                let snapshot = self
+                                    .store
+                                    .tool_round(active_round.as_ref().ok_or_else(|| {
+                                        Error::Protocol("tool commit has no active round".into())
+                                    })?)
+                                    .await?
+                                    .ok_or_else(|| {
+                                        Error::Store("active tool round disappeared".into())
+                                    })?;
+                                let call = snapshot
+                                    .calls
+                                    .iter()
+                                    .find(|call| call.call_id == *call_id)
+                                    .ok_or_else(|| {
+                                        Error::Protocol(format!(
+                                            "committed call is absent from tool round: {call_id}"
+                                        ))
+                                    })?;
                                 let completion = completions.remove(call_id).ok_or_else(|| {
                                     Error::Protocol(format!(
                                         "core committed a tool result without typed Cursor state: {call_id}"
@@ -587,7 +588,7 @@ impl ConversationOutput {
                                 presentation.tool_completed(&completion);
                             }
                             completed.insert(call_id.clone());
-                            tool_round_settled = snapshot.status == ToolRoundStatus::Settled;
+                            tool_round_settled = *settled;
                         }
                         let final_turn = state.cause == CommitCause::FinalTurn;
                         if let CommitCause::Compaction { summary } = &state.cause {

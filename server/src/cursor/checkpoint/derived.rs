@@ -121,10 +121,16 @@ impl CheckpointBuilder {
     }
 
     async fn base_todo_state(&self) -> Result<serde_json::Value> {
-        let mut todos = Vec::with_capacity(self.base.todos.len());
-        for raw_id in &self.base.todos {
-            let id = BlobId::from_bytes(raw_id)?;
-            let data = self.sync.get(&id).await?.ok_or_else(|| {
+        let ids = self
+            .base
+            .todos
+            .iter()
+            .map(|raw_id| BlobId::from_bytes(raw_id))
+            .collect::<Result<Vec<_>>>()?;
+        let fetched = self.sync.get_many(&ids).await?;
+        let mut todos = Vec::with_capacity(ids.len());
+        for (id, data) in ids.iter().zip(fetched.into_iter()) {
+            let data = data.ok_or_else(|| {
                 Error::Protocol(format!("Cursor Todo Blob is missing: {}", id.to_base64()))
             })?;
             let todo = pb::TodoItem::decode(data.as_slice())?;
