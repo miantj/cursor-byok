@@ -90,8 +90,6 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
   const renderedCellsRef = useRef<RenderedCell[]>([]);
   const hoveredKeyRef = useRef<string | null>(null);
   const { show: showTooltip, hide: hideTooltip } = useTooltip();
-  const hideTooltipRef = useRef(hideTooltip);
-  hideTooltipRef.current = hideTooltip;
   const [axisLabels, setAxisLabels] = useState<AxisLabel[]>([]);
   const layout = useMemo(() => buildCalendarLayout(data, locale), [data, locale]);
   const tokenFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
@@ -157,11 +155,12 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
     draw();
 
     return () => {
-      hideTooltipRef.current();
+      hoveredKeyRef.current = null;
+      hideTooltip();
       observer.disconnect();
       window.cancelAnimationFrame(frame);
     };
-  }, [layout]);
+  }, [layout, hideTooltip]);
 
   const handleMouseMove = (event: MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;

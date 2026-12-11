@@ -294,7 +294,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 121,
+          "line": 117,
           "column": 91
         }
       ]
@@ -1294,7 +1294,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 119,
+          "line": 115,
           "column": 94
         }
       ]
@@ -1385,7 +1385,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 195,
+          "line": 192,
           "column": 14
         }
       ]
@@ -1474,7 +1474,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 118,
+          "line": 114,
           "column": 90
         }
       ]
@@ -2120,7 +2120,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 120,
+          "line": 116,
           "column": 95
         }
       ]
@@ -3429,7 +3429,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 223,
+          "line": 222,
           "column": 18
         }
       ]
@@ -4518,7 +4518,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 117,
+          "line": 113,
           "column": 14
         }
       ]
@@ -4626,7 +4626,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 207,
+          "line": 204,
           "column": 50
         }
       ]
@@ -5011,7 +5011,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 214,
+          "line": 210,
           "column": 23
         }
       ]

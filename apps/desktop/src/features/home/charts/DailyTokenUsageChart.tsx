@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { TokenUsageGranularity } from "../../../shared/api";
 import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
 import { formatCompactInteger } from "../../../shared/utils/numberFormat";
@@ -66,8 +66,6 @@ export function DailyTokenUsageChart({
   const [width, setWidth] = useState(0);
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const { show: showTooltip, hide: hideTooltip } = useTooltip();
-  const hideTooltipRef = useRef(hideTooltip);
-  hideTooltipRef.current = hideTooltip;
 
   useLayoutEffect(() => {
     const node = containerRef.current;
@@ -78,11 +76,9 @@ export function DailyTokenUsageChart({
     observer.observe(node);
     return () => {
       observer.disconnect();
-      hideTooltipRef.current();
+      hideTooltip();
     };
-  }, []);
-
-  useEffect(() => () => hideTooltipRef.current(), []);
+  }, [hideTooltip]);
 
   const { axisMaximum, averageLevel } = useMemo(() => {
     const maximum = data.reduce((max, day) => Math.max(max, totalTokens(day)), 0);
