@@ -146,6 +146,10 @@ async fn decode_part<T: Message + Default>(
         .map_err(|error| Error::Protocol(format!("invalid {name} context Blob: {error}")))
 }
 
+pub fn has_context_content(context: &pb::RequestContext) -> bool {
+    !compile_context(context, "").is_empty()
+}
+
 /// 把本地 md 规则目录(rules 服务的存储)合并进请求上下文,
 /// 使 BYOK 运行在 IDE 未携带这些规则时也能消费它们。
 /// 与 IDE 已发规则按内容去重;读取失败只告警,不影响运行。
@@ -298,17 +302,19 @@ pub fn compile_context(context: &pb::RequestContext, today: &str) -> String {
             subagents.join("\n")
         ));
     }
+    if let Some(options) = context
+        .mcp_meta_tool_options
+        .as_ref()
+        .filter(|options| options.enabled)
     {
-        let servers = context
-            .mcp_meta_tool_options
-            .as_ref()
-            .into_iter()
-            .flat_map(|options| &options.mcp_descriptors)
+        let servers = options
+            .mcp_descriptors
+            .iter()
             .filter_map(compile_mcp_descriptor)
             .collect::<Vec<_>>();
         if !servers.is_empty() {
             sections.push(format!(
-                "<mcp_meta_tools>\nThe following MCP tools are available. Call a listed tool directly with CallMcpTool without calling GetMcpTools first. If a call returns an error, use it to correct the arguments or authentication and retry when appropriate.\n<mcp_meta_tool_servers>\n{}\n</mcp_meta_tool_servers>\n</mcp_meta_tools>",
+                "<mcp_meta_tools>\nThe following MCP tools are available. Inspect a tool's schema with GetMcpTools (or read its definition_path if present) before calling it with CallMcpTool. If a call returns an error, use it to correct the arguments or authentication and retry when appropriate.\n<mcp_meta_tool_servers>\n{}\n</mcp_meta_tool_servers>\n</mcp_meta_tools>",
                 servers.join("\n")
             ));
         }
@@ -325,26 +331,19 @@ fn compile_mcp_descriptor(server: &pb::McpDescriptor) -> Option<String> {
         .iter()
         .filter(|tool| !tool.tool_name.trim().is_empty())
         .map(|tool| {
-            let mut lines = vec![format!("<mcp_tool name=\"{}\">", xml(&tool.tool_name))];
             if let Some(path) = tool
                 .definition_path
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
             {
-                lines.push(format!("<definition_path>{}</definition_path>", xml(path)));
+                format!(
+                    "<mcp_tool name=\"{}\">\n<definition_path>{}</definition_path>\n</mcp_tool>",
+                    xml(&tool.tool_name),
+                    xml(path)
+                )
+            } else {
+                format!("<mcp_tool name=\"{}\"/>", xml(&tool.tool_name))
             }
-            if let Some(description) = tool
-                .description
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-            {
-                lines.push(format!("<description>{}</description>", xml(description)));
-            }
-            if let Some(schema) = mcp_input_schema(tool) {
-                lines.push(format!("<input_schema>{}</input_schema>", xml(&schema)));
-            }
-            lines.push("</mcp_tool>".into());
-            lines.join("\n")
         })
         .collect::<Vec<_>>();
     if tools.is_empty() {
@@ -362,27 +361,11 @@ fn compile_mcp_descriptor(server: &pb::McpDescriptor) -> Option<String> {
     ))
 }
 
-fn mcp_input_schema(tool: &pb::McpToolDescriptor) -> Option<String> {
-    tool.input_schema_json
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| {
-            serde_json::from_str::<Value>(value)
-                .map(|value| value.to_string())
-                .unwrap_or_else(|_| value.to_string())
-        })
-        .or_else(|| {
-            tool.input_schema
-                .as_ref()
-                .map(prost_value)
-                .map(|value| value.to_string())
-        })
-}
-
 pub fn meta_mcp_routes(context: &pb::RequestContext) -> HashMap<(String, String), McpRoute> {
     context
         .mcp_meta_tool_options
         .as_ref()
+        .filter(|options| options.enabled)
         .into_iter()
         .flat_map(|options| &options.mcp_descriptors)
         .filter(|server| !server.server_identifier.trim().is_empty())
@@ -484,6 +467,7 @@ pub fn dynamic_mcp(
     request: &pb::AgentRunRequest,
     context: &pb::RequestContext,
 ) -> Result<BTreeMap<String, (pb::McpToolDefinition, ToolDefinition)>> {
+    let meta_tools = MetaMcpToolIndex::from_context(context);
     let direct = request
         .mcp_tools
         .iter()
@@ -496,6 +480,10 @@ pub fn dynamic_mcp(
                 "MCP tool definition is missing name".into(),
             ));
         }
+        let name = normalize_tool_name(&wire.name);
+        if meta_tools.contains(wire, &name) {
+            continue;
+        }
         let parameters = match wire.input_schema_json.as_deref() {
             Some(json) if !json.trim().is_empty() => serde_json::from_str(json)?,
             _ => prost_value(wire.input_schema.as_ref().ok_or_else(|| {
@@ -503,7 +491,6 @@ pub fn dynamic_mcp(
             })?),
         };
         let parameters = normalize_mcp_parameters(&wire.name, parameters)?;
-        let name = normalize_tool_name(&wire.name);
         let definition = ToolDefinition {
             name: name.clone(),
             description: wire.description.clone(),
@@ -519,6 +506,60 @@ pub fn dynamic_mcp(
         }
     }
     Ok(output)
+}
+
+#[derive(Default)]
+struct MetaMcpToolIndex<'a> {
+    normalized_names: HashSet<String>,
+    provider_tools: HashSet<(&'a str, &'a str)>,
+}
+
+impl<'a> MetaMcpToolIndex<'a> {
+    fn from_context(context: &'a pb::RequestContext) -> Self {
+        let Some(options) = context
+            .mcp_meta_tool_options
+            .as_ref()
+            .filter(|options| options.enabled)
+        else {
+            return Self::default();
+        };
+        let mut index = Self::default();
+        for server in &options.mcp_descriptors {
+            if server.server_identifier.trim().is_empty() {
+                continue;
+            }
+            for tool in &server.tools {
+                if tool.tool_name.trim().is_empty() {
+                    continue;
+                }
+                index.normalized_names.insert(normalize_tool_name(&format!(
+                    "{}-{}",
+                    server.server_identifier, tool.tool_name
+                )));
+                index
+                    .provider_tools
+                    .insert((&server.server_identifier, &tool.tool_name));
+                if !server.server_name.trim().is_empty() {
+                    index
+                        .provider_tools
+                        .insert((&server.server_name, &tool.tool_name));
+                }
+            }
+        }
+        index
+    }
+
+    fn contains(&self, wire: &pb::McpToolDefinition, normalized_name: &str) -> bool {
+        if self.normalized_names.contains(normalized_name) {
+            return true;
+        }
+        !self.provider_tools.is_empty()
+            && !wire.provider_identifier.is_empty()
+            && !wire.tool_name.is_empty()
+            && self
+                .provider_tools
+                .contains(&(wire.provider_identifier.as_str(), wire.tool_name.as_str()))
+    }
 }
 
 fn normalize_mcp_parameters(tool_name: &str, mut parameters: Value) -> Result<Value> {
@@ -646,13 +687,108 @@ mod tests {
         let (captured, definition) = tools.values().next().unwrap();
         assert_eq!(captured.input_schema.as_ref(), Some(&wire));
         assert_eq!(definition.parameters.to_string(), schema.to_string());
-        assert_eq!(
-            mcp_input_schema(&pb::McpToolDescriptor {
-                input_schema: Some(wire),
-                ..Default::default()
+    }
+
+    #[test]
+    fn meta_mcp_tools_emit_slim_catalog_and_skip_duplicate_dynamic_tools() {
+        let context = pb::RequestContext {
+            tools: vec![
+                pb::McpToolDefinition {
+                    name: "user-sorftime-product_detail".into(),
+                    provider_identifier: "user-sorftime".into(),
+                    tool_name: "product_detail".into(),
+                    description: "huge description".into(),
+                    input_schema_json: Some(
+                        r#"{"type":"object","properties":{"asin":{"type":"string"}}}"#.into(),
+                    ),
+                    ..Default::default()
+                },
+                pb::McpToolDefinition {
+                    name: "cursor-ide-browser-browser_navigate".into(),
+                    provider_identifier: "cursor-ide-browser".into(),
+                    tool_name: "browser_navigate".into(),
+                    description: "navigate".into(),
+                    input_schema_json: Some(
+                        r#"{"type":"object","properties":{"url":{"type":"string"}}}"#.into(),
+                    ),
+                    ..Default::default()
+                },
+            ],
+            mcp_meta_tool_options: Some(pb::McpMetaToolOptions {
+                enabled: true,
+                mcp_descriptors: vec![pb::McpDescriptor {
+                    server_name: "user-sorftime".into(),
+                    server_identifier: "user-sorftime".into(),
+                    tools: vec![
+                        pb::McpToolDescriptor {
+                            tool_name: "product_detail".into(),
+                            description: Some("huge description".into()),
+                            input_schema_json: Some(
+                                r#"{"type":"object","properties":{"asin":{"type":"string"}}}"#
+                                    .into(),
+                            ),
+                            ..Default::default()
+                        },
+                        pb::McpToolDescriptor {
+                            tool_name: "keyword_search".into(),
+                            definition_path: Some("/tmp/keyword_search.json".into()),
+                            description: Some("search keywords".into()),
+                            input_schema_json: Some(r#"{"type":"object"}"#.into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
             }),
-            Some(schema.to_string())
-        );
+            ..Default::default()
+        };
+
+        let compiled = compile_context(&context, "2026-12-12");
+        assert!(compiled.contains("<mcp_meta_tools>"));
+        assert!(compiled.contains("<mcp_tool name=\"product_detail\"/>"));
+        assert!(compiled.contains("<definition_path>/tmp/keyword_search.json</definition_path>"));
+        assert!(!compiled.contains("<description>"));
+        assert!(!compiled.contains("<input_schema>"));
+        assert!(compiled.contains("GetMcpTools"));
+
+        let dynamic = dynamic_mcp(&pb::AgentRunRequest::default(), &context).unwrap();
+        assert_eq!(dynamic.len(), 1);
+        assert!(dynamic.contains_key("cursor-ide-browser-browser_navigate"));
+        assert!(!dynamic.contains_key("user-sorftime-product_detail"));
+    }
+
+    #[test]
+    fn disabled_mcp_meta_tool_options_keeps_dynamic_tools_and_omits_catalog() {
+        let context = pb::RequestContext {
+            tools: vec![pb::McpToolDefinition {
+                name: "user-sorftime-product_detail".into(),
+                provider_identifier: "user-sorftime".into(),
+                tool_name: "product_detail".into(),
+                description: "desc".into(),
+                input_schema_json: Some(r#"{"type":"object"}"#.into()),
+                ..Default::default()
+            }],
+            mcp_meta_tool_options: Some(pb::McpMetaToolOptions {
+                enabled: false,
+                mcp_descriptors: vec![pb::McpDescriptor {
+                    server_name: "user-sorftime".into(),
+                    server_identifier: "user-sorftime".into(),
+                    tools: vec![pb::McpToolDescriptor {
+                        tool_name: "product_detail".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+
+        let compiled = compile_context(&context, "2026-12-12");
+        assert!(!compiled.contains("<mcp_meta_tools>"));
+        assert!(meta_mcp_routes(&context).is_empty());
+
+        let dynamic = dynamic_mcp(&pb::AgentRunRequest::default(), &context).unwrap();
+        assert!(dynamic.contains_key("user-sorftime-product_detail"));
     }
 
     #[test]
@@ -710,5 +846,27 @@ mod tests {
         let mut context = pb::RequestContext::default();
         merge_local_rules(&mut context, &directory.path().join("nested/rules"));
         assert!(context.non_file_rules.is_empty());
+    }
+
+    #[test]
+    fn has_context_content_tracks_renderable_sections_only() {
+        let tools_only = pb::RequestContext {
+            tools: vec![pb::McpToolDefinition {
+                name: "direct-tool".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!has_context_content(&tools_only));
+
+        let with_git = pb::RequestContext {
+            git_repos: vec![pb::GitRepoInfo {
+                path: "/repo".into(),
+                status: "clean".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(has_context_content(&with_git));
     }
 }

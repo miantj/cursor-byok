@@ -125,6 +125,7 @@ fn build_invocation(
         run_id: call_id.clone(),
         conversation_id: call_id,
         provider_call_index: 0,
+        compaction: false,
         request: ModelRequest {
             prompt: PromptSpec {
                 instructions: settings.effective_prompt().to_owned(),

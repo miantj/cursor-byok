@@ -15,7 +15,7 @@ use crate::{
         },
         compile::{
             compile_injection, compile_request_context, compile_user_message_action,
-            hydrate_action, merge_local_rules, CursorRunContext,
+            has_context_content, hydrate_action, merge_local_rules, CursorRunContext,
         },
         prompting::PromptCompiler,
         protocol::events,
@@ -185,6 +185,7 @@ impl ConversationOutput {
         let mut completed_round = None::<ToolRoundId>;
         let mut response_text = String::new();
         let mut response_thinking = String::new();
+        let mut thinking_emitted = false;
         let mut active_round = None::<ToolRoundId>;
         let mut active_tool_calls = HashSet::<String>::new();
         let mut interrupted_rounds = HashSet::<ToolRoundId>::new();
@@ -291,6 +292,7 @@ impl ConversationOutput {
                     RunEvent::CycleInterrupted => {
                         response_text.clear();
                         response_thinking.clear();
+                        thinking_emitted = false;
                         calls.clear();
                         streams.clear();
                         presentation.discard_model_output();
@@ -318,6 +320,7 @@ impl ConversationOutput {
                         }
                         response_text.clear();
                         response_thinking.clear();
+                        thinking_emitted = false;
                         calls.clear();
                         streams.clear();
                     }
@@ -339,10 +342,13 @@ impl ConversationOutput {
                             )?;
                         }
                     }
-                    RunEvent::ThinkingStart => {}
+                    RunEvent::ThinkingStart => {
+                        thinking_emitted = false;
+                    }
                     RunEvent::ThinkingDelta(delta) => {
                         response_thinking.push_str(&delta);
-                        if !self.context.compacting {
+                        if !self.context.compacting && !delta.is_empty() {
+                            thinking_emitted = true;
                             presentation.thinking_delta(&delta);
                             self.emit_model_event(
                                 crate::provider::ModelEvent::ThinkingDelta(delta),
@@ -351,7 +357,8 @@ impl ConversationOutput {
                         }
                     }
                     RunEvent::ThinkingEnd { duration } => {
-                        if !self.context.compacting {
+                        let emitted = std::mem::take(&mut thinking_emitted);
+                        if !self.context.compacting && emitted {
                             presentation.finish_thinking(duration);
                             self.handle.emit(&events::thinking_completed(duration))?;
                         }
@@ -513,6 +520,7 @@ impl ConversationOutput {
                         }
                         response_text.clear();
                         response_thinking.clear();
+                        thinking_emitted = false;
                         calls.clear();
                         streams.clear();
                     }
@@ -520,6 +528,7 @@ impl ConversationOutput {
                         if matches!(&state.cause, CommitCause::RuntimeEvent { .. }) {
                             response_text.clear();
                             response_thinking.clear();
+                            thinking_emitted = false;
                             calls.clear();
                             streams.clear();
                         }
@@ -966,7 +975,11 @@ impl ConversationOutput {
         )
         .await?;
         if let Some(rules_dir) = self.registry.dependencies().local_rules_dir.as_deref() {
-            merge_local_rules(&mut request_context, rules_dir);
+            if self.context.latest_request_context.is_none()
+                || has_context_content(&request_context)
+            {
+                merge_local_rules(&mut request_context, rules_dir);
+            }
         }
         Ok(request_context)
     }

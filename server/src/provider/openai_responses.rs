@@ -22,6 +22,58 @@ use super::{
 };
 
 #[derive(Default)]
+struct ResponseThinkingState {
+    open: bool,
+    has_text: bool,
+    needs_separator: bool,
+}
+
+impl ResponseThinkingState {
+    fn start(&mut self) -> Option<ModelEvent> {
+        if self.open {
+            return None;
+        }
+        self.open = true;
+        self.has_text = false;
+        self.needs_separator = false;
+        Some(ModelEvent::ThinkingStart)
+    }
+
+    fn delta(&mut self, text: &str) -> Vec<ModelEvent> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if let Some(start) = self.start() {
+            events.push(start);
+        }
+        if self.needs_separator && self.has_text {
+            self.needs_separator = false;
+            events.push(ModelEvent::ThinkingDelta("\n\n".into()));
+        }
+        self.has_text = true;
+        events.push(ModelEvent::ThinkingDelta(text.into()));
+        events
+    }
+
+    fn mark_segment_done(&mut self) {
+        if self.has_text {
+            self.needs_separator = true;
+        }
+    }
+
+    fn close(&mut self) -> Option<ModelEvent> {
+        if !self.open {
+            return None;
+        }
+        self.open = false;
+        self.has_text = false;
+        self.needs_separator = false;
+        Some(ModelEvent::ThinkingEnd)
+    }
+}
+
+#[derive(Default)]
 struct ResponseToolState {
     call_id: Option<String>,
     name: Option<String>,
@@ -112,7 +164,7 @@ impl Provider for OpenAiResponsesProvider {
             futures_util::pin_mut!(source);
             let mut text_open = false;
             let mut text = String::new();
-            let mut thinking_open = false;
+            let mut thinking = ResponseThinkingState::default();
             let mut tools = std::collections::BTreeMap::<usize, ResponseToolState>::new();
             let mut reasoning_items = Vec::new();
             let mut saw_tool = false;
@@ -133,7 +185,7 @@ impl Provider for OpenAiResponsesProvider {
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or(&event.event);
                 match kind {
                     "response.output_text.delta" => {
-                        if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
+                        if let Some(event) = thinking.close() { yield event; }
                         if !text_open { text_open = true; yield ModelEvent::TextStart; }
                         if let Some(delta) = value.get("delta").and_then(Value::as_str) {
                             text.push_str(delta);
@@ -141,33 +193,47 @@ impl Provider for OpenAiResponsesProvider {
                         }
                     }
                     "response.output_text.done" => {
+                        if let Some(event) = thinking.close() { yield event; }
                         if let Some(final_text) = value.get("text").and_then(Value::as_str) {
                             for event in reconcile_response_text(&mut text_open, &mut text, final_text) { yield event; }
                         }
                         if text_open { text_open = false; yield ModelEvent::TextEnd; }
                     }
                     "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                        if !thinking_open { thinking_open = true; yield ModelEvent::ThinkingStart; }
-                        if let Some(delta) = value.get("delta").and_then(Value::as_str) { yield ModelEvent::ThinkingDelta(delta.into()); }
+                        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                            for event in thinking.delta(delta) { yield event; }
+                        }
                     }
-                    "response.reasoning_summary_text.done" | "response.reasoning_text.done"
-                        if thinking_open => { thinking_open = false; yield ModelEvent::ThinkingEnd; }
+                    "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                        thinking.mark_segment_done();
+                    }
                     "response.output_item.added" => {
                         let item = value.get("item").unwrap_or(&Value::Null);
-                        if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                            let index = required_u64(&value, "output_index")? as usize;
-                            saw_tool = true;
-                            for event in update_response_tool(index, item, ResponseToolArguments::None, false, &mut tools)? { yield event; }
+                        match item.get("type").and_then(Value::as_str) {
+                            Some("reasoning") => {
+                                if let Some(event) = thinking.start() { yield event; }
+                            }
+                            Some("message") => {
+                                if let Some(event) = thinking.close() { yield event; }
+                            }
+                            Some("function_call") => {
+                                if let Some(event) = thinking.close() { yield event; }
+                                let index = required_u64(&value, "output_index")? as usize;
+                                saw_tool = true;
+                                for event in update_response_tool(index, item, ResponseToolArguments::None, false, &mut tools)? { yield event; }
+                            }
+                            _ => {}
                         }
                     }
                     "response.output_item.done" => {
                         let item = value.get("item").unwrap_or(&Value::Null);
                         match item.get("type").and_then(Value::as_str) {
                             Some("reasoning") => {
-                                if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
+                                thinking.mark_segment_done();
                                 reasoning_items.push(item.clone());
                             }
                             Some("message") => {
+                                if let Some(event) = thinking.close() { yield event; }
                                 saw_completed_item = true;
                                 if let Some(final_text) = response_item_text(item) {
                                     for event in reconcile_response_text(&mut text_open, &mut text, &final_text) { yield event; }
@@ -175,6 +241,7 @@ impl Provider for OpenAiResponsesProvider {
                                 if text_open { text_open = false; yield ModelEvent::TextEnd; }
                             }
                             Some("function_call") => {
+                                if let Some(event) = thinking.close() { yield event; }
                                 saw_completed_item = true;
                                 let index = required_u64(&value, "output_index")? as usize;
                                 saw_tool = true;
@@ -188,6 +255,7 @@ impl Provider for OpenAiResponsesProvider {
                         }
                     }
                     "response.function_call_arguments.delta" => {
+                        if let Some(event) = thinking.close() { yield event; }
                         let index = required_u64(&value, "output_index")? as usize;
                         if let Some(delta) = value.get("delta").and_then(Value::as_str) {
                             saw_tool = true;
@@ -195,6 +263,7 @@ impl Provider for OpenAiResponsesProvider {
                         }
                     }
                     "response.function_call_arguments.done" => {
+                        if let Some(event) = thinking.close() { yield event; }
                         let index = required_u64(&value, "output_index")? as usize;
                         match value.get("arguments").and_then(Value::as_str) {
                             Some("") => {
@@ -217,7 +286,7 @@ impl Provider for OpenAiResponsesProvider {
                     }
                     "response.completed" => {
                         if let Some(usage) = value.pointer("/response/usage") { yield ModelEvent::Usage(responses_usage(usage)); }
-                        if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
+                        if let Some(event) = thinking.close() { yield event; }
                         if text_open { text_open = false; yield ModelEvent::TextEnd; }
                         for (index, tool) in tools.iter_mut().filter(|(_, tool)| tool.started && !tool.ended) {
                             tool.ended = true;
@@ -238,7 +307,7 @@ impl Provider for OpenAiResponsesProvider {
                         yield ModelEvent::Done(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop });
                     }
                     "response.incomplete" => {
-                        if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
+                        if let Some(event) = thinking.close() { yield event; }
                         if text_open { text_open = false; yield ModelEvent::TextEnd; }
                         for (index, tool) in tools.iter_mut().filter(|(_, tool)| tool.started && !tool.ended) {
                             tool.ended = true;
@@ -251,7 +320,7 @@ impl Provider for OpenAiResponsesProvider {
                 }
             }
             if !terminal && saw_completed_item {
-                if thinking_open { yield ModelEvent::ThinkingEnd; }
+                if let Some(event) = thinking.close() { yield event; }
                 if text_open { yield ModelEvent::TextEnd; }
                 if tools.values().any(|tool| !tool.ended) {
                     Err(Error::Provider("OpenAI Responses stream ended with an incomplete tool call".into()))?;
@@ -579,5 +648,307 @@ mod tests {
                 "encrypted_content": "opaque"
             })]
         );
+    }
+
+    async fn spawn_sse_server(chunks: Vec<(std::time::Duration, String)>) -> String {
+        use axum::{
+            body::Body,
+            http::{header, Response},
+            routing::post,
+            Router,
+        };
+        use std::convert::Infallible;
+
+        let chunks = std::sync::Arc::new(chunks);
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let chunks = chunks.clone();
+                async move {
+                    let body = async_stream::stream! {
+                        for (delay, chunk) in chunks.iter() {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(*delay).await;
+                            }
+                            yield Ok::<_, Infallible>(chunk.clone());
+                        }
+                    };
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/v1/responses")
+    }
+
+    fn sse(event: &str, payload: Value) -> String {
+        format!("event: {event}\ndata: {payload}\n\n")
+    }
+
+    fn test_invocation() -> ModelInvocation {
+        use crate::model::{ModelInvocation, ModelRequest, ModelSpec, PromptSpec, ReasoningSpec};
+        let mut model = ModelSpec::new("gpt-test");
+        model.reasoning = ReasoningSpec {
+            enabled: true,
+            effort: Some("high".into()),
+        };
+        ModelInvocation {
+            call_id: "call-1".into(),
+            run_id: "run-1".into(),
+            conversation_id: "conv-1".into(),
+            provider_call_index: 0,
+            compaction: false,
+            request: ModelRequest {
+                model,
+                prompt: PromptSpec {
+                    instructions: String::new(),
+                    tools: Vec::new(),
+                },
+                history: Vec::new(),
+            },
+        }
+    }
+
+    fn test_provider(request_url: String) -> OpenAiResponsesProvider {
+        use crate::config::ProviderKind;
+        OpenAiResponsesProvider::new(
+            reqwest::Client::new(),
+            ProviderConfig {
+                kind: ProviderKind::OpenAiResponses,
+                request_url,
+                api_key: "test-key".into(),
+                custom_headers: reqwest::header::HeaderMap::new(),
+                max_output_tokens: None,
+                request_timeout: std::time::Duration::from_secs(10),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn consecutive_reasoning_items_and_summaries_merge_into_one_thinking_block() {
+        let mut payload = String::new();
+        payload.push_str(&sse("response.created", json!({"type": "response.created"})));
+        payload.push_str(&sse(
+            "response.output_item.added",
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+        ));
+        for (idx, title) in ["**First summary**", "**Second summary**"].iter().enumerate() {
+            payload.push_str(&sse(
+                "response.reasoning_summary_text.delta",
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": idx, "delta": title}),
+            ));
+            payload.push_str(&sse(
+                "response.reasoning_summary_text.done",
+                json!({"type": "response.reasoning_summary_text.done", "output_index": 0, "summary_index": idx, "text": title}),
+            ));
+        }
+        payload.push_str(&sse(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "**First summary**"}, {"type": "summary_text", "text": "**Second summary**"}], "encrypted_content": "enc_1"}}),
+        ));
+        payload.push_str(&sse(
+            "response.output_item.added",
+            json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "reasoning", "id": "rs_2", "summary": []}}),
+        ));
+        payload.push_str(&sse(
+            "response.reasoning_summary_text.delta",
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 1, "summary_index": 0, "delta": "**Third summary**"}),
+        ));
+        payload.push_str(&sse(
+            "response.reasoning_summary_text.done",
+            json!({"type": "response.reasoning_summary_text.done", "output_index": 1, "summary_index": 0, "text": "**Third summary**"}),
+        ));
+        payload.push_str(&sse(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "reasoning", "id": "rs_2", "summary": [{"type": "summary_text", "text": "**Third summary**"}], "encrypted_content": "enc_2"}}),
+        ));
+        payload.push_str(&sse(
+            "response.output_item.added",
+            json!({"type": "response.output_item.added", "output_index": 2, "item": {"type": "function_call", "call_id": "call_tool", "name": "Glob", "arguments": ""}}),
+        ));
+        payload.push_str(&sse(
+            "response.output_item.done",
+            json!({"type": "response.output_item.done", "output_index": 2, "item": {"type": "function_call", "call_id": "call_tool", "name": "Glob", "arguments": "{}"}}),
+        ));
+        payload.push_str(&sse(
+            "response.completed",
+            json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}}}),
+        ));
+
+        let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
+        let provider = test_provider(url);
+        let events = provider
+            .stream(test_invocation(), tokio_util::sync::CancellationToken::new())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        let thinking_starts = events
+            .iter()
+            .filter(|event| matches!(event, ModelEvent::ThinkingStart))
+            .count();
+        let thinking_ends = events
+            .iter()
+            .filter(|event| matches!(event, ModelEvent::ThinkingEnd))
+            .count();
+        assert_eq!(thinking_starts, 1);
+        assert_eq!(thinking_ends, 1);
+
+        let thinking_text = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelEvent::ThinkingDelta(delta) => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            thinking_text,
+            "**First summary**\n\n**Second summary**\n\n**Third summary**"
+        );
+
+        let thinking_end_pos = events
+            .iter()
+            .position(|event| matches!(event, ModelEvent::ThinkingEnd))
+            .unwrap();
+        let tool_start_pos = events
+            .iter()
+            .position(|event| matches!(event, ModelEvent::ToolCallStart { .. }))
+            .unwrap();
+        assert!(thinking_end_pos < tool_start_pos);
+
+        let replay_items = events
+            .iter()
+            .find_map(|event| match event {
+                ModelEvent::ProviderReplayState(state) => state.value.get("items")?.as_array(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(replay_items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reasoning_timer_starts_when_reasoning_item_is_added_before_summary_delta() {
+        let first_chunk = format!(
+            "{}{}",
+            sse("response.created", json!({"type": "response.created"})),
+            sse(
+                "response.output_item.added",
+                json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+            ),
+        );
+        let second_chunk = format!(
+            "{}{}{}{}{}{}{}",
+            sse(
+                "response.reasoning_summary_text.delta",
+                json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": "**Verifying**"}),
+            ),
+            sse(
+                "response.reasoning_summary_text.done",
+                json!({"type": "response.reasoning_summary_text.done", "output_index": 0, "summary_index": 0, "text": "**Verifying**"}),
+            ),
+            sse(
+                "response.output_item.done",
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "**Verifying**"}]}}),
+            ),
+            sse(
+                "response.output_item.added",
+                json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg_1", "content": []}}),
+            ),
+            sse(
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "output_index": 1, "delta": "42"}),
+            ),
+            sse(
+                "response.output_text.done",
+                json!({"type": "response.output_text.done", "output_index": 1, "text": "42"}),
+            ),
+            sse(
+                "response.completed",
+                json!({"type": "response.completed", "response": {}}),
+            ),
+        );
+
+        let url = spawn_sse_server(vec![
+            (std::time::Duration::ZERO, first_chunk),
+            (std::time::Duration::from_millis(60), second_chunk),
+        ])
+        .await;
+        let provider = test_provider(url);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
+        let result = crate::run::consume_model_cycle(
+            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new()),
+            &event_tx,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(event_tx);
+
+        let mut thinking_duration = None;
+        while let Some(event) = event_rx.recv().await {
+            if let crate::run::RunEvent::ThinkingEnd { duration } = event {
+                thinking_duration = Some(duration);
+            }
+        }
+        assert_eq!(result.reasoning, "**Verifying**");
+        assert!(
+            thinking_duration.unwrap() >= std::time::Duration::from_millis(50),
+            "thinking duration must include the silent reasoning phase after output_item.added(reasoning)"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_reasoning_item_closes_cleanly_before_message() {
+        let payload = format!(
+            "{}{}{}{}{}{}",
+            sse(
+                "response.output_item.added",
+                json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_empty", "summary": []}}),
+            ),
+            sse(
+                "response.output_item.done",
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_empty", "summary": [], "encrypted_content": "enc"}}),
+            ),
+            sse(
+                "response.output_item.added",
+                json!({"type": "response.output_item.added", "output_index": 1, "item": {"type": "message", "id": "msg_1", "content": []}}),
+            ),
+            sse(
+                "response.output_text.delta",
+                json!({"type": "response.output_text.delta", "output_index": 1, "delta": "ok"}),
+            ),
+            sse(
+                "response.output_text.done",
+                json!({"type": "response.output_text.done", "output_index": 1, "text": "ok"}),
+            ),
+            sse(
+                "response.completed",
+                json!({"type": "response.completed", "response": {}}),
+            ),
+        );
+
+        let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
+        let provider = test_provider(url);
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(16);
+        let result = crate::run::consume_model_cycle(
+            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new()),
+            &event_tx,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.reasoning, "");
+        assert_eq!(result.text, "ok");
+        assert!(result.replay_state.is_some());
     }
 }

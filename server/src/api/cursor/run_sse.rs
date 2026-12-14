@@ -4,7 +4,7 @@ use axum::{
     http::{header, HeaderValue, Response, StatusCode},
 };
 use bytes::Bytes;
-use std::convert::Infallible;
+use std::{convert::Infallible, time::Duration};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
@@ -12,12 +12,21 @@ use super::bugbot_fallback;
 
 use crate::{
     cursor::{
-        protocol::connect::{self, END_STREAM_FLAG},
+        protocol::{
+            connect::{self, END_STREAM_FLAG},
+            events,
+        },
         services::observability::CursorTraceRecorder,
         transport::{TransportHandle, TransportRegistry},
     },
     Result,
 };
+
+/// Proactive server heartbeat interval on `RunSSE`. Cursor's client stall
+/// detector emits an advisory warning around 20s and aborts the bidirectional
+/// stream at 30s of inactivity, so emitting a heartbeat after 10s of silence
+/// keeps long reasoning calls and slow prepares alive.
+const RUN_SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 pub async fn stream(registry: &TransportRegistry, request_id: &str) -> Result<Response<Body>> {
     let handle = registry.get_or_create(request_id).await?;
@@ -45,20 +54,49 @@ fn local_body_stream(
     handle: TransportHandle,
     trace: Option<CursorTraceRecorder>,
 ) -> Result<impl tokio_stream::Stream<Item = std::result::Result<Bytes, Infallible>>> {
+    local_body_stream_with_heartbeat(handle, trace, RUN_SSE_HEARTBEAT_INTERVAL)
+}
+
+fn local_body_stream_with_heartbeat(
+    handle: TransportHandle,
+    trace: Option<CursorTraceRecorder>,
+    heartbeat_interval: Duration,
+) -> Result<impl tokio_stream::Stream<Item = std::result::Result<Bytes, Infallible>>> {
     let mut receiver = handle.subscribe_run_sse()?;
     let mut guard = LocalRunGuard::new(handle);
+    let heartbeat_frame = connect::encode_message(&events::heartbeat())?;
     Ok(async_stream::stream! {
         let mut trace = TraceStreamSink::new(trace, "byok_server");
-        while let Some(chunk) = receiver.recv().await {
-            let terminal = is_end_stream_frame(&chunk);
-            trace.chunk(&chunk);
-            if terminal {
-                guard.complete();
-                trace.finish(end_stream_error(&chunk));
-            }
-            yield Ok::<Bytes, Infallible>(chunk);
-            if terminal {
-                return;
+        let sleep = tokio::time::sleep(heartbeat_interval);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                chunk = receiver.recv() => {
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + heartbeat_interval);
+                    let terminal = is_end_stream_frame(&chunk);
+                    trace.chunk(&chunk);
+                    if terminal {
+                        guard.complete();
+                        trace.finish(end_stream_error(&chunk));
+                    }
+                    yield Ok::<Bytes, Infallible>(chunk);
+                    if terminal {
+                        return;
+                    }
+                }
+                _ = &mut sleep => {
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + heartbeat_interval);
+                    trace.chunk(&heartbeat_frame);
+                    yield Ok::<Bytes, Infallible>(heartbeat_frame.clone());
+                }
             }
         }
         guard.complete();
@@ -535,5 +573,51 @@ mod tests {
         assert!(registry.upstream(request_id).await);
         drop(second);
         assert!(!registry.upstream(request_id).await);
+    }
+
+    #[tokio::test]
+    async fn idle_local_stream_emits_server_heartbeats_until_end_stream() {
+        use crate::cursor::protocol::proto::agent::v1 as pb;
+        use prost::Message;
+
+        let (_directory, handle, mut commands) = local_handle().await;
+        let mut body = Body::from_stream(
+            local_body_stream_with_heartbeat(handle.clone(), None, Duration::from_millis(25))
+                .unwrap(),
+        )
+        .into_data_stream();
+
+        let frame = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let decoded = connect::decode_frames(&frame).unwrap();
+        assert_eq!(decoded.len(), 1);
+        let message = pb::AgentServerMessage::decode(decoded[0].1.as_ref()).unwrap();
+        assert!(matches!(
+            message.message,
+            Some(pb::agent_server_message::Message::InteractionUpdate(
+                pb::InteractionUpdate {
+                    message: Some(pb::interaction_update::Message::Heartbeat(_)),
+                    ..
+                }
+            ))
+        ));
+
+        handle.emit_frame(connect::encode_end_stream());
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(1), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if is_end_stream_frame(&next) {
+                break;
+            }
+        }
+        drop(body);
+        drop(handle);
+        assert!(commands.recv().await.is_none());
     }
 }

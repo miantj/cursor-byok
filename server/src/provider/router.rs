@@ -196,7 +196,7 @@ async fn start_recorder(
     request_url: &str,
     model_id: &str,
 ) -> Result<CallRecorder> {
-    CallRecorder::start(
+    CallRecorder::start_with_context_usage(
         store.clone(),
         NewLlmCall {
             call_id: invocation.call_id.clone(),
@@ -216,6 +216,7 @@ async fn start_recorder(
             tool_count: invocation.request.prompt.tools.len(),
             detailed: false,
         },
+        !invocation.compaction,
     )
     .await
 }

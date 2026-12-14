@@ -12,5 +12,5 @@ pub use action::*;
 pub(crate) use break_messages::{
     compile_injection, compile_request_context, compile_user_message_action,
 };
-pub(crate) use context::{hydrate_action, merge_local_rules};
+pub(crate) use context::{has_context_content, hydrate_action, merge_local_rules};
 pub use run::*;

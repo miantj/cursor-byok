@@ -70,6 +70,7 @@ struct Inner {
     store: Store,
     base_call: NewLlmCall,
     detailed: bool,
+    record_context_usage: bool,
     attempt: Mutex<AttemptState>,
     next_generation: AtomicU64,
     finished: AtomicBool,
@@ -110,7 +111,15 @@ const MAX_BUFFERED_BYTES: usize = 512 * 1024;
 const MAX_BUFFER_AGE: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl CallRecorder {
-    pub async fn start(store: Store, mut call: NewLlmCall) -> Result<Self> {
+    pub async fn start(store: Store, call: NewLlmCall) -> Result<Self> {
+        Self::start_with_context_usage(store, call, true).await
+    }
+
+    pub async fn start_with_context_usage(
+        store: Store,
+        mut call: NewLlmCall,
+        record_context_usage: bool,
+    ) -> Result<Self> {
         call.detailed = store.detailed_logging().await?;
         store.start_llm_call(&call).await?;
         Ok(Self {
@@ -118,6 +127,7 @@ impl CallRecorder {
                 store,
                 base_call: call.clone(),
                 detailed: call.detailed,
+                record_context_usage,
                 attempt: Mutex::new(AttemptState::new(call.call_id.clone())),
                 next_generation: AtomicU64::new(0),
                 finished: AtomicBool::new(false),
@@ -255,7 +265,10 @@ impl CallRecorder {
         Ok(())
     }
 
-    pub async fn usage(&self, usage: Usage) -> Result<()> {
+    pub async fn usage(&self, mut usage: Usage) -> Result<()> {
+        if !self.inner.record_context_usage {
+            usage.context_input_tokens = None;
+        }
         let attempt = self.inner.attempt.lock().await;
         self.inner
             .store
@@ -461,5 +474,128 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn compaction_recorder_keeps_billing_tokens_without_polluting_context_usage_anchor() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let model = store
+            .create_model(&ModelConfigInput {
+                sort_order: 0,
+                display_name: "Test Model".into(),
+                group_name: None,
+                model_type: ModelType::OpenAi,
+                base_url: "https://example.com/v1/chat/completions".into(),
+                use_full_url: true,
+                api_key: "test-key".into(),
+                tooltip_data: "Test Model".into(),
+                model_id: "test-model".into(),
+                reasoning_effort: None,
+                openai_endpoint: OPENAI_CHAT_ENDPOINT.into(),
+                openai_extra_params_enabled: false,
+                openai_extra_params: serde_json::json!({}),
+                custom_headers_enabled: false,
+                custom_headers: serde_json::json!({}),
+                anthropic_extra_params_enabled: false,
+                anthropic_extra_params: serde_json::json!({}),
+                context_window_tokens: None,
+                max_completion_tokens: None,
+                anthropic_max_tokens: None,
+                anthropic_thinking_effort: None,
+                thinking_budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        let normal = CallRecorder::start(
+            store.clone(),
+            NewLlmCall {
+                call_id: "normal-call".into(),
+                run_id: "run-1".into(),
+                conversation_id: "conversation".into(),
+                provider_call_index: 0,
+                model_hash: model.model_hash.clone(),
+                provider_type: ProviderType::OpenAiChat,
+                provider_url: "https://example.com".into(),
+                request_type: ProviderType::OpenAiChat,
+                request_url: "https://example.com/v1/chat/completions".into(),
+                model_id: "test-model".into(),
+                display_name: "Test Model".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 5,
+                tool_count: 18,
+                detailed: false,
+            },
+        )
+        .await
+        .unwrap();
+        normal
+            .usage(Usage {
+                input_tokens: Some(200_000),
+                context_input_tokens: Some(200_000),
+                output_tokens: Some(50),
+                total_tokens: Some(200_050),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        normal.completed(FinishReason::Stop).await.unwrap();
+
+        let compact = CallRecorder::start_with_context_usage(
+            store.clone(),
+            NewLlmCall {
+                call_id: "compaction-call".into(),
+                run_id: "run-1".into(),
+                conversation_id: "conversation".into(),
+                provider_call_index: 1,
+                model_hash: model.model_hash,
+                provider_type: ProviderType::OpenAiChat,
+                provider_url: "https://example.com".into(),
+                request_type: ProviderType::OpenAiChat,
+                request_url: "https://example.com/v1/chat/completions".into(),
+                model_id: "test-model".into(),
+                display_name: "Test Model".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 3,
+                tool_count: 0,
+                detailed: false,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        compact
+            .usage(Usage {
+                input_tokens: Some(5_000),
+                context_input_tokens: Some(5_000),
+                output_tokens: Some(100),
+                total_tokens: Some(5_100),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        compact.completed(FinishReason::Stop).await.unwrap();
+
+        assert_eq!(
+            store.latest_context_usage("conversation").await.unwrap(),
+            Some(crate::store::ContextUsageAnchor {
+                context_input_tokens: 200_000,
+                message_count: 5,
+            })
+        );
+        let (input_tokens, output_tokens): (i64, i64) =
+            sqlx::query_as("SELECT input_tokens, output_tokens FROM llm_calls WHERE call_id = ?")
+                .bind("compaction-call")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!((input_tokens, output_tokens), (5_000, 100));
     }
 }

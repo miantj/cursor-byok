@@ -40,16 +40,28 @@ impl CheckpointBuilder {
             .map(|raw_id| BlobId::from_bytes(raw_id))
             .collect::<Result<Vec<_>>>()?;
         let fetched = self.sync.get_many(&ids).await?;
-        let mut messages = Vec::with_capacity(ids.len());
-        for (ordinal, (id, data)) in ids.iter().zip(fetched.into_iter()).enumerate() {
-            let data = data.ok_or_else(|| {
-                Error::Protocol(format!("missing message Blob {}", id.to_base64()))
-            })?;
-            messages.push(messages::decode(
-                &data,
-                format!("cursor-root:{}:{ordinal}", id.to_base64()),
-            )?);
+        let ids_len = ids.len();
+        let decode_all = move || -> Result<Vec<CanonicalMessage>> {
+            let mut messages = Vec::with_capacity(ids.len());
+            for (ordinal, (id, data)) in ids.iter().zip(fetched.into_iter()).enumerate() {
+                let data = data.ok_or_else(|| {
+                    Error::Protocol(format!("missing message Blob {}", id.to_base64()))
+                })?;
+                messages.push(messages::decode(
+                    &data,
+                    format!("cursor-root:{}:{ordinal}", id.to_base64()),
+                )?);
+            }
+            Ok(messages)
+        };
+        if ids_len >= 16 {
+            tokio::task::spawn_blocking(decode_all)
+                .await
+                .map_err(|error| {
+                    Error::Protocol(format!("checkpoint hydration task failed: {error}"))
+                })?
+        } else {
+            decode_all()
         }
-        Ok(messages)
     }
 }

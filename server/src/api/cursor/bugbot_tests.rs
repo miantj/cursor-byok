@@ -398,3 +398,49 @@ fn cancellation_stops_quota_replay_and_usage_details_are_decoded() {
         br#"{"code":"unauthenticated","message":"Please log in"}"#
     ));
 }
+
+#[tokio::test]
+async fn early_client_heartbeat_before_run_request_is_acknowledged() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("test.db").display()
+    ))
+    .await
+    .unwrap();
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(ReviewProvider::default()),
+        PromptCompiler::new(assets),
+    );
+    let proxy = CursorProxy::for_test(NetworkClients::new(store), "http://127.0.0.1:9".into());
+    let knowledge = knowledge::KnowledgeService::with_root(directory.path().to_path_buf()).unwrap();
+    let router = router_with_proxy(registry, proxy, knowledge);
+
+    let heartbeat = pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ClientHeartbeat(
+            pb::ClientHeartbeat {},
+        )),
+    };
+    let response = append(&router, 1, &heartbeat).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let cancel = pb::AgentClientMessage {
+        message: Some(pb::agent_client_message::Message::ConversationAction(
+            pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::CancelAction(
+                    pb::CancelAction::default(),
+                )),
+                ..Default::default()
+            },
+        )),
+    };
+    let response = append(&router, 2, &cancel).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

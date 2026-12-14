@@ -242,6 +242,10 @@ async fn bidi_handler(
         Some(agent::agent_client_message::Message::RunRequest(request))
             if request.subagent_type_name.as_deref() == Some("bugbot"))
         && registry.local(&decoded.request_id).await.is_some();
+    let is_heartbeat = matches!(
+        decoded.message.message.as_ref(),
+        Some(agent::agent_client_message::Message::ClientHeartbeat(_))
+    );
     let local = if let Some(model_id) = decoded.model_id() {
         if local_bugbot || registry.store().model(model_id).await?.is_some() {
             tracing::info!(
@@ -271,6 +275,15 @@ async fn bidi_handler(
                     "bidi_request",
                     body,
                     trace_outcome(trace_metadata, true, "closed", None),
+                );
+                return Ok(bidi::append_response());
+            }
+            None if is_heartbeat => {
+                trace.resume();
+                trace.request(
+                    "bidi_request",
+                    body,
+                    trace_outcome(trace_metadata, true, "early_heartbeat", None),
                 );
                 return Ok(bidi::append_response());
             }

@@ -643,6 +643,33 @@ async fn start_generation(
     );
 }
 
+async fn refresh_base_checkpoint(
+    store: &crate::store::Store,
+    conversation_id: &crate::model::ConversationId,
+    current_base: crate::model::CheckpointId,
+) -> crate::model::CheckpointId {
+    let Ok(latest) = store.ensure_conversation(conversation_id).await else {
+        return current_base;
+    };
+    if latest == current_base {
+        return current_base;
+    }
+    if latest.0 > current_base.0 {
+        return latest;
+    }
+    let (Ok(latest_messages), Ok(base_messages)) = (
+        store.load_checkpoint_messages_shared(latest).await,
+        store.load_checkpoint_messages_shared(current_base).await,
+    ) else {
+        return current_base;
+    };
+    if latest_messages.len() > base_messages.len() {
+        latest
+    } else {
+        current_base
+    }
+}
+
 fn turn_user_message_id(request: &pb::AgentRunRequest) -> Option<String> {
     let action = request.action.as_ref()?.action.as_ref()?;
     let pb::conversation_action::Action::UserMessageAction(action) = action else {
@@ -820,13 +847,12 @@ fn spawn_run_request(
                         _ = generation.superseded.cancelled() => return,
                         _ = registry.wait_until_idle(&prepared.conversation_id) => {}
                     }
-                    if let Ok(checkpoint) = dependencies
-                        .store
-                        .ensure_conversation(&prepared.conversation_id)
-                        .await
-                    {
-                        prepared.base_checkpoint_id = checkpoint;
-                    }
+                    prepared.base_checkpoint_id = refresh_base_checkpoint(
+                        &dependencies.store,
+                        &prepared.conversation_id,
+                        prepared.base_checkpoint_id,
+                    )
+                    .await;
                 }
                 CommandResult::RunEnded => {
                     prepared.initial_messages.clear();
@@ -841,13 +867,12 @@ fn spawn_run_request(
                 .collect::<Vec<_>>();
             messages.extend(prepared.initial_messages);
             prepared.initial_messages = messages;
-            if let Ok(checkpoint) = dependencies
-                .store
-                .ensure_conversation(&prepared.conversation_id)
-                .await
-            {
-                prepared.base_checkpoint_id = checkpoint;
-            }
+            prepared.base_checkpoint_id = refresh_base_checkpoint(
+                &dependencies.store,
+                &prepared.conversation_id,
+                prepared.base_checkpoint_id,
+            )
+            .await;
         }
         if generation.superseded.is_cancelled() {
             log_cancelled("after_prepare", Some(prepared.conversation_id.as_str()));
@@ -977,5 +1002,89 @@ fn runtime_action_name(action: &pb::conversation_action::Action) -> &'static str
         Action::SubscriptionNotificationAction(_) => "SubscriptionNotificationAction",
         Action::GoalContinuationAction(_) => "GoalContinuationAction",
         Action::InjectContextAction(_) => "InjectContextAction",
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_refresh_tests {
+    use super::refresh_base_checkpoint;
+    use crate::{
+        model::{
+            CanonicalMessage, ConversationId, ModelSpec, Origin, PreparedRun, PromptSpec, Role,
+            RunAction, RunId, RunKind,
+        },
+        store::Store,
+    };
+
+    #[tokio::test]
+    async fn refresh_base_checkpoint_keeps_hydrated_import_and_adopts_newer_compaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("store.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let conversation = ConversationId::new("conv-refresh");
+        let empty = store.ensure_conversation(&conversation).await.unwrap();
+        let hydrated = store
+            .import_checkpoint(
+                &conversation,
+                &[
+                    CanonicalMessage::text("u1", Role::User, Origin::User, "turn 1"),
+                    CanonicalMessage::text("a1", Role::Assistant, Origin::Assistant, "reply 1"),
+                    CanonicalMessage::text("u2", Role::User, Origin::User, "turn 2"),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Unclaimed conversation: current_checkpoint_id is still empty; keep hydrated import.
+        assert_eq!(
+            refresh_base_checkpoint(&store, &conversation, hydrated).await,
+            hydrated
+        );
+        assert_eq!(
+            store.ensure_conversation(&conversation).await.unwrap(),
+            empty
+        );
+
+        // Claim a run on the hydrated checkpoint and compact it to a single summary message.
+        let run_id = RunId::new("run-compact");
+        let prepared = PreparedRun {
+            run_id: run_id.clone(),
+            cursor_request_id: None,
+            conversation_id: conversation.clone(),
+            kind: RunKind::Root,
+            model: ModelSpec::new("test-model"),
+            prompt: PromptSpec {
+                instructions: String::new(),
+                tools: Vec::new(),
+            },
+            initial_messages: Vec::new(),
+            action: RunAction::Start,
+            base_checkpoint_id: hydrated,
+        };
+        store.claim_run(&prepared).await.unwrap();
+        let compacted = store
+            .replace_checkpoint(
+                &conversation,
+                &run_id,
+                hydrated,
+                &[CanonicalMessage::text(
+                    "summary",
+                    Role::User,
+                    Origin::Runtime,
+                    "<conversation_summary>\ncompact\n</conversation_summary>",
+                )],
+            )
+            .await
+            .unwrap();
+
+        // Newer compacted checkpoint has fewer messages than hydrated, but must be adopted.
+        assert_eq!(
+            refresh_base_checkpoint(&store, &conversation, hydrated).await,
+            compacted
+        );
     }
 }

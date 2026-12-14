@@ -24,6 +24,8 @@ pub struct ModelInvocation {
     pub run_id: String,
     pub conversation_id: String,
     pub provider_call_index: u64,
+    #[serde(default)]
+    pub compaction: bool,
     pub request: ModelRequest,
 }
 

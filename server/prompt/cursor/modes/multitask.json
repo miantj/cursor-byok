@@ -4,6 +4,7 @@
     "CallMcpTool",
     "Delete",
     "FetchMcpResource",
+    "GetMcpTools",
     "Glob",
     "Grep",
     "Read",

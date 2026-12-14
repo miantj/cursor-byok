@@ -147,21 +147,30 @@ pub(crate) async fn prepare(
         RunKind::Root
     };
     let is_subagent = matches!(&kind, RunKind::Subagent { .. });
-    let hydrate_started = std::time::Instant::now();
     let remote_gets_before = blob_sync.remote_get_count();
-    let mut base_messages = if request.conversation_state.is_some() {
-        Some(
-            checkpoint
-                .hydrate_messages(request.conversation_state.as_ref())
-                .await?,
-        )
-    } else {
-        None
+    let hydrate_future = async {
+        let started = std::time::Instant::now();
+        let messages = if request.conversation_state.is_some() {
+            Some(
+                checkpoint
+                    .hydrate_messages(request.conversation_state.as_ref())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        Ok::<_, Error>((messages, started.elapsed().as_millis()))
     };
+    let context_future = async {
+        let started = std::time::Instant::now();
+        let hydrated = context::hydrate(request, context_sync).await?;
+        Ok::<_, Error>((hydrated, started.elapsed().as_millis()))
+    };
+    let ((mut base_messages, hydrate_ms), (mut request_context, context_ms)) =
+        tokio::try_join!(hydrate_future, context_future)?;
     let remote_blobs = blob_sync
         .remote_get_count()
         .saturating_sub(remote_gets_before);
-    let hydrate_ms = hydrate_started.elapsed().as_millis();
     if let Some(trace) = blob_sync.trace() {
         let hydrated_messages = base_messages.as_deref().unwrap_or_default();
         let hydrated_images = hydrated_messages
@@ -195,13 +204,6 @@ pub(crate) async fn prepare(
         let encoded = serde_json::to_vec(&summary)?;
         trace.artifact("history_projection", "byok_server", &encoded, summary);
     }
-    let context_started = std::time::Instant::now();
-    let mut request_context = context::hydrate(request, context_sync).await?;
-    if let Some(rules_dir) = local_rules_dir {
-        context::merge_local_rules(&mut request_context, rules_dir);
-    }
-    let context_ms = context_started.elapsed().as_millis();
-    let request_context = request_context;
     let ActionProjection {
         mode: mode_number,
         mut turn_user,
@@ -288,6 +290,15 @@ pub(crate) async fn prepare(
         .as_deref()
         .or(loaded_history.as_deref())
         .unwrap_or_default();
+    let has_prior_request_context = context_history
+        .iter()
+        .any(|message| message.message_id.starts_with("request-context:"));
+    if let Some(rules_dir) = local_rules_dir {
+        if !has_prior_request_context || context::has_context_content(&request_context) {
+            context::merge_local_rules(&mut request_context, rules_dir);
+        }
+    }
+    let request_context = request_context;
     let mut projected_user_context = if input_id.is_some() && !compacting && !background_completion
     {
         break_messages::compile_request_context(
@@ -801,6 +812,106 @@ mod tests {
         assert_eq!(
             projection.input_id.as_deref(),
             Some("cursor:user:client-id")
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_with_empty_context_does_not_project_local_rules_over_existing_request_context()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let rules_dir = dir.path().join("rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("local.md"), "local workspace rule").unwrap();
+
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("store.db").display()
+        ))
+        .await
+        .unwrap();
+        let assets = crate::cursor::prompting::PromptAssets::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompt/cursor")
+                .as_path(),
+        )
+        .unwrap();
+        let compiler = PromptCompiler::new(assets);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let registry_trace =
+            crate::cursor::services::observability::CursorTraceService::new(store.clone())
+                .recorder("resume-empty-ctx");
+        let handle = crate::cursor::transport::TransportHandle::new(
+            "resume-empty-ctx".into(),
+            tx,
+            std::sync::Arc::new(crate::cursor::transport::OutputHub::default()),
+            registry_trace,
+        );
+        let blob_sync =
+            BlobSynchronizer::new("resume-empty-ctx".into(), store.clone(), handle.clone());
+        let context_sync = RequestContextSynchronizer::new(
+            handle,
+            store.clone(),
+            crate::cursor::tools::runtime::CursorToolRuntime::default(),
+        );
+        let checkpoint = CheckpointBuilder::new(store.clone(), blob_sync.clone(), None);
+        let deps = PrepareDependencies {
+            compiler: &compiler,
+            store: &store,
+            checkpoint: &checkpoint,
+            blob_sync: &blob_sync,
+            context_sync: &context_sync,
+            local_rules_dir: Some(&rules_dir),
+            parent: None,
+        };
+
+        // 1. Seed a conversation that already has a full request-context in history.
+        let conv_id = ConversationId::new("conv-resume-ctx");
+        let empty = store.ensure_conversation(&conv_id).await.unwrap();
+        let existing_rc = CanonicalMessage::text(
+            "request-context:turn-1",
+            Role::User,
+            Origin::Prompt,
+            "<user_info>\nOS Version: macOS\n</user_info>\n\n<rules>\nlocal workspace rule\n</rules>",
+        );
+        let seeded_run = PreparedRun {
+            run_id: RunId::new("seed-run"),
+            cursor_request_id: None,
+            conversation_id: conv_id.clone(),
+            kind: RunKind::Root,
+            model: crate::model::ModelSpec::new("test-model"),
+            prompt: crate::model::PromptSpec {
+                instructions: String::new(),
+                tools: Vec::new(),
+            },
+            initial_messages: Vec::new(),
+            action: RunAction::Start,
+            base_checkpoint_id: empty,
+        };
+        store.claim_run(&seeded_run).await.unwrap();
+        store
+            .append_checkpoint(&conv_id, &seeded_run.run_id, empty, &[existing_rc])
+            .await
+            .unwrap();
+
+        // 2. ResumeAction with empty RequestContext must NOT project a truncated rules-only message.
+        let resume_req = pb::AgentRunRequest {
+            conversation_id: Some(conv_id.to_string()),
+            requested_model: Some(pb::RequestedModel {
+                model_id: "test-model".into(),
+                ..Default::default()
+            }),
+            action: Some(pb::ConversationAction {
+                action: Some(pb::conversation_action::Action::ResumeAction(
+                    pb::ResumeAction::default(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (prepared, _ctx) = prepare("req-resume", &resume_req, deps).await.unwrap();
+        assert!(
+            prepared.initial_messages.is_empty(),
+            "ResumeAction with empty Cursor context must not append a truncated local-rules-only request-context"
         );
     }
 }

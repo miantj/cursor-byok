@@ -11,6 +11,7 @@
     "AskQuestion",
     "CreatePlan",
     "Task",
+    "GetMcpTools",
     "FetchMcpResource",
     "CallMcpTool"
   ]

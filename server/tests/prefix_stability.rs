@@ -178,6 +178,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CallMcpTool",
             "Delete",
             "FetchMcpResource",
+            "GetMcpTools",
             "Glob",
             "Grep",
             "Read",
@@ -190,7 +191,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "WebSearch",
             "Write",
         ],
-        "b8cf941dec957f8e3547cf4c893d28bc4da037cb40d8e180b0a84e99df10418f",
+        "ca6ba3f711c28cf6d2e1c4b011b0b00acb1439a248799767742bcae85f16c951",
     );
     assert_mode(
         &assets,
@@ -207,10 +208,11 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "AskQuestion",
             "CreatePlan",
             "Task",
+            "GetMcpTools",
             "FetchMcpResource",
             "CallMcpTool",
         ],
-        "4e6964cf3dcdf4dca81cc61e5fd8b1cf51441b0e2a91163568a20ad67e5ad477",
+        "0612d76cbae2c6b229a662ad1b96d95f6e0a55451fb455143c6388d4688341cd",
     );
     assert_mode(
         &assets,
@@ -220,6 +222,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CallMcpTool",
             "Delete",
             "FetchMcpResource",
+            "GetMcpTools",
             "Glob",
             "Grep",
             "Read",
@@ -232,7 +235,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "WebSearch",
             "Write",
         ],
-        "b8cf941dec957f8e3547cf4c893d28bc4da037cb40d8e180b0a84e99df10418f",
+        "ca6ba3f711c28cf6d2e1c4b011b0b00acb1439a248799767742bcae85f16c951",
     );
     assert_mode(
         &assets,
@@ -242,6 +245,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "CallMcpTool",
             "Delete",
             "FetchMcpResource",
+            "GetMcpTools",
             "Glob",
             "Grep",
             "Read",
@@ -256,7 +260,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "Write",
             "GenerateImage",
         ],
-        "b4eb2615bd5ff8bc75648bfb145d76db7654cfbba8a5cdfbffbdb29e1a6841d8",
+        "49b27bbbd025e294b415b69640a450759f620a0fa26c1fb7111e97f6f49db7ee",
     );
     assert_mode(
         &assets,
@@ -281,7 +285,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
             "UpdateCurrentStep",
             "CallMcpTool",
         ],
-        "489d1ca558c8583ed8ee0cb3185971807e0b9e4948fef250897f92b099f19ccd",
+        "57eb2dcf51db9c8436f010f9d9180a66f2c3af8ca691f13b82fc720cde399438",
     );
     assert_mode(
         &assets,
@@ -291,7 +295,7 @@ fn every_prompt_mode_loads_the_captured_tool_set() {
     );
     assert_eq!(
         schema_digest(&assets.mode(Mode::Agent).tools),
-        "1e7e6f3abc338c4cfeff161916c1692dcf2730ab06374fd350f2de3381df0fc7"
+        "2b5603166bff24dd4914f28893bb1320e6c8feb95b30a920c390eecbfccece2f"
     );
     let task = assets
         .mode(Mode::Agent)

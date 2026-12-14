@@ -683,6 +683,73 @@ async fn background_shell_completion_wakes_the_parent_with_the_captured_notifica
     assert_eq!(metadata.task_id.as_deref(), Some("977679"));
 }
 
+#[tokio::test]
+async fn background_shell_completion_preserves_hydrated_cursor_history_for_unclaimed_conversation()
+{
+    let (_directory, store) = fixtures::temp_store().await;
+    let system_blob = serde_json::to_vec(&serde_json::json!({
+        "role": "system",
+        "content": "official system prompt"
+    }))
+    .unwrap();
+    let user_blob = serde_json::to_vec(&serde_json::json!({
+        "role": "user",
+        "content": [{"type": "text", "text": "prior official user turn"}]
+    }))
+    .unwrap();
+    let assistant_blob = serde_json::to_vec(&serde_json::json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "prior official assistant reply"}]
+    }))
+    .unwrap();
+    let system_id = store.put_blob(&system_blob, &[]).await.unwrap();
+    let user_id = store.put_blob(&user_blob, &[]).await.unwrap();
+    let assistant_id = store.put_blob(&assistant_blob, &[]).await.unwrap();
+
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(stop_response(
+        "shell-wakeup-hydrated",
+        "Handled completion with full history.",
+    ));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let handle = registry
+        .get_or_create("shell-completion-hydrated-request")
+        .await
+        .unwrap();
+    let (checkpoint, _blobs) = drive_completion(
+        &handle,
+        shell_completion_run(pb::ConversationStateStructure {
+            mode: Some(pb::AgentMode::Agent as i32),
+            root_prompt_messages_json: vec![
+                system_id.as_bytes().to_vec(),
+                user_id.as_bytes().to_vec(),
+                assistant_id.as_bytes().to_vec(),
+            ],
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].history.len(),
+        3,
+        "hydrated user + assistant history plus the background completion must all be preserved"
+    );
+    assert_eq!(checkpoint.root_prompt_messages_json.len(), 5);
+}
+
 async fn drive_completion(
     handle: &TransportHandle,
     message: pb::AgentClientMessage,

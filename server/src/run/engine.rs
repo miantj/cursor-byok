@@ -298,6 +298,7 @@ impl RunEngine {
                     run_id: prepared.run_id.to_string(),
                     conversation_id: prepared.conversation_id.to_string(),
                     provider_call_index,
+                    compaction: prepared.action == RunAction::Compact,
                     request: request.clone(),
                 };
                 let cycle_cancellation = cancellation.child_token();
@@ -344,27 +345,18 @@ impl RunEngine {
                             };
                             cycle_cancellation.cancel();
                             let interrupted = cycle.await;
-                            match interrupted {
-                                Ok(cycle) => {
-                                    if let Some(cycle_usage) = cycle.usage {
-                                        update_context_usage_anchor(
-                                            &mut context_usage_anchor,
-                                            cycle_usage,
-                                            anchored_messages,
-                                        );
-                                        accumulate_usage(&mut usage, cycle_usage);
-                                    }
-                                }
-                                Err(failure) => {
-                                    if let Some(cycle_usage) = failure.usage {
-                                        update_context_usage_anchor(
-                                            &mut context_usage_anchor,
-                                            cycle_usage,
-                                            anchored_messages,
-                                        );
-                                        accumulate_usage(&mut usage, cycle_usage);
-                                    }
-                                }
+                            let interrupted_usage = match interrupted {
+                                Ok(cycle) => cycle.usage,
+                                Err(failure) => failure.usage,
+                            };
+                            if let Some(cycle_usage) = interrupted_usage {
+                                record_cycle_usage(
+                                    &mut context_usage_anchor,
+                                    &mut usage,
+                                    cycle_usage,
+                                    anchored_messages,
+                                    prepared.action != RunAction::Compact,
+                                );
                             }
                             if emit(client, RunEvent::CycleInterrupted).await.is_err() {
                                 return (client_failure(), usage);
@@ -404,12 +396,13 @@ impl RunEngine {
                     Ok(cycle) => break 'attempt cycle,
                     Err(cycle_failure) => {
                         if let Some(cycle_usage) = cycle_failure.usage {
-                            update_context_usage_anchor(
+                            record_cycle_usage(
                                 &mut context_usage_anchor,
+                                &mut usage,
                                 cycle_usage,
                                 anchored_messages,
+                                prepared.action != RunAction::Compact,
                             );
-                            accumulate_usage(&mut usage, cycle_usage);
                         }
                         if cancellation.is_cancelled() {
                             let _ = emit(client, RunEvent::CycleInterrupted).await;
@@ -565,12 +558,13 @@ impl RunEngine {
                 }
             };
             if let Some(cycle_usage) = cycle.usage {
-                update_context_usage_anchor(
+                record_cycle_usage(
                     &mut context_usage_anchor,
+                    &mut usage,
                     cycle_usage,
                     anchored_messages,
+                    prepared.action != RunAction::Compact,
                 );
-                accumulate_usage(&mut usage, cycle_usage);
             }
 
             if prepared.action == RunAction::Compact {
@@ -846,6 +840,7 @@ impl RunEngine {
             run_id: prepared.run_id.to_string(),
             conversation_id: prepared.conversation_id.to_string(),
             provider_call_index,
+            compaction: true,
             request: crate::model::ModelRequest {
                 prompt: crate::model::PromptSpec {
                     instructions: super::compaction::INSTRUCTIONS.into(),
@@ -1051,17 +1046,22 @@ fn context_usage_snapshot(tokens: u64) -> Usage {
     }
 }
 
-fn update_context_usage_anchor(
+fn record_cycle_usage(
     anchor: &mut Option<ContextUsageAnchor>,
+    total: &mut Option<Usage>,
     usage: Usage,
     message_count: usize,
+    update_anchor: bool,
 ) {
-    if let Some(context_input_tokens) = usage.context_input_tokens {
-        *anchor = Some(ContextUsageAnchor {
-            context_input_tokens,
-            message_count,
-        });
+    if update_anchor {
+        if let Some(context_input_tokens) = usage.context_input_tokens {
+            *anchor = Some(ContextUsageAnchor {
+                context_input_tokens,
+                message_count,
+            });
+        }
     }
+    accumulate_usage(total, usage);
 }
 
 fn accumulate_usage(total: &mut Option<Usage>, usage: Usage) {
