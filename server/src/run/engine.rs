@@ -295,6 +295,7 @@ impl RunEngine {
             };
             let manual_compaction_started =
                 (prepared.action == RunAction::Compact).then(std::time::Instant::now);
+            let cycle_started = std::time::Instant::now();
             let mut retries = 0_u32;
             let mut pending_insertions = Vec::new();
             let cycle = 'attempt: loop {
@@ -353,6 +354,12 @@ impl RunEngine {
                                     return (client_failure(), usage);
                                 }
                             };
+                            tracing::info!(
+                                provider_call_index,
+                                checkpoint_id = checkpoint.0,
+                                elapsed_ms = cycle_started.elapsed().as_millis(),
+                                "model cycle interrupted by break messages"
+                            );
                             cycle_cancellation.cancel();
                             let interrupted = cycle.await;
                             let interrupted_usage = match interrupted {
@@ -551,6 +558,12 @@ impl RunEngine {
                                         }
                                         None => return (client_failure(), usage),
                                     };
+                                    tracing::info!(
+                                        provider_call_index,
+                                        checkpoint_id = checkpoint.0,
+                                        elapsed_ms = cycle_started.elapsed().as_millis(),
+                                        "model retry backoff interrupted by break messages"
+                                    );
                                     if emit(client, RunEvent::CycleInterrupted).await.is_err() {
                                         return (client_failure(), usage);
                                     }
@@ -592,6 +605,17 @@ impl RunEngine {
                     }
                 }
             };
+            tracing::info!(
+                provider_call_index,
+                checkpoint_id = checkpoint.0,
+                elapsed_ms = cycle_started.elapsed().as_millis(),
+                finish_reason = ?cycle.finish_reason,
+                tool_calls = cycle.calls.len(),
+                input_tokens = cycle.usage.and_then(|u| u.input_tokens),
+                cache_read_tokens = cycle.usage.and_then(|u| u.cache_read_tokens),
+                output_tokens = cycle.usage.and_then(|u| u.output_tokens),
+                "model cycle completed"
+            );
             if let Some(cycle_usage) = cycle.usage {
                 record_cycle_usage(
                     &mut context_usage_anchor,
@@ -773,6 +797,12 @@ impl RunEngine {
                         Err(outcome) => return (outcome, usage),
                     };
                     if inserted {
+                        tracing::info!(
+                            provider_call_index,
+                            checkpoint_id = checkpoint.0,
+                            source = "pending",
+                            "continuing model loop with queued insertions"
+                        );
                         continue 'model;
                     }
                 }
@@ -799,6 +829,12 @@ impl RunEngine {
                         Err(outcome) => return (outcome, usage),
                     };
                     if inserted {
+                        tracing::info!(
+                            provider_call_index,
+                            checkpoint_id = checkpoint.0,
+                            source = "closing",
+                            "continuing model loop with queued insertions"
+                        );
                         client.phase.resume_running();
                         continue 'model;
                     }
@@ -972,6 +1008,13 @@ impl RunEngine {
                 return Err(RunOutcome::Cancelled);
             }
             if let Some(messages) = break_messages {
+                tracing::info!(
+                    provider_call_index,
+                    checkpoint_id = checkpoint.0,
+                    strategy = strategy.as_str(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "automatic compaction interrupted by break messages"
+                );
                 let interrupted_usage = match cycle {
                     Ok(cycle) => cycle.usage,
                     Err(failure) => failure.usage,

@@ -21,7 +21,7 @@ use crate::{
 /// the model: a 200K window keeps 20K free and a 1M window keeps 100K.
 const CONTEXT_RESERVE_DIVISOR: u64 = 10;
 pub(super) const OUTPUT_TOKENS: u64 = 4_096;
-pub(super) const INSTRUCTIONS: &str = "Context compaction requested. Summarize the conversation so far for the next model turn so work can continue seamlessly. Preserve user goals, constraints, decisions, files, commands, errors, tool results, and unfinished work. Do not call any tools. Do not address the user. Return only the concise durable plain-text summary.";
+pub(super) const INSTRUCTIONS: &str = "Context compaction requested. Summarize the conversation so far for the next model turn so work can continue seamlessly. Organize into short bullet sections: Goal, Constraints & Decisions, Completed Work & Key Files, Errors & Open Issues, and Next Step. Keep it under 600 words: omit large code blocks, raw tool outputs, and lengthy reasoning. Do not call any tools. Do not address the user. Return only the concise durable plain-text summary.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompactionTrigger {

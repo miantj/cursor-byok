@@ -20,7 +20,7 @@ mod usage {
     impl AddAssign for Usage {
         fn add_assign(&mut self, rhs: Self) {
             self.input_tokens = sum(self.input_tokens, rhs.input_tokens);
-            self.context_input_tokens = sum(self.context_input_tokens, rhs.context_input_tokens);
+            self.context_input_tokens = rhs.context_input_tokens.or(self.context_input_tokens);
             self.output_tokens = sum(self.output_tokens, rhs.output_tokens);
             self.total_tokens = sum(self.total_tokens, rhs.total_tokens);
             self.cache_read_tokens = sum(self.cache_read_tokens, rhs.cache_read_tokens);
@@ -94,6 +94,44 @@ mod usage {
                 ..Default::default()
             };
             assert_eq!(total.cache_write_tokens, None);
+            assert_eq!(total.context_input_tokens, None);
+        }
+
+        #[test]
+        fn context_input_tokens_tracks_latest_reported_window_instead_of_summing() {
+            let mut total = Usage {
+                input_tokens: Some(100_000),
+                context_input_tokens: Some(100_000),
+                ..Default::default()
+            };
+            total += Usage {
+                input_tokens: Some(120_000),
+                context_input_tokens: Some(120_000),
+                ..Default::default()
+            };
+            total += Usage {
+                input_tokens: Some(15_000),
+                context_input_tokens: Some(15_000),
+                ..Default::default()
+            };
+            assert_eq!(total.input_tokens, Some(235_000));
+            assert_eq!(total.context_input_tokens, Some(15_000));
+        }
+
+        #[test]
+        fn context_input_tokens_preserves_previous_value_when_later_call_omits_it() {
+            let mut total = Usage {
+                input_tokens: Some(50_000),
+                context_input_tokens: Some(50_000),
+                ..Default::default()
+            };
+            total += Usage {
+                input_tokens: Some(10_000),
+                context_input_tokens: None,
+                ..Default::default()
+            };
+            assert_eq!(total.input_tokens, Some(60_000));
+            assert_eq!(total.context_input_tokens, Some(50_000));
         }
     }
 }

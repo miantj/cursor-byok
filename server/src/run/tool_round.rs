@@ -1,5 +1,8 @@
 //! Executes one logical round of Tool calls and results.
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -46,10 +49,17 @@ pub(super) async fn execute(
         )
         .await
         .map_err(failed)?;
+    let round_started = Instant::now();
+    let call_names: HashMap<&str, &str> = calls
+        .iter()
+        .map(|call| (call.call_id.as_str(), call.name.as_str()))
+        .collect();
+    let tool_names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
     tracing::info!(
         round_id = %round_id,
         checkpoint_id = checkpoint.0,
         calls = calls.len(),
+        tools = ?tool_names,
         "tool round started"
     );
     send(
@@ -96,9 +106,16 @@ pub(super) async fn execute(
                     .map_err(failed)?;
                 checkpoint = committed.checkpoint_id;
                 completed_call_ids.insert(call_id.clone());
+                let tool_name = call_names
+                    .get(call_id.as_str())
+                    .copied()
+                    .unwrap_or("unknown");
                 tracing::info!(
                     round_id = %round_id,
                     call_id,
+                    tool_name,
+                    is_error = result.is_error,
+                    elapsed_ms = round_started.elapsed().as_millis(),
                     checkpoint_id = checkpoint.0,
                     tool_round_version = committed.tool_round_version,
                     completion_seq = committed.completion_seq,
@@ -131,6 +148,19 @@ pub(super) async fn execute(
                 }
             }
             Some(RunCommand::BreakMessages(messages)) => {
+                let interrupted_tools: Vec<&str> = calls
+                    .iter()
+                    .filter(|call| !completed_call_ids.contains(&call.call_id))
+                    .map(|call| call.name.as_str())
+                    .collect();
+                tracing::info!(
+                    round_id = %round_id,
+                    checkpoint_id = checkpoint.0,
+                    interrupted_calls = interrupted_tools.len(),
+                    tools = ?interrupted_tools,
+                    elapsed_ms = round_started.elapsed().as_millis(),
+                    "tool round interrupted by break messages"
+                );
                 for call in calls
                     .iter()
                     .filter(|call| !completed_call_ids.contains(&call.call_id))
