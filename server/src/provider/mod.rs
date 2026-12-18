@@ -145,6 +145,13 @@ fn retryable_provider_response(
                 | "api_error"
                 | "overloaded_error"
                 | "internal_error"
+                | "upstream_error"
+                | "upstream_stream_read_error"
+                | "stream_error"
+                | "service_unavailable"
+                | "timeout"
+                | "bad_gateway"
+                | "gateway_timeout"
         )
     })
 }
@@ -317,6 +324,13 @@ mod tests {
             "server_error",
             "overloaded_error",
             "api_error",
+            "upstream_error",
+            "upstream_stream_read_error",
+            "stream_error",
+            "service_unavailable",
+            "timeout",
+            "bad_gateway",
+            "gateway_timeout",
         ] {
             let value = serde_json::json!({"type": "error", "error": {"type": identity, "message": "retry later"}});
             assert!(
@@ -324,6 +338,16 @@ mod tests {
                 "{identity}"
             );
         }
+        let stream_interrupted = serde_json::json!({
+            "type": "error",
+            "code": "upstream_stream_read_error",
+            "message": "Upstream response stream was interrupted"
+        });
+        assert!(
+            provider_event_error("OpenAI Responses", &stream_interrupted)
+                .unwrap()
+                .is_retryable()
+        );
         for status in [408, 425, 429, 500, 502, 503, 504, 529] {
             assert!(retryable_provider_response(
                 Some(reqwest::StatusCode::from_u16(status).unwrap()),

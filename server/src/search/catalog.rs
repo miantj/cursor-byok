@@ -82,28 +82,12 @@ pub(crate) fn engines() -> Vec<SearchEngine> {
             ".w-gl__description"
         ),
         html!(
-            "yahoo",
-            "https://search.yahoo.com/search?p={query}",
-            "div.dd.algo",
-            "h3.title",
-            "h3.title a",
-            ".compText"
-        ),
-        html!(
             "qwant",
             "https://www.qwant.com/?q={query}&t=web",
             "article",
             "h2",
             "a",
             "p"
-        ),
-        html!(
-            "yandex",
-            "https://yandex.com/search/?text={query}",
-            ".serp-item",
-            "h2",
-            "h2 a",
-            ".OrganicTextContentSpan"
         ),
         html!(
             "baidu",
@@ -120,30 +104,6 @@ pub(crate) fn engines() -> Vec<SearchEngine> {
             "h3",
             "h3 a",
             ".str_info"
-        ),
-        html!(
-            "so360",
-            "https://www.so.com/s?q={query}",
-            ".res-list",
-            "h3",
-            "h3 a",
-            ".res-desc"
-        ),
-        html!(
-            "naver",
-            "https://search.naver.com/search.naver?query={query}",
-            ".total_wrap",
-            ".total_tit",
-            "a.total_tit",
-            ".dsc_txt"
-        ),
-        html!(
-            "seznam",
-            "https://search.seznam.cz/?q={query}",
-            ".Result",
-            ".Result-title",
-            "a.Result-title",
-            ".Result-description"
         ),
         json!(
             "wikipedia",
@@ -202,14 +162,6 @@ pub(crate) fn engines() -> Vec<SearchEngine> {
             "p.title",
             "p.list-title a",
             "span.abstract-full"
-        ),
-        json!(
-            "crossref",
-            "https://api.crossref.org/works?query={query}&rows=10",
-            "/message/items",
-            "/title/0",
-            "/URL",
-            "/abstract"
         ),
     ]
 }

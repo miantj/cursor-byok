@@ -180,6 +180,7 @@ impl RunEngine {
         // per run. A second refusal after compacting means the current input
         // itself does not fit, and compacting again would only destroy history.
         let mut overflow_compacted = false;
+        let mut manual_compaction_strategy = super::compaction::CompactionStrategy::SamePrefix;
         'model: loop {
             if cancellation.is_cancelled() {
                 return (RunOutcome::Cancelled, usage);
@@ -208,7 +209,15 @@ impl RunEngine {
                     return (client_failure(), usage);
                 }
                 match self
-                    .auto_compact(prepared, checkpoint, &messages, client, cancellation)
+                    .auto_compact(
+                        prepared,
+                        checkpoint,
+                        &messages,
+                        super::compaction::CompactionTrigger::Preflight,
+                        Some(estimated_tokens),
+                        client,
+                        cancellation,
+                    )
                     .await
                 {
                     Ok((next_checkpoint, compaction_usage, compacted)) => {
@@ -267,24 +276,25 @@ impl RunEngine {
                 "starting model call"
             );
             let mut history = history;
-            if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
-                return (RunOutcome::Failed(error.into()), usage);
+            let hydrate_images = prepared.action != RunAction::Compact
+                || manual_compaction_strategy == super::compaction::CompactionStrategy::SamePrefix;
+            if hydrate_images {
+                if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
+                    return (RunOutcome::Failed(error.into()), usage);
+                }
             }
             let anchored_messages = history.len();
-            let history = if prepared.action == RunAction::Compact {
-                super::history::user_terminated(
-                    history,
-                    "compaction:instruction",
-                    super::compaction::INSTRUCTIONS,
-                )
+            let request = if prepared.action == RunAction::Compact {
+                super::compaction::build_request(prepared, history, manual_compaction_strategy)
             } else {
-                history
+                crate::model::ModelRequest {
+                    prompt: prepared.prompt.clone(),
+                    model: prepared.model.clone(),
+                    history,
+                }
             };
-            let request = crate::model::ModelRequest {
-                prompt: prepared.prompt.clone(),
-                model: prepared.model.clone(),
-                history,
-            };
+            let manual_compaction_started =
+                (prepared.action == RunAction::Compact).then(std::time::Instant::now);
             let mut retries = 0_u32;
             let mut pending_insertions = Vec::new();
             let cycle = 'attempt: loop {
@@ -416,6 +426,23 @@ impl RunEngine {
                         // estimate missed. Without this a conversation that
                         // crosses the line is wedged: every retry rebuilds the
                         // same prompt and gets the same refusal.
+                        if prepared.action == RunAction::Compact
+                            && manual_compaction_strategy
+                                == super::compaction::CompactionStrategy::SamePrefix
+                            && !cycle_failure.output_started
+                            && super::compaction::can_fallback_on_overflow(prepared)
+                            && matches!(&cycle_failure.failure, RunFailure::Provider(message)
+                                if super::compaction::is_context_overflow(message))
+                        {
+                            tracing::warn!(
+                                provider_call_index,
+                                checkpoint_id = checkpoint.0,
+                                "same-prefix manual compaction hit context overflow; retrying with stripped fallback"
+                            );
+                            manual_compaction_strategy =
+                                super::compaction::CompactionStrategy::StrippedFallback;
+                            continue 'model;
+                        }
                         if !overflow_compacted
                             && prepared.action != RunAction::Compact
                             && matches!(&cycle_failure.failure, RunFailure::Provider(message)
@@ -445,7 +472,15 @@ impl RunEngine {
                                     Err(error) => return (RunOutcome::Failed(error.into()), usage),
                                 };
                             match self
-                                .auto_compact(prepared, checkpoint, &messages, client, cancellation)
+                                .auto_compact(
+                                    prepared,
+                                    checkpoint,
+                                    &messages,
+                                    super::compaction::CompactionTrigger::Overflow,
+                                    None,
+                                    client,
+                                    cancellation,
+                                )
                                 .await
                             {
                                 Ok((next_checkpoint, compaction_usage, compacted)) => {
@@ -569,6 +604,21 @@ impl RunEngine {
 
             if prepared.action == RunAction::Compact {
                 if !cycle.calls.is_empty() {
+                    if manual_compaction_strategy
+                        == super::compaction::CompactionStrategy::SamePrefix
+                        && cycle.text.is_empty()
+                        && super::compaction::can_fallback_on_tool_calls(prepared)
+                    {
+                        tracing::warn!(
+                            provider_call_index,
+                            checkpoint_id = checkpoint.0,
+                            tool_call_count = cycle.calls.len(),
+                            "same-prefix manual compaction returned tool calls; retrying with stripped fallback"
+                        );
+                        manual_compaction_strategy =
+                            super::compaction::CompactionStrategy::StrippedFallback;
+                        continue 'model;
+                    }
                     return (
                         RunOutcome::Failed(RunFailure::Protocol(
                             "compaction model returned tool calls".into(),
@@ -585,6 +635,16 @@ impl RunEngine {
                         usage,
                     );
                 }
+                tracing::info!(
+                    strategy = manual_compaction_strategy.as_str(),
+                    elapsed_ms = manual_compaction_started
+                        .map_or(0, |started| started.elapsed().as_millis()),
+                    input_tokens = cycle.usage.and_then(|u| u.input_tokens),
+                    cache_read_tokens = cycle.usage.and_then(|u| u.cache_read_tokens),
+                    cache_write_tokens = cycle.usage.and_then(|u| u.cache_write_tokens),
+                    output_tokens = cycle.usage.and_then(|u| u.output_tokens),
+                    "manual compaction completed"
+                );
                 let event_id = format!("summary:{}", prepared.run_id);
                 let summary_message = CanonicalMessage {
                     message_id: format!("runtime:{event_id}"),
@@ -793,11 +853,14 @@ impl RunEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn auto_compact(
         &self,
         prepared: &PreparedRun,
         checkpoint: crate::model::CheckpointId,
         messages: &[CanonicalMessage],
+        trigger: super::compaction::CompactionTrigger,
+        estimated_tokens: Option<u64>,
         client: &mut RunPort,
         cancellation: &CancellationToken,
     ) -> std::result::Result<(crate::model::CheckpointId, Option<Usage>, bool), RunOutcome> {
@@ -823,118 +886,176 @@ impl RunEngine {
         emit(client, RunEvent::AutoCompactionStarted)
             .await
             .map_err(|_| client_failure())?;
-        let provider_call_index = self
-            .store
-            .begin_provider_call(&prepared.run_id)
-            .await
-            .map_err(|error| RunOutcome::Failed(error.into()))?;
-        let history = crate::model::project_messages(&compactable)
-            .map(super::compaction::compaction_history)
-            .map_err(|error| RunOutcome::Failed(error.into()))?;
-        let mut model = prepared.model.clone();
-        model.max_output_tokens = Some(super::compaction::OUTPUT_TOKENS);
-        model.reasoning.enabled = false;
-        model.reasoning.effort = None;
-        let invocation = crate::model::ModelInvocation {
-            call_id: format!("{}:{provider_call_index}", prepared.run_id),
-            run_id: prepared.run_id.to_string(),
-            conversation_id: prepared.conversation_id.to_string(),
-            provider_call_index,
-            compaction: true,
-            request: crate::model::ModelRequest {
-                prompt: crate::model::PromptSpec {
-                    instructions: super::compaction::INSTRUCTIONS.into(),
-                    tools: Vec::new(),
-                },
-                model,
-                history,
-            },
-        };
-        let cycle_cancellation = cancellation.child_token();
-        let (silent_events, mut discarded_events) = tokio::sync::mpsc::channel(256);
-        let drain = tokio::spawn(async move { while discarded_events.recv().await.is_some() {} });
+        let started = std::time::Instant::now();
+        let mut strategy = trigger.initial_strategy();
+        tracing::info!(
+            trigger = trigger.as_str(),
+            strategy = strategy.as_str(),
+            estimated_tokens,
+            budget = super::compaction::input_budget(prepared),
+            message_count = messages.len(),
+            checkpoint_id = checkpoint.0,
+            "automatic compaction started"
+        );
+        let mut compaction_usage = None;
         let mut pending_insertions = Vec::new();
-        let mut break_messages = None;
-        let cycle = {
-            let cycle = consume_model_cycle(
-                self.provider.stream(invocation, cycle_cancellation.clone()),
-                &silent_events,
-                &cycle_cancellation,
-            );
-            tokio::pin!(cycle);
-            loop {
-                tokio::select! {
-                    biased;
-                    command = client.commands.recv() => match command {
-                        Some(RunCommand::InsertMessages(insertion)) => {
-                            pending_insertions.push(insertion);
+        let (provider_call_index, cycle) = loop {
+            let provider_call_index = self
+                .store
+                .begin_provider_call(&prepared.run_id)
+                .await
+                .map_err(|error| RunOutcome::Failed(error.into()))?;
+            let mut history = crate::model::project_messages(messages)
+                .map_err(|error| RunOutcome::Failed(error.into()))?;
+            if strategy == super::compaction::CompactionStrategy::SamePrefix {
+                hydrate_tool_images(&self.store, &mut history)
+                    .await
+                    .map_err(|error| RunOutcome::Failed(error.into()))?;
+            }
+            let invocation = crate::model::ModelInvocation {
+                call_id: format!("{}:{provider_call_index}", prepared.run_id),
+                run_id: prepared.run_id.to_string(),
+                conversation_id: prepared.conversation_id.to_string(),
+                provider_call_index,
+                compaction: true,
+                request: super::compaction::build_request(prepared, history, strategy),
+            };
+            let cycle_cancellation = cancellation.child_token();
+            let (silent_events, mut discarded_events) = tokio::sync::mpsc::channel(256);
+            let drain =
+                tokio::spawn(async move { while discarded_events.recv().await.is_some() {} });
+            let mut break_messages = None;
+            let cycle = {
+                let cycle = consume_model_cycle(
+                    self.provider.stream(invocation, cycle_cancellation.clone()),
+                    &silent_events,
+                    &cycle_cancellation,
+                );
+                tokio::pin!(cycle);
+                loop {
+                    tokio::select! {
+                        biased;
+                        command = client.commands.recv() => match command {
+                            Some(RunCommand::InsertMessages(insertion)) => {
+                                pending_insertions.push(insertion);
+                            }
+                            Some(RunCommand::BreakMessages(messages)) => {
+                                cycle_cancellation.cancel();
+                                break_messages = Some(messages);
+                                break cycle.await;
+                            }
+                            Some(RunCommand::Cancel) => {
+                                cycle_cancellation.cancel();
+                                let _ = cycle.await;
+                                return Err(RunOutcome::Cancelled);
+                            }
+                            Some(RunCommand::ToolResult(_)) => {
+                                cycle_cancellation.cancel();
+                                let _ = cycle.await;
+                                return Err(RunOutcome::Failed(RunFailure::Protocol(
+                                    "received a tool result while automatic compaction was running".into(),
+                                )));
+                            }
+                            None => {
+                                cycle_cancellation.cancel();
+                                let _ = cycle.await;
+                                return Err(client_failure());
+                            }
+                        },
+                        result = &mut cycle => break result,
+                    }
+                }
+            };
+            drop(silent_events);
+            let _ = drain.await;
+            if cancellation.is_cancelled() {
+                return Err(RunOutcome::Cancelled);
+            }
+            if let Some(messages) = break_messages {
+                let interrupted_usage = match cycle {
+                    Ok(cycle) => cycle.usage,
+                    Err(failure) => failure.usage,
+                };
+                if let Some(interrupted_usage) = interrupted_usage {
+                    accumulate_usage(&mut compaction_usage, interrupted_usage);
+                }
+                emit(client, RunEvent::CycleInterrupted)
+                    .await
+                    .map_err(|_| client_failure())?;
+                pending_insertions.push(messages);
+                let checkpoint = super::messages::append_batches(
+                    &self.store,
+                    prepared,
+                    client,
+                    cancellation,
+                    checkpoint,
+                    pending_insertions,
+                )
+                .await?
+                .0;
+                return Ok((checkpoint, compaction_usage, false));
+            }
+            match cycle {
+                Ok(cycle) => {
+                    if let Some(attempt_usage) = cycle.usage {
+                        accumulate_usage(&mut compaction_usage, attempt_usage);
+                    }
+                    if !cycle.calls.is_empty() {
+                        if strategy == super::compaction::CompactionStrategy::SamePrefix
+                            && super::compaction::can_fallback_on_tool_calls(prepared)
+                        {
+                            tracing::warn!(
+                                provider_call_index,
+                                checkpoint_id = checkpoint.0,
+                                tool_call_count = cycle.calls.len(),
+                                "same-prefix automatic compaction returned tool calls; retrying with stripped fallback"
+                            );
+                            strategy = super::compaction::CompactionStrategy::StrippedFallback;
+                            continue;
                         }
-                        Some(RunCommand::BreakMessages(messages)) => {
-                            cycle_cancellation.cancel();
-                            break_messages = Some(messages);
-                            break cycle.await;
-                        }
-                        Some(RunCommand::Cancel) => {
-                            cycle_cancellation.cancel();
-                            let _ = cycle.await;
-                            return Err(RunOutcome::Cancelled);
-                        }
-                        Some(RunCommand::ToolResult(_)) => {
-                            cycle_cancellation.cancel();
-                            let _ = cycle.await;
-                            return Err(RunOutcome::Failed(RunFailure::Protocol(
-                                "received a tool result while automatic compaction was running".into(),
-                            )));
-                        }
-                        None => {
-                            cycle_cancellation.cancel();
-                            let _ = cycle.await;
-                            return Err(client_failure());
-                        }
-                    },
-                    result = &mut cycle => break result,
+                        return Err(RunOutcome::Failed(RunFailure::Protocol(
+                            "compaction model returned tool calls".into(),
+                        )));
+                    }
+                    break (provider_call_index, cycle);
+                }
+                Err(failure) => {
+                    if let Some(attempt_usage) = failure.usage {
+                        accumulate_usage(&mut compaction_usage, attempt_usage);
+                    }
+                    if strategy == super::compaction::CompactionStrategy::SamePrefix
+                        && super::compaction::can_fallback_on_overflow(prepared)
+                        && matches!(&failure.failure, RunFailure::Provider(message)
+                            if super::compaction::is_context_overflow(message))
+                    {
+                        tracing::warn!(
+                            provider_call_index,
+                            checkpoint_id = checkpoint.0,
+                            "same-prefix automatic compaction hit context overflow; retrying with stripped fallback"
+                        );
+                        strategy = super::compaction::CompactionStrategy::StrippedFallback;
+                        continue;
+                    }
+                    return Err(RunOutcome::Failed(failure.failure));
                 }
             }
         };
-        drop(silent_events);
-        let _ = drain.await;
-        if cancellation.is_cancelled() {
-            return Err(RunOutcome::Cancelled);
-        }
-        if let Some(messages) = break_messages {
-            let compaction_usage = match cycle {
-                Ok(cycle) => cycle.usage,
-                Err(failure) => failure.usage,
-            };
-            emit(client, RunEvent::CycleInterrupted)
-                .await
-                .map_err(|_| client_failure())?;
-            pending_insertions.push(messages);
-            let checkpoint = super::messages::append_batches(
-                &self.store,
-                prepared,
-                client,
-                cancellation,
-                checkpoint,
-                pending_insertions,
-            )
-            .await?
-            .0;
-            return Ok((checkpoint, compaction_usage, false));
-        }
-        let cycle = cycle.map_err(|failure| RunOutcome::Failed(failure.failure))?;
-        if !cycle.calls.is_empty() {
-            return Err(RunOutcome::Failed(RunFailure::Protocol(
-                "compaction model returned tool calls".into(),
-            )));
-        }
         let summary = cycle.text.trim().to_string();
         if summary.is_empty() {
             return Err(RunOutcome::Failed(RunFailure::Protocol(
                 "compaction model returned an empty summary".into(),
             )));
         }
-        let compaction_usage = cycle.usage;
+        tracing::info!(
+            trigger = trigger.as_str(),
+            strategy = strategy.as_str(),
+            elapsed_ms = started.elapsed().as_millis(),
+            input_tokens = compaction_usage.and_then(|u| u.input_tokens),
+            cache_read_tokens = compaction_usage.and_then(|u| u.cache_read_tokens),
+            cache_write_tokens = compaction_usage.and_then(|u| u.cache_write_tokens),
+            output_tokens = compaction_usage.and_then(|u| u.output_tokens),
+            "automatic compaction completed"
+        );
         let event_id = format!("summary:auto:{}:{provider_call_index}", prepared.run_id);
         let summary_message = CanonicalMessage {
             message_id: format!("runtime:{event_id}"),

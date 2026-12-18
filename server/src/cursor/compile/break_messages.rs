@@ -223,7 +223,6 @@ async fn compile_with_timestamp(
 pub(crate) fn compile_request_context(
     event_id: &str,
     request_context: &pb::RequestContext,
-    history: &[CanonicalMessage],
     latest: Option<&CanonicalMessage>,
 ) -> Result<Option<CanonicalMessage>> {
     let time = Time::now(
@@ -244,22 +243,9 @@ pub(crate) fn compile_request_context(
     );
     // Checkpoint hydration identifies this message by its wire id and does not
     // preserve an internal runtime event id.
-    Ok(should_project_request_context(history, latest, &message).then_some(message))
-}
-
-fn should_project_request_context(
-    history: &[CanonicalMessage],
-    latest: Option<&CanonicalMessage>,
-    current: &CanonicalMessage,
-) -> bool {
-    latest
-        .or_else(|| {
-            history
-                .iter()
-                .rev()
-                .find(|message| message.message_id.starts_with("request-context:"))
-        })
-        .is_none_or(|previous| previous.content != current.content)
+    Ok(latest
+        .is_none_or(|previous| previous.content != message.content)
+        .then_some(message))
 }
 
 pub async fn compile_background(

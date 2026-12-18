@@ -244,7 +244,7 @@ impl BlobSynchronizer {
         Ok(results)
     }
 
-    fn trace_local_get(&self, blob_id: &BlobId, byte_count: usize) {
+    pub(crate) fn trace_local_get(&self, blob_id: &BlobId, byte_count: usize) {
         if let Some(trace) = self.inner.handle.trace() {
             trace.linked_blob(
                 "blob_get",

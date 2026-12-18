@@ -996,7 +996,6 @@ impl ConversationOutput {
         let context_message = compile_request_context(
             event_id,
             &request_context,
-            &[],
             self.context.latest_request_context.as_ref(),
         )?;
         if let Some(context_message) = context_message.as_ref() {

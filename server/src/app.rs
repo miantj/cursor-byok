@@ -58,6 +58,7 @@ impl App {
             store.clone(),
             provider.clone(),
             compiler,
+            clients.clone(),
             WebCache::managed()?,
             crate::config::managed_data_dir()?.join("rules"),
         );

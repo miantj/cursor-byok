@@ -1,3 +1,4 @@
+mod app_nap;
 mod desktop;
 #[cfg(not(dev))]
 mod frontend;

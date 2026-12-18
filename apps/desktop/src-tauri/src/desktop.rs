@@ -182,6 +182,8 @@ pub fn run() -> ExitCode {
             ),
         }
     }
+    let _app_nap_guard = crate::app_nap::disable();
+
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         os = std::env::consts::OS,

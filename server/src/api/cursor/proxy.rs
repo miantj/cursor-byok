@@ -12,6 +12,8 @@ use crate::Result;
 
 const CURSOR_UPSTREAM: &str = "https://api2.cursor.sh";
 const CURSOR_RESPONSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(20);
+const SLOW_UPSTREAM_THRESHOLD_MS: u128 = 10_000;
+const SLOW_LONG_LIVED_THRESHOLD_MS: u128 = 30_000;
 pub const UPSTREAM_URL_HEADER: &str = "x-server-upstream-url";
 
 #[derive(Clone)]
@@ -135,9 +137,9 @@ async fn forward_request(
 
     let elapsed_ms = started.elapsed().as_millis();
     let slow_threshold_ms = if is_long_lived_upstream_path(&path) {
-        30_000
+        SLOW_LONG_LIVED_THRESHOLD_MS
     } else {
-        10_000
+        SLOW_UPSTREAM_THRESHOLD_MS
     };
     if !status.is_success() || elapsed_ms >= slow_threshold_ms {
         tracing::warn!(
@@ -163,12 +165,15 @@ pub async fn forward_buffered(
     proxy: &CursorProxy,
     request: Request<Body>,
 ) -> Result<BufferedResponse> {
+    let started = Instant::now();
     let (parts, body) = request.into_parts();
+    let method = parts.method;
     let path = parts
         .uri
         .path_and_query()
-        .map_or("/", |value| value.as_str());
-    let url = upstream_url(&parts.headers, &proxy.upstream, path)?;
+        .map_or("/", |value| value.as_str())
+        .to_owned();
+    let url = upstream_url(&parts.headers, &proxy.upstream, &path)?;
     let mut headers = parts.headers;
     headers.remove(UPSTREAM_URL_HEADER);
     headers.remove(header::HOST);
@@ -184,25 +189,52 @@ pub async fn forward_buffered(
     let body = to_bytes(body, usize::MAX)
         .await
         .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
-    let upstream = send_upstream(
-        proxy
-            .client()
-            .await?
-            .request(parts.method, url)
-            .headers(headers)
-            .body(body),
-        Some(CURSOR_RESPONSE_HEADERS_TIMEOUT),
-    )
-    .await?;
-    let status = upstream.status();
-    let mut headers = upstream.headers().clone();
-    remove_hop_by_hop_headers(&mut headers);
-    let body = upstream.bytes().await?;
-    Ok(BufferedResponse {
-        status,
-        headers,
-        body,
-    })
+    let result = async {
+        let upstream = send_upstream(
+            proxy
+                .client()
+                .await?
+                .request(method.clone(), url)
+                .headers(headers)
+                .body(body),
+            Some(CURSOR_RESPONSE_HEADERS_TIMEOUT),
+        )
+        .await?;
+        let status = upstream.status();
+        let mut headers = upstream.headers().clone();
+        remove_hop_by_hop_headers(&mut headers);
+        let body = upstream.bytes().await?;
+        Ok::<_, crate::Error>(BufferedResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+    .await;
+    let buffered = match result {
+        Ok(buffered) => buffered,
+        Err(error) => {
+            tracing::warn!(
+                %method,
+                path,
+                elapsed_ms = started.elapsed().as_millis(),
+                error = %crate::error::error_detail(&error),
+                "Cursor buffered upstream request failed"
+            );
+            return Err(error);
+        }
+    };
+    let elapsed_ms = started.elapsed().as_millis();
+    if !buffered.status.is_success() || elapsed_ms >= SLOW_UPSTREAM_THRESHOLD_MS {
+        tracing::warn!(
+            %method,
+            path,
+            status = %buffered.status,
+            elapsed_ms,
+            "forwarded Cursor buffered backend request"
+        );
+    }
+    Ok(buffered)
 }
 
 fn is_long_lived_upstream_path(path: &str) -> bool {
@@ -286,9 +318,7 @@ fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{
-        response_headers_timeout, send_upstream, CURSOR_RESPONSE_HEADERS_TIMEOUT,
-    };
+    use super::{response_headers_timeout, send_upstream, CURSOR_RESPONSE_HEADERS_TIMEOUT};
     use crate::api::cursor::routes;
 
     #[test]

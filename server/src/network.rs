@@ -110,10 +110,6 @@ pub async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
     Ok(builder)
 }
 
-pub async fn client(store: &Store) -> Result<reqwest::Client> {
-    Ok(client_builder(store).await?.build()?)
-}
-
 fn custom_proxy(settings: &ProxySettingsSecret) -> Result<reqwest::Proxy> {
     let mut proxy = reqwest::Proxy::all(&settings.address)?
         .no_proxy(reqwest::NoProxy::from_string(LOCAL_NO_PROXY));

@@ -16,6 +16,7 @@ use crate::{
         conversation::ConversationRegistry, prompting::PromptCompiler,
         services::observability::CursorTraceService,
     },
+    network::NetworkClients,
     provider::Provider,
     search::WebCache,
     store::Store,
@@ -74,7 +75,8 @@ impl TransportRegistry {
         compiler: PromptCompiler,
         web_cache: WebCache,
     ) -> Self {
-        Self::build(store, provider, compiler, web_cache, None)
+        let clients = NetworkClients::new(store.clone());
+        Self::build(store, provider, compiler, clients, web_cache, None)
     }
 
     /// 附带本地 rules 目录的构造;编译请求上下文时会合并该目录下的 md 规则。
@@ -84,10 +86,12 @@ impl TransportRegistry {
         compiler: PromptCompiler,
         local_rules_dir: std::path::PathBuf,
     ) -> Self {
+        let clients = NetworkClients::new(store.clone());
         Self::build(
             store,
             provider,
             compiler,
+            clients,
             WebCache::default(),
             Some(local_rules_dir),
         )
@@ -97,16 +101,25 @@ impl TransportRegistry {
         store: Store,
         provider: Arc<dyn Provider>,
         compiler: PromptCompiler,
+        clients: NetworkClients,
         web_cache: WebCache,
         local_rules_dir: std::path::PathBuf,
     ) -> Self {
-        Self::build(store, provider, compiler, web_cache, Some(local_rules_dir))
+        Self::build(
+            store,
+            provider,
+            compiler,
+            clients,
+            web_cache,
+            Some(local_rules_dir),
+        )
     }
 
     fn build(
         store: Store,
         provider: Arc<dyn Provider>,
         compiler: PromptCompiler,
+        clients: NetworkClients,
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
     ) -> Self {
@@ -123,6 +136,7 @@ impl TransportRegistry {
                     store.clone(),
                     provider,
                     compiler,
+                    clients,
                     web_cache.clone(),
                     local_rules_dir,
                 ),

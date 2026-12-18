@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use crate::{
     model::{
-        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, PreparedRun,
-        ProjectedMessage,
+        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, ContentPart,
+        ModelRequest, PreparedRun, ProjectedContent, ProjectedMessage, PromptSpec, Role,
     },
     store::ContextUsageAnchor,
 };
@@ -21,7 +21,44 @@ use crate::{
 /// the model: a 200K window keeps 20K free and a 1M window keeps 100K.
 const CONTEXT_RESERVE_DIVISOR: u64 = 10;
 pub(super) const OUTPUT_TOKENS: u64 = 4_096;
-pub(super) const INSTRUCTIONS: &str = "Summarize the conversation for the next model turn. Preserve goals, constraints, decisions, files, commands, errors, results, and unfinished work. Do not call tools. Return only the concise durable summary.";
+pub(super) const INSTRUCTIONS: &str = "Context compaction requested. Summarize the conversation so far for the next model turn so work can continue seamlessly. Preserve user goals, constraints, decisions, files, commands, errors, tool results, and unfinished work. Do not call any tools. Do not address the user. Return only the concise durable plain-text summary.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompactionTrigger {
+    Preflight,
+    Overflow,
+}
+
+impl CompactionTrigger {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preflight => "preflight",
+            Self::Overflow => "overflow",
+        }
+    }
+
+    pub(super) const fn initial_strategy(self) -> CompactionStrategy {
+        match self {
+            Self::Preflight => CompactionStrategy::SamePrefix,
+            Self::Overflow => CompactionStrategy::StrippedFallback,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompactionStrategy {
+    SamePrefix,
+    StrippedFallback,
+}
+
+impl CompactionStrategy {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SamePrefix => "same_prefix",
+            Self::StrippedFallback => "stripped_fallback",
+        }
+    }
+}
 
 /// Usable prompt budget: the window minus the proportional reserve.
 pub(super) fn context_budget(context_window: u64) -> u64 {
@@ -46,12 +83,62 @@ pub(super) fn is_context_overflow(message: &str) -> bool {
         || (lowered.contains("maximum context length") && lowered.contains("token"))
 }
 
-/// Builds an isolated summary request while preserving every conversation turn.
+/// Appends the transient summary instruction to the tail while preserving every
+/// preceding conversation turn untouched for provider prefix-cache reuse.
 ///
-/// Dropping early turns can erase the user's goal or earlier constraints. If
-/// the full input exceeds the provider's window, fail without replacing history.
-pub(super) fn compaction_history(history: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
-    super::history::user_terminated(history, "compaction:instruction", INSTRUCTIONS)
+/// Dropping early turns can erase the user's goal or earlier constraints, and
+/// mutating earlier messages invalidates the provider prompt cache. Always
+/// append a user-role summary directive at the tail regardless of whether the
+/// history ends with an assistant, tool, or user message.
+pub(super) fn compaction_history(mut history: Vec<ProjectedMessage>) -> Vec<ProjectedMessage> {
+    history.push(ProjectedMessage {
+        message_id: "compaction:instruction".into(),
+        role: Role::User,
+        content: ProjectedContent::Parts(vec![ContentPart::Text {
+            text: INSTRUCTIONS.into(),
+        }]),
+    });
+    history
+}
+
+pub(super) fn build_request(
+    prepared: &PreparedRun,
+    history: Vec<ProjectedMessage>,
+    strategy: CompactionStrategy,
+) -> ModelRequest {
+    let history = compaction_history(history);
+    match strategy {
+        CompactionStrategy::SamePrefix => ModelRequest {
+            prompt: prepared.prompt.clone(),
+            model: prepared.model.clone(),
+            history,
+        },
+        CompactionStrategy::StrippedFallback => {
+            let mut model = prepared.model.clone();
+            model.max_output_tokens = Some(OUTPUT_TOKENS);
+            model.reasoning.enabled = false;
+            model.reasoning.effort = None;
+            ModelRequest {
+                prompt: PromptSpec {
+                    instructions: INSTRUCTIONS.into(),
+                    tools: Vec::new(),
+                },
+                model,
+                history,
+            }
+        }
+    }
+}
+
+pub(super) fn can_fallback_on_overflow(prepared: &PreparedRun) -> bool {
+    !prepared.prompt.tools.is_empty()
+        || prepared.prompt.instructions != INSTRUCTIONS
+        || prepared.model.reasoning.enabled
+        || prepared.model.reasoning.effort.is_some()
+}
+
+pub(super) fn can_fallback_on_tool_calls(prepared: &PreparedRun) -> bool {
+    !prepared.prompt.tools.is_empty()
 }
 
 pub(super) fn estimated_tokens(
@@ -258,21 +345,38 @@ mod tests {
     }
 
     #[test]
-    fn compaction_history_always_ends_with_a_user_message() {
-        // Providers reject an assistant-terminated history as a prefill, which
-        // made every automatic compaction fall back to the truncated summary.
-        let history = vec![user("u1", "question"), assistant("a1", "answer")];
-        let prepared = compaction_history(history);
-        assert_eq!(prepared.last().unwrap().role, Role::User);
-        assert_eq!(
-            prepared.last().unwrap().message_id,
-            "compaction:instruction"
-        );
-
-        // An already user-terminated history is left alone.
-        let history = vec![assistant("a1", "answer"), user("u2", "next")];
-        let prepared = compaction_history(history.clone());
-        assert_eq!(prepared, history);
+    fn compaction_history_always_appends_the_summary_instruction_as_a_user_tail() {
+        // Providers reject an assistant-terminated history as a prefill, and
+        // tool- or user-terminated histories still need an explicit summary
+        // directive at the tail when the main system prompt is preserved.
+        for history in [
+            vec![user("u1", "question"), assistant("a1", "answer")],
+            vec![assistant("a1", "answer"), user("u2", "next")],
+            vec![
+                user("u1", "question"),
+                ProjectedMessage {
+                    message_id: "t1".into(),
+                    role: Role::Tool,
+                    content: ProjectedContent::ToolResult(crate::model::ToolResultContent {
+                        call_id: "call-1".into(),
+                        name: "Read".into(),
+                        content: "contents".into(),
+                        is_error: false,
+                        image: None,
+                        provider_parts: Vec::new(),
+                    }),
+                },
+            ],
+        ] {
+            let prepared = compaction_history(history.clone());
+            assert_eq!(prepared.len(), history.len() + 1);
+            assert!(prepared.starts_with(&history));
+            assert_eq!(prepared.last().unwrap().role, Role::User);
+            assert_eq!(
+                prepared.last().unwrap().message_id,
+                "compaction:instruction"
+            );
+        }
     }
 
     #[test]

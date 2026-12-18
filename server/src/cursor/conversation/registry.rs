@@ -7,9 +7,10 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use crate::{
     cursor::{prompting::PromptCompiler, transport::TransportHandle},
     model::{ConversationId, RunId},
+    network::NetworkClients,
     provider::Provider,
     run::{CommandResult, RunHandle},
-    search::WebCache,
+    search::{WebCache, WebSearch},
     store::Store,
 };
 
@@ -25,6 +26,7 @@ pub(crate) struct ConversationDependencies {
     pub store: Store,
     pub provider: Arc<dyn Provider>,
     pub compiler: PromptCompiler,
+    pub web_search: WebSearch,
     pub web_cache: WebCache,
     /// 本地 rules 服务的 md 存储目录;编译请求上下文时合并其中的规则。
     pub local_rules_dir: Option<std::path::PathBuf>,
@@ -50,6 +52,7 @@ impl ConversationRegistry {
         store: Store,
         provider: Arc<dyn Provider>,
         compiler: PromptCompiler,
+        clients: NetworkClients,
         web_cache: WebCache,
         local_rules_dir: Option<std::path::PathBuf>,
     ) -> Self {
@@ -63,6 +66,7 @@ impl ConversationRegistry {
                     store,
                     provider,
                     compiler,
+                    web_search: WebSearch::managed(clients),
                     web_cache,
                     local_rules_dir,
                 },

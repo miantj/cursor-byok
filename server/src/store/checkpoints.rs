@@ -131,7 +131,16 @@ impl Store {
         conversation_id: &ConversationId,
         messages: &[CanonicalMessage],
     ) -> Result<CheckpointId> {
-        let digest = message_digest(messages)?;
+        self.import_checkpoint_shared(conversation_id, shared_messages(messages.iter().cloned()))
+            .await
+    }
+
+    pub(crate) async fn import_checkpoint_shared(
+        &self,
+        conversation_id: &ConversationId,
+        messages: SharedMessages,
+    ) -> Result<CheckpointId> {
+        let digest = message_digest_shared(messages.clone(), Vec::new()).await?;
         if let Some(existing) = sqlx::query_scalar::<_, i64>(
             "SELECT checkpoint_id FROM conversation_checkpoints
              WHERE conversation_id = ? AND state_digest = ?",
@@ -143,8 +152,7 @@ impl Store {
         {
             let checkpoint = CheckpointId(existing);
             if self.checkpoint_cache.get(checkpoint).is_none() {
-                self.checkpoint_cache
-                    .put(checkpoint, shared_messages(messages.iter().cloned()));
+                self.checkpoint_cache.put(checkpoint, messages);
             }
             return Ok(checkpoint);
         }
@@ -186,9 +194,15 @@ impl Store {
             && messages
                 .iter()
                 .zip(current_messages.iter())
-                .all(|(left, right)| left == right.as_ref());
-        let (parent, additions) = if extends_current {
-            (current, &messages[current_messages.len()..])
+                .all(|(left, right)| left.as_ref() == right.as_ref());
+        let (parent, additions): (CheckpointId, Vec<CanonicalMessage>) = if extends_current {
+            (
+                current,
+                messages[current_messages.len()..]
+                    .iter()
+                    .map(|message| message.as_ref().clone())
+                    .collect(),
+            )
         } else {
             let root: i64 = sqlx::query_scalar(
                 "SELECT checkpoint_id FROM conversation_checkpoints
@@ -197,20 +211,26 @@ impl Store {
             .bind(conversation_id.as_str())
             .fetch_one(&mut *tx)
             .await?;
-            (CheckpointId(root), messages)
+            (
+                CheckpointId(root),
+                messages
+                    .iter()
+                    .map(|message| message.as_ref().clone())
+                    .collect(),
+            )
         };
         let checkpoint =
-            Self::insert_checkpoint_tx(&mut tx, conversation_id, parent, additions, digest).await?;
+            Self::insert_checkpoint_tx(&mut tx, conversation_id, parent, &additions, digest)
+                .await?;
         tx.commit().await?;
         if extends_current {
             self.checkpoint_cache.put_extended(
                 checkpoint,
                 &current_messages,
-                additions.iter().cloned(),
+                additions.into_iter(),
             );
         } else {
-            self.checkpoint_cache
-                .put(checkpoint, shared_messages(messages.iter().cloned()));
+            self.checkpoint_cache.put(checkpoint, messages);
         }
         Ok(checkpoint)
     }
@@ -226,7 +246,7 @@ impl Store {
             return Ok(expected);
         }
         let base = self.load_checkpoint_messages_shared(expected).await?;
-        let digest = message_digest_iter(base.iter().map(Arc::as_ref).chain(additions))?;
+        let digest = message_digest_shared(base.clone(), additions.to_vec()).await?;
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let checkpoint = Self::append_checkpoint_with_digest_tx(
@@ -321,8 +341,7 @@ impl Store {
                 )))
             };
         }
-        let digest =
-            message_digest_iter(base.iter().map(Arc::as_ref).chain(std::iter::once(message)))?;
+        let digest = message_digest_shared(base.clone(), vec![message.clone()]).await?;
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let checkpoint = Self::append_checkpoint_with_digest_tx(
@@ -451,6 +470,23 @@ impl Store {
             .await?;
         }
         Ok(CheckpointId(checkpoint))
+    }
+}
+
+const DIGEST_SPAWN_BLOCKING_THRESHOLD: usize = 16;
+
+async fn message_digest_shared(
+    base: SharedMessages,
+    additions: Vec<CanonicalMessage>,
+) -> Result<[u8; 32]> {
+    let total = base.len() + additions.len();
+    let compute = move || message_digest_iter(base.iter().map(Arc::as_ref).chain(&additions));
+    if total >= DIGEST_SPAWN_BLOCKING_THRESHOLD {
+        tokio::task::spawn_blocking(compute)
+            .await
+            .map_err(|error| Error::Store(format!("checkpoint digest task failed: {error}")))?
+    } else {
+        compute()
     }
 }
 

@@ -57,14 +57,21 @@ impl Provider for ProviderRouter {
                 let model = store.model(&selected).await?.ok_or_else(|| Error::Provider(format!("unknown model: {selected}")))?;
                 let provider_type = model.provider_type();
                 let request_url = model.request_url()?;
-                model.configure(&mut routed.request.model);
+                if !invocation.compaction {
+                    model.configure(&mut routed.request.model);
+                } else {
+                    routed.request.model.display_name = Some(model.display_name.clone());
+                    if routed.request.model.context_window_tokens.is_none() {
+                        routed.request.model.context_window_tokens = model.context_window_tokens;
+                    }
+                }
                 routed.request.model.extra_params =
                     super::request_template::render_json_strings(
                         model.extra_params(),
                         &invocation.conversation_id,
                     );
                 routed.request.model.model_id = model.model_id.clone();
-                let recorder = start_recorder(&store, &invocation, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;
+                let recorder = start_recorder(&store, &routed, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;
                 let guard = recorder.cancel_on_drop();
                 let headers = if model.custom_headers_enabled {
                     match custom_headers(&model.custom_headers, &invocation.conversation_id) {

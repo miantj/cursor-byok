@@ -72,12 +72,13 @@ impl ToolDispatcher {
         runtime: CursorToolRuntime,
         results: ToolResultSender,
         store: Store,
+        search: WebSearch,
         web_cache: WebCache,
     ) -> Self {
         Self {
             runtime,
             results,
-            search: WebSearch::managed(store.clone()),
+            search,
             fetch: WebFetch::managed(store.clone(), web_cache),
             store: Some(store),
             edit_schedule: Arc::new(Mutex::new(EditSchedule::default())),

@@ -614,6 +614,7 @@ async fn start_generation(
         tool_runtime.clone(),
         results.clone(),
         dependencies.store.clone(),
+        dependencies.web_search.clone(),
         dependencies.web_cache.clone(),
     );
     let generation = RunGeneration {

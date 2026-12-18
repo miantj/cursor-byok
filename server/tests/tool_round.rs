@@ -1029,10 +1029,20 @@ async fn one_run_can_auto_compact_again_after_more_tool_output() {
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 5, "provider requests: {shapes:?}");
     assert!(!requests[0].prompt.tools.is_empty());
-    assert!(requests[1].prompt.tools.is_empty());
-    assert!(!requests[2].prompt.tools.is_empty());
-    assert!(requests[3].prompt.tools.is_empty());
-    assert!(!requests[4].prompt.tools.is_empty());
+    assert_eq!(requests[1].prompt, requests[0].prompt);
+    assert!(requests[1].history.starts_with(&requests[0].history));
+    assert_eq!(
+        requests[1].history.last().unwrap().message_id,
+        "compaction:instruction"
+    );
+    assert_eq!(requests[2].prompt, requests[0].prompt);
+    assert_eq!(requests[3].prompt, requests[2].prompt);
+    assert!(requests[3].history.starts_with(&requests[2].history));
+    assert_eq!(
+        requests[3].history.last().unwrap().message_id,
+        "compaction:instruction"
+    );
+    assert_eq!(requests[4].prompt, requests[0].prompt);
 }
 
 #[tokio::test]

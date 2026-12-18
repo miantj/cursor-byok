@@ -242,11 +242,9 @@ pub(crate) async fn prepare(
     if subagents_disabled {
         checkpoint_prompt.tools.retain(|tool| tool.name != "Task");
     }
-    let prompt = if compacting {
-        compiler.prompt_spec(Mode::Compaction, &model, &[], false)?
-    } else {
-        checkpoint_prompt.clone()
-    };
+    // Preserve the conversation's system prompt and tools for manual compaction
+    // so the summary request reuses the warm provider prefix cache.
+    let prompt = checkpoint_prompt.clone();
     let checkpoint_started = std::time::Instant::now();
     let proposed_base_checkpoint_id = match base_messages.as_mut() {
         Some(messages) if !messages.is_empty() => {
@@ -254,7 +252,9 @@ pub(crate) async fn prepare(
             messages.retain(|message| {
                 !(message.role == Role::System && message.origin == Origin::Prompt)
             });
-            store.import_checkpoint(&conversation_id, messages).await?
+            store
+                .import_checkpoint_shared(&conversation_id, messages.as_slice().into())
+                .await?
         }
         Some(_) | None => store.ensure_conversation(&conversation_id).await?,
     };
@@ -284,17 +284,23 @@ pub(crate) async fn prepare(
     }
     let loaded_history = match &base_messages {
         Some(_) => None,
-        None => Some(store.load_checkpoint_messages(base_checkpoint_id).await?),
+        None => Some(
+            store
+                .load_checkpoint_messages_shared(base_checkpoint_id)
+                .await?,
+        ),
     };
-    let context_history = base_messages
+    let context_history: &[std::sync::Arc<CanonicalMessage>] = base_messages
         .as_deref()
         .or(loaded_history.as_deref())
         .unwrap_or_default();
-    let has_prior_request_context = context_history
+    let prior_request_context = context_history
         .iter()
-        .any(|message| message.message_id.starts_with("request-context:"));
+        .rev()
+        .map(std::sync::Arc::as_ref)
+        .find(|message| message.message_id.starts_with("request-context:"));
     if let Some(rules_dir) = local_rules_dir {
-        if !has_prior_request_context || context::has_context_content(&request_context) {
+        if prior_request_context.is_none() || context::has_context_content(&request_context) {
             context::merge_local_rules(&mut request_context, rules_dir);
         }
     }
@@ -304,8 +310,7 @@ pub(crate) async fn prepare(
         break_messages::compile_request_context(
             "identity",
             &request_context,
-            context_history,
-            None,
+            prior_request_context,
         )?
     } else {
         None
@@ -349,20 +354,15 @@ pub(crate) async fn prepare(
                 None => break_messages::compile_request_context(
                     event_id,
                     &request_context,
-                    context_history,
-                    None,
+                    prior_request_context,
                 )?,
             }
         }
         _ => None,
     };
-    let latest_request_context = request_context_message.clone().or_else(|| {
-        context_history
-            .iter()
-            .rev()
-            .find(|message| message.message_id.starts_with("request-context:"))
-            .cloned()
-    });
+    let latest_request_context = request_context_message
+        .clone()
+        .or_else(|| prior_request_context.cloned());
     let mut initial_messages = if compacting {
         Vec::new()
     } else {
@@ -497,7 +497,7 @@ fn runtime_message_text(message: &CanonicalMessage) -> Result<String> {
     Ok(text.clone())
 }
 
-fn validate_prompt_root(messages: &[CanonicalMessage]) -> Result<()> {
+fn validate_prompt_root(messages: &[std::sync::Arc<CanonicalMessage>]) -> Result<()> {
     let prompts = messages
         .iter()
         .filter(|message| message.role == Role::System && message.origin == Origin::Prompt)

@@ -1098,6 +1098,8 @@ dependencies = [
  "cursor-server",
  "libc",
  "mimalloc",
+ "objc2",
+ "objc2-foundation",
  "rfd",
  "serde",
  "serde_json",
