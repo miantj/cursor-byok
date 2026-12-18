@@ -1596,20 +1596,24 @@ async fn injected_user_context_interrupts_automatic_compaction() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 4);
     assert!(
-        requests[1]
-            .prompt
-            .instructions
-            .starts_with("Summarize the conversation for the next model turn."),
-        "second request was not compaction: instructions={:?}, history={:?}",
+        requests[1].prompt.instructions == requests[0].prompt.instructions
+            && requests[1].prompt.tools == requests[0].prompt.tools
+            && requests[1]
+                .history
+                .last()
+                .is_some_and(|message| message.message_id == "compaction:instruction"),
+        "second request was not SamePrefix compaction: instructions={:?}, history={:?}",
         requests[1].prompt.instructions,
         requests[1].history
     );
     assert!(
-        requests[2]
-            .prompt
-            .instructions
-            .starts_with("Summarize the conversation for the next model turn."),
-        "third request was not restarted compaction: instructions={:?}, history={:?}",
+        requests[2].prompt.instructions == requests[0].prompt.instructions
+            && requests[2].prompt.tools == requests[0].prompt.tools
+            && requests[2]
+                .history
+                .last()
+                .is_some_and(|message| message.message_id == "compaction:instruction"),
+        "third request was not restarted SamePrefix compaction: instructions={:?}, history={:?}",
         requests[2].prompt.instructions,
         requests[2].history
     );

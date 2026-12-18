@@ -14,11 +14,10 @@ Keep the invariant in the provider-independent conversation layers:
 ```text
 server/
 ├── prompt/cursor/*/runtime.md       Per-turn runtime content
-├── src/cursor/request/              Request context and runtime compilation
-├── src/cursor/projection/           Canonical ↔ Cursor checkpoint projection
-├── src/cursor/checkpoint/           Stable roots, turns, and hydration
-├── src/run/                         Provider-independent model history
-└── src/provider/                    Provider-specific serialization only
+├── src/cursor/compile/              Request context, prompt, and run compilation
+├── src/cursor/checkpoint/           Canonical ↔ Cursor checkpoint encoding, stable roots, summary, and hydration
+├── src/run/                         Provider-independent model history and two-tier compaction
+└── src/provider/                    Provider-specific serialization and routing only
 ```
 
 Do not solve prefix instability independently in each provider adapter. Produce one stable canonical history before dispatching to OpenAI Responses, OpenAI Chat, Anthropic, or another provider.
@@ -35,7 +34,11 @@ Do not solve prefix instability independently in each provider adapter. Produce 
   - never represent a context change by rewriting the system prompt, replacing an earlier context message, or mutating a checkpoint root.
 - Give every appended context update a unique event identity. Compare the latest context by content, not only by identifier, so `A → B → A` appends the final `A` again while retries of the same event remain idempotent.
 - Preserve `request-context:*` wire identity through checkpoint encoding and hydration. Deduplication must still work after process restart or conversation resume.
-- Automatic compaction is an explicit prefix reset. Compact obsolete history, retain exactly the latest request-context message, then place the summary and current initial messages in deterministic order. Manual compaction may reproject current context on the next user turn.
+- Compaction separates the **compaction LLM call** from the **post-compaction checkpoint commit**:
+  - For preflight automatic compaction and manual compaction, the compaction call must first run in `SamePrefix` mode: send the exact same `instructions`, `tools`, `reasoning`, hydrated tool images, and full unmodified message history with only a transient `Role::User` `compaction:instruction` tail appended, so providers reuse the warm prompt cache instead of reprocessing the full context uncached.
+  - Fall back once to `StrippedFallback` (compaction system instructions, empty tools, `reasoning: None`, `max_tokens: 4096`, `compaction: true` bypassing router reasoning backfill) only on an `Overflow` trigger, a context-overflow error, or unexpected tool calls from `SamePrefix`.
+  - Only after the summary text is returned does compaction commit the explicit prefix reset via `partition()`: compact obsolete history, retain exactly the latest `request-context:*` message, then place the summary and current initial messages in deterministic order. Manual compaction may reproject current context on the next user turn.
+- Keep persisted Cursor checkpoints wire-compatible with official Cursor servers across BYOK ↔ official model switches: encode `Role::System` with plain string `"content"` and no synthetic `"id"` (`CoreSystemMessage`), encode `state.summary` as `aiserver.v1.ConversationSummary` protobuf, and point `summary_archive.summary_message` at the `runtime:summary:*` root blob (not the trailing user message).
 - Background completions and injected runtime events must not manufacture duplicate request context unless they actually start a user turn whose context changed.
 
 ## Change workflow
@@ -64,14 +67,17 @@ Cover the affected behavior with structural assertions, not token-count estimate
 - Context reversion `A → B → A`: three distinct context events are retained in order.
 - Retry of one runtime event: no duplicate or conflicting context message is persisted.
 - Checkpoint round-trip: request-context identity and content survive encode/hydrate.
-- Automatic compaction: only the latest context is retained outside the summary.
+- Automatic and manual compaction:
+  - `SamePrefix` compaction sends the exact same `instructions`, `tools`, `reasoning`, and unmodified full message prefix with an appended transient `compaction:instruction` user tail;
+  - `StrippedFallback` strips tools and reasoning (`ProviderRouter` does not backfill reasoning when `compaction: true`);
+  - Post-compaction checkpoint retains only the latest `request-context:*` outside the summary, encodes `Role::System` as plain string content without synthetic `id`, encodes `state.summary` as `ConversationSummary` protobuf, and points `summary_archive.summary_message` to `runtime:summary:*`.
 - Runtime templates render without embedding conversation-level rules or MCP metadata in every user query.
 
 Run focused tests first, then the relevant server suites:
 
 ```bash
 cargo test --lib
-cargo test --test runtime_modes
+cargo test --test runtime_context
 cargo test --test prefix_stability
 cargo test --test checkpoint_recovery
 cargo test --test compaction

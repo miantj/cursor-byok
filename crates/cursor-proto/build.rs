@@ -27,6 +27,8 @@ fn main() {
     }
     let aiserver_source = std::fs::read_to_string(&aiserver_proto).expect("read aiserver_v1.proto");
     for required in [
+        "message ConversationSummary",
+        "string summary = 1;",
         "message BidiAppendRequest",
         "string data = 1;",
         "BidiRequestId request_id = 2;",

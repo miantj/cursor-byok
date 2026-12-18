@@ -9,6 +9,12 @@ pub mod agent {
 pub mod aiserver {
     pub mod v1 {
         #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct ConversationSummary {
+            #[prost(string, tag = "1")]
+            pub summary: String,
+        }
+
+        #[derive(Clone, PartialEq, ::prost::Message)]
         pub struct BidiRequestId {
             #[prost(string, tag = "1")]
             pub request_id: String,

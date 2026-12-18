@@ -292,3 +292,35 @@ fn opaque_cursor_reasoning_signature_round_trips_without_decoding() {
     let encoded = wire_message(&projected[0], "model", None).unwrap();
     assert_eq!(encoded["content"][0]["signature"], signature);
 }
+
+#[test]
+fn system_root_encodes_string_content_without_id_and_round_trips() {
+    let system = ProjectedMessage {
+        message_id: "system".into(),
+        role: Role::System,
+        content: ProjectedContent::Parts(vec![ContentPart::Text {
+            text: "You are an AI coding assistant.".into(),
+        }]),
+    };
+    let encoded = wire_message(&system, "model", None).unwrap();
+    assert_eq!(encoded["role"], "system");
+    assert_eq!(encoded["content"], "You are an AI coding assistant.");
+    assert!(
+        encoded.get("id").is_none(),
+        "Cursor CoreSystemMessage must not include an array content or synthetic id"
+    );
+
+    let decoded = decode(
+        serde_json::to_vec(&encoded).unwrap().as_slice(),
+        "cursor-root:sys:0".into(),
+    )
+    .unwrap();
+    assert_eq!(decoded.role, Role::System);
+    assert_eq!(decoded.origin, crate::model::Origin::Prompt);
+    assert!(matches!(
+        &decoded.content,
+        MessageContent::Parts { parts }
+            if matches!(parts.as_slice(), [ContentPart::Text { text }]
+                if text == "You are an AI coding assistant.")
+    ));
+}

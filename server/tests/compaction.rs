@@ -20,7 +20,10 @@ use axum::{
 use cursor_server::{
     cursor::prompting::{PromptAssets, PromptCompiler},
     cursor::{
-        protocol::{connect, proto::agent::v1 as pb},
+        protocol::{
+            connect,
+            proto::{agent::v1 as pb, aiserver::v1 as ai},
+        },
         TransportCommand, TransportRegistry,
     },
     model::{
@@ -130,12 +133,21 @@ async fn summarize_replaces_model_history_and_preserves_cursor_history() {
 
     let compacted_state = compacted.checkpoints.last().unwrap();
     assert_eq!(compacted_state.root_prompt_messages_json.len(), 2);
+    assert_eq!(compacted_state.root_prompt_messages_json[0], old_roots[0]);
+    let system_blob: serde_json::Value =
+        serde_json::from_slice(&first.blobs[&old_roots[0]]).unwrap();
+    assert_eq!(system_blob["role"], "system");
+    assert!(
+        system_blob["content"].is_string(),
+        "system root content must be a plain string for Cursor official CoreSystemMessage compatibility"
+    );
+    assert!(system_blob.get("id").is_none());
     assert!(compacted_state.turns.starts_with(&old_turns));
     assert_eq!(compacted_state.turns.len(), old_turns.len() + 1);
     assert_eq!(compacted_state.self_summary_count, 1);
     let summary_id = compacted_state.summary.as_ref().unwrap();
-    let summary = std::str::from_utf8(&compacted.blobs[summary_id]).unwrap();
-    assert_eq!(summary, "Durable summary");
+    let summary = ai::ConversationSummary::decode(compacted.blobs[summary_id].as_slice()).unwrap();
+    assert_eq!(summary.summary, "Durable summary");
     let archive_id = compacted_state.summary_archive.as_ref().unwrap();
     let archive =
         pb::ConversationSummaryArchive::decode(compacted.blobs[archive_id].as_slice()).unwrap();
@@ -144,7 +156,7 @@ async fn summarize_replaces_model_history_and_preserves_cursor_history() {
     assert_eq!(archive.summarized_messages, old_roots[1..]);
     assert_eq!(
         archive.summary_message,
-        *compacted_state.root_prompt_messages_json.last().unwrap()
+        compacted_state.root_prompt_messages_json[1]
     );
 
     let stored = store
@@ -678,6 +690,32 @@ async fn preflight_compaction_preserves_reasoning_and_full_prefix_including_requ
     .await;
     assert_eq!(second.summary_started, 1);
     assert_eq!(second.summary_completed, 1);
+    let compacted_state = second
+        .checkpoints
+        .iter()
+        .find(|state| state.summary_archive.is_some())
+        .expect("automatic compaction must emit a compacted checkpoint");
+    let summary_id = compacted_state.summary.as_ref().unwrap();
+    let decoded_summary =
+        ai::ConversationSummary::decode(second.blobs[summary_id].as_slice()).unwrap();
+    assert_eq!(decoded_summary.summary, "cached prefix summary");
+    let archive_id = compacted_state.summary_archive.as_ref().unwrap();
+    let archive =
+        pb::ConversationSummaryArchive::decode(second.blobs[archive_id].as_slice()).unwrap();
+    let summary_msg_json: serde_json::Value =
+        serde_json::from_slice(&second.blobs[&archive.summary_message]).unwrap();
+    assert!(
+        summary_msg_json["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("runtime:summary:")),
+        "summary_archive.summary_message must point to the summary root, not the trailing user message: {summary_msg_json}"
+    );
+    assert!(
+        summary_msg_json["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("cached prefix summary")),
+        "summary_archive.summary_message blob must contain the conversation summary"
+    );
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
@@ -1239,10 +1277,12 @@ fn kv_ack(id: u32) -> pb::AgentClientMessage {
     }
 }
 
+type WireMockResponse = (StatusCode, &'static str, String);
+
 #[derive(Clone)]
 struct WireMockState {
     captured: Arc<Mutex<Vec<serde_json::Value>>>,
-    responses: Arc<Mutex<VecDeque<(StatusCode, &'static str, String)>>>,
+    responses: Arc<Mutex<VecDeque<WireMockResponse>>>,
 }
 
 async fn wire_mock_handler(
@@ -1260,7 +1300,7 @@ async fn wire_mock_handler(
 }
 
 async fn spawn_wire_mock(
-    responses: Vec<(StatusCode, &'static str, String)>,
+    responses: Vec<WireMockResponse>,
 ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let state = WireMockState {

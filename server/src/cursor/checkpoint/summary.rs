@@ -2,7 +2,10 @@
 use prost::Message;
 
 use crate::{
-    cursor::{checkpoint::PendingSteps, protocol::proto::agent::v1 as pb},
+    cursor::{
+        checkpoint::PendingSteps,
+        protocol::proto::{agent::v1 as pb, aiserver::v1 as ai},
+    },
     model::{estimate_context_tokens, project_messages, CanonicalMessage, PromptSpec},
     store::{BlobEdge, BlobId},
     Error, Result,
@@ -26,14 +29,26 @@ impl CheckpointBuilder {
             .map(|id| BlobId::from_bytes(id))
             .collect::<Result<Vec<_>>>()?;
         let root_ids = self.replace_roots(messages).await?;
-        let summary_message = root_ids
-            .last()
-            .filter(|_| root_ids.len() >= 2)
+        let projected = project_messages(messages)?;
+        let system_offset = usize::from(!self.instructions.is_empty());
+        let summary_message = projected
+            .iter()
+            .rposition(|message| message.message_id.starts_with("runtime:summary:"))
+            .and_then(|index| root_ids.get(index + system_offset))
+            .or_else(|| root_ids.last().filter(|_| root_ids.len() >= 2))
             .ok_or_else(|| Error::Protocol("compaction produced no summary root".into()))?
             .clone();
 
-        // agent_v1 dropped ConversationSummary; blob payload is raw UTF-8.
-        let summary_id = self.sync.persist(summary.as_bytes(), &[]).await?;
+        let summary_id = self
+            .sync
+            .persist(
+                &ai::ConversationSummary {
+                    summary: summary.into(),
+                }
+                .encode_to_vec(),
+                &[],
+            )
+            .await?;
         let archive = pb::ConversationSummaryArchive {
             summarized_messages: summarized.iter().map(|id| id.as_bytes().to_vec()).collect(),
             summary: summary.into(),
@@ -77,7 +92,6 @@ impl CheckpointBuilder {
                 .push(archive_id.as_bytes().to_vec());
         }
         self.base.self_summary_count = self.base.self_summary_count.saturating_add(1);
-        let projected = project_messages(messages)?;
         let prompt = PromptSpec {
             instructions: self.instructions.clone(),
             tools: self.tool_definitions.clone(),

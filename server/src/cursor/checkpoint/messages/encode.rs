@@ -120,6 +120,10 @@ pub(super) fn wire_message(
         "role".into(),
         Value::String(role_name(&message.role).into()),
     );
+    if message.role == Role::System {
+        root.insert("content".into(), wire_system_content(&message.content)?);
+        return Ok(Value::Object(root));
+    }
     root.insert("content".into(), wire_content(&message.content, model)?);
     root.insert("id".into(), Value::String(wire_message_id(message)));
     if let ProjectedContent::Assistant { calls, .. } = &message.content {
@@ -191,6 +195,26 @@ fn wire_message_id(message: &ProjectedMessage) -> String {
         ProjectedContent::ToolResult(result) => result.call_id.clone(),
         ProjectedContent::Parts(_) => message.message_id.clone(),
     }
+}
+
+fn wire_system_content(content: &ProjectedContent) -> Result<Value> {
+    let ProjectedContent::Parts(parts) = content else {
+        return Err(Error::Protocol(
+            "system checkpoint message must contain text parts".into(),
+        ));
+    };
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            ContentPart::Text { text: chunk } => text.push_str(chunk),
+            ContentPart::Image { .. } => {
+                return Err(Error::Protocol(
+                    "system checkpoint message cannot contain images".into(),
+                ))
+            }
+        }
+    }
+    Ok(Value::String(text))
 }
 
 fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {
