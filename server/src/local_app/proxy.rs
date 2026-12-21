@@ -12,7 +12,12 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use parking_lot::RwLock;
 
 use crate::{
-    api::cursor::proxy::UPSTREAM_URL_HEADER, cursor::services::tab::is_tab_path, store::TabMode,
+    api::cursor::proxy::UPSTREAM_URL_HEADER,
+    cursor::{
+        inference::{is_run_inference_path, RunInferenceService},
+        services::tab::is_tab_path,
+    },
+    store::TabMode,
     Error, Result,
 };
 
@@ -52,6 +57,7 @@ impl ProxyRuntime {
         ca: LoadedCa,
         requested_port: u16,
         tab_mode: Arc<RwLock<TabMode>>,
+        run_inference: Option<RunInferenceService>,
     ) -> Result<(String, u16)> {
         if let Some(url) = self.url() {
             return Ok((url, self.port.unwrap_or_default()));
@@ -66,7 +72,11 @@ impl ProxyRuntime {
             .with_listener(listener)
             .with_ca(authority)
             .with_rustls_connector(aws_lc_rs::default_provider())
-            .with_http_handler(CursorRelay { backend, tab_mode })
+            .with_http_handler(CursorRelay {
+                backend,
+                tab_mode,
+                run_inference,
+            })
             .with_graceful_shutdown(async move {
                 let _ = done.await;
             })
@@ -126,6 +136,7 @@ async fn bind_proxy_listener(requested_port: u16) -> Result<TcpListener> {
 struct CursorRelay {
     backend: SocketAddr,
     tab_mode: Arc<RwLock<TabMode>>,
+    run_inference: Option<RunInferenceService>,
 }
 
 impl HttpHandler for CursorRelay {
@@ -135,10 +146,16 @@ impl HttpHandler for CursorRelay {
         mut request: Request<Body>,
     ) -> RequestOrResponse {
         let original = request.uri().clone();
+        let host = original.host().unwrap_or_default();
+        if is_cursor_host(host) && is_run_inference_path(original.path()) {
+            if let Some(service) = &self.run_inference {
+                return RequestOrResponse::Response(service.handle(request).await);
+            }
+        }
         let is_local_token = super::request_uses_local_cursor_token(request.headers());
         let locally_routed =
             should_route_locally(original.path(), *self.tab_mode.read(), is_local_token);
-        if is_cursor_host(original.host().unwrap_or_default()) && locally_routed {
+        if is_cursor_host(host) && locally_routed {
             if let Ok(value) = original.to_string().parse() {
                 request.headers_mut().insert(UPSTREAM_URL_HEADER, value);
             }
@@ -191,18 +208,12 @@ mod tests {
     #[test]
     fn cursor_cli_transport_and_model_metadata_routes_stay_local() {
         for path in [
-            "/aiserver.v1.AiService/GetServerConfig",
-            "/aiserver.v1.ServerConfigService/GetServerConfig",
             "/agent.v1.AgentService/GetDefaultModelForCli",
             "/aiserver.v1.AiService/GetDefaultModelForCli",
             "/aiserver.v1.AiService/GetDefaultModel",
             "/aiserver.v1.AiService/GetDefaultModelNudgeData",
             "/agent.v1.AgentService/GetNewChatNudgeParameterizedModelPicker",
-            "/aiserver.v1.AiService/AvailableDocs",
-            "/aiserver.v1.DashboardService/GetEffectiveUserPlugins",
-            "/aiserver.v1.DashboardService/GetUserPrivacyMode",
             "/aiserver.v1.AuthService/GetUserMeta",
-            "/agent.v1.AgentService/UpdateConversationMetadata",
             "/auth/full_stripe_profile",
             "/auth/stripe_profile",
         ] {
@@ -212,14 +223,21 @@ mod tests {
             );
         }
         for path in [
+            "/aiserver.v1.AiService/GetServerConfig",
+            "/aiserver.v1.ServerConfigService/GetServerConfig",
+            "/aiserver.v1.AnalyticsService/BootstrapStatsig",
             "/aiserver.v1.AiService/AvailableDocs",
             "/aiserver.v1.DashboardService/GetEffectiveUserPlugins",
             "/aiserver.v1.DashboardService/GetUserPrivacyMode",
             "/agent.v1.AgentService/UpdateConversationMetadata",
         ] {
             assert!(
+                !should_route_locally(path, TabMode::Direct, true),
+                "{path} must pass through to preserve Cursor local_loop and server config"
+            );
+            assert!(
                 !should_route_locally(path, TabMode::Direct, false),
-                "{path} should bypass local backend for real Cursor accounts"
+                "{path} must pass through for real Cursor accounts"
             );
         }
     }

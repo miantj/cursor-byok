@@ -10,7 +10,6 @@ mod projection;
 mod run;
 mod token_count;
 mod tool;
-mod tool_result_replay;
 
 pub use checkpoint::*;
 pub use configuration::*;
@@ -22,4 +21,3 @@ pub use projection::*;
 pub use run::*;
 pub(crate) use token_count::*;
 pub use tool::*;
-pub(crate) use tool_result_replay::limit_tool_result_text;

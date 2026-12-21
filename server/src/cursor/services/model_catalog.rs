@@ -1,4 +1,6 @@
 //! Publishes the configured model catalog to Cursor.
+use std::sync::{Mutex, OnceLock};
+
 use axum::{
     body::{to_bytes, Body},
     extract::{Extension, State},
@@ -6,11 +8,50 @@ use axum::{
 };
 use prost::Message;
 
+struct CachedUpstreamCatalog {
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+}
+
+fn available_models_cache() -> &'static Mutex<Option<CachedUpstreamCatalog>> {
+    static CACHE: OnceLock<Mutex<Option<CachedUpstreamCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn usable_models_cache() -> &'static Mutex<Option<CachedUpstreamCatalog>> {
+    static CACHE: OnceLock<Mutex<Option<CachedUpstreamCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn store_cached_upstream(
+    cache: &Mutex<Option<CachedUpstreamCatalog>>,
+    upstream: &proxy::BufferedResponse,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedUpstreamCatalog {
+            headers: upstream.headers.clone(),
+            body: upstream.body.clone(),
+        });
+    }
+}
+
+fn load_cached_upstream(
+    cache: &Mutex<Option<CachedUpstreamCatalog>>,
+) -> Option<proxy::BufferedResponse> {
+    let guard = cache.lock().ok()?;
+    let cached = guard.as_ref()?;
+    Some(proxy::BufferedResponse {
+        status: StatusCode::OK,
+        headers: cached.headers.clone(),
+        body: cached.body.clone(),
+    })
+}
+
 use crate::{
     api::cursor::proxy::{self, CursorProxy},
     cursor::{
         protocol::{connect, proto::agent::v1 as agent},
-        transport::TransportRegistry,
+        CursorState,
     },
     model::{format_token_count, parse_token_count, ModelConfig, ModelType},
     Error, Result,
@@ -248,11 +289,11 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
 }
 
 pub async fn available_models(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
+    let models = state.store().models().await?;
     tracing::debug!(
         model_count = models.len(),
         "appending BYOK models to Cursor AvailableModels"
@@ -265,21 +306,15 @@ pub async fn available_models(
         models: models.iter().map(available_model).collect(),
     }
     .encode_to_vec();
-    match proxy::forward_buffered(&proxy, request).await {
-        Ok(upstream) => merge_response(upstream, local),
-        Err(error) => {
-            tracing::warn!(%error, "Cursor AvailableModels upstream unavailable; using local catalog");
-            Ok(local_response(local))
-        }
-    }
+    forward_or_cached_merge(&proxy, request, available_models_cache(), local, "AvailableModels").await
 }
 
 pub async fn usable_models(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
+    let models = state.store().models().await?;
     tracing::debug!(
         model_count = models.len(),
         "appending BYOK models to Cursor GetUsableModels"
@@ -288,20 +323,14 @@ pub async fn usable_models(
         models: models.iter().map(usable_model).collect(),
     }
     .encode_to_vec();
-    match proxy::forward_buffered(&proxy, request).await {
-        Ok(upstream) => merge_response(upstream, local),
-        Err(error) => {
-            tracing::warn!(%error, "Cursor GetUsableModels upstream unavailable; using local catalog");
-            Ok(local_response(local))
-        }
-    }
+    forward_or_cached_merge(&proxy, request, usable_models_cache(), local, "GetUsableModels").await
 }
 
 pub async fn default_model_for_cli(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let preferred = latest_preferred_model_hash(&registry).await;
+    let models = state.store().models().await?;
+    let preferred = latest_preferred_model_hash(&state).await;
     Ok(local_response(
         agent::GetDefaultModelForCliResponse {
             model: default_model_details(&models, preferred.as_deref()),
@@ -310,18 +339,18 @@ pub async fn default_model_for_cli(
     ))
 }
 
-pub async fn default_model(State(registry): State<TransportRegistry>) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let preferred = latest_preferred_model_hash(&registry).await;
+pub async fn default_model(State(state): State<CursorState>) -> Result<Response<Body>> {
+    let models = state.store().models().await?;
+    let preferred = latest_preferred_model_hash(&state).await;
     Ok(local_response(
         default_model_response(&models, preferred.as_deref()).encode_to_vec(),
     ))
 }
 
 pub async fn default_model_nudge(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
+    let models = state.store().models().await?;
     Ok(local_response(
         default_model_nudge_response(&models).encode_to_vec(),
     ))
@@ -338,8 +367,8 @@ pub async fn new_chat_model_nudge(request: Request<Body>) -> Result<Response<Bod
     ))
 }
 
-async fn latest_preferred_model_hash(registry: &TransportRegistry) -> Option<String> {
-    match registry.store().latest_model_hash().await {
+async fn latest_preferred_model_hash(state: &CursorState) -> Option<String> {
+    match state.store().latest_model_hash().await {
         Ok(value) => value,
         Err(error) => {
             tracing::warn!(%error, "cannot read latest model hash for GetDefaultModel");
@@ -406,6 +435,50 @@ fn default_model_nudge_response(models: &[ModelConfig]) -> DefaultModelNudgeData
             .collect(),
         conversion_model_override: String::new(),
     }
+}
+
+async fn forward_or_cached_merge(
+    proxy: &CursorProxy,
+    request: Request<Body>,
+    cache: &Mutex<Option<CachedUpstreamCatalog>>,
+    local: Vec<u8>,
+    endpoint: &str,
+) -> Result<Response<Body>> {
+    match proxy::forward_buffered(proxy, request).await {
+        Ok(upstream) if upstream.status.is_success() => {
+            store_cached_upstream(cache, &upstream);
+            merge_response(upstream, local)
+        }
+        Ok(upstream) => {
+            merge_with_cache_fallback(cache, Some(upstream.status), local, endpoint)
+        }
+        Err(error) => {
+            tracing::warn!(endpoint, %error, "Cursor model catalog upstream unavailable");
+            merge_with_cache_fallback(cache, None, local, endpoint)
+        }
+    }
+}
+
+fn merge_with_cache_fallback(
+    cache: &Mutex<Option<CachedUpstreamCatalog>>,
+    rejected_status: Option<StatusCode>,
+    extra: Vec<u8>,
+    endpoint: &str,
+) -> Result<Response<Body>> {
+    if let Some(cached) = load_cached_upstream(cache) {
+        tracing::warn!(
+            endpoint,
+            status = ?rejected_status,
+            "reusing cached upstream catalog after transient failure"
+        );
+        return merge_response(cached, extra);
+    }
+    tracing::warn!(
+        endpoint,
+        status = ?rejected_status,
+        "no cached upstream catalog available; using local catalog"
+    );
+    Ok(local_response(extra))
 }
 
 fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<Response<Body>> {

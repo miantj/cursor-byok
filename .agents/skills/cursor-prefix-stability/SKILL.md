@@ -5,6 +5,8 @@ description: Implement and review Cursor BYOK conversation projection with appen
 
 # Cursor prefix stability
 
+> **Status (2026-12-21):** The legacy `RunSSE`/`BidiAppend` engine (`server/src/cursor/compile/`, `server/src/cursor/checkpoint/`, `server/src/run/`, and `server/prompt/cursor/*/runtime.md`) has been removed. On Cursor 3.35+ `local_loop`, Cursor owns the conversation state and sends full message history on each `RunInference` call (`server/src/cursor/inference/`). The invariants below apply to message translation (`translate.rs`), provider serialization (`server/src/provider/`), and `server/src/model/projection.rs`—keep history order, instructions, and tool definitions deterministic and do not rewrite prior messages.
+
 Preserve the longest valid provider prefix across turns. Treat provider-visible history as an append-only log unless an explicit compaction operation replaces it.
 
 ## Architecture

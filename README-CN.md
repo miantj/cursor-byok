@@ -34,7 +34,7 @@ cursor-byok 是一个开源的本地模型网关。它在你的设备上运行�
 - **多种 API 协议**：支持 OpenAI Responses API、OpenAI Chat Completions API 和 Anthropic Messages API 兼容服务。
 - **模型管理**：添加、复制、编辑、排序模型配置，并批量测试连接。
 - **连接性能测试**：查看首字延迟、生成速度、总耗时和原始服务商响应。
-- **Agent 工作流**：继续使用工具调用、Skills、MCP 和多轮对话。
+- **Agent 工作流**：面向 Cursor 3.35+ `local_loop`（`RunInference`），仅按合成 `model_hash` 将所选自定义模型路由到你的上游服务，保留 Cursor 原生工具执行、Skills、MCP 与多轮对话。
 - **会话指标**：查看 Token 用量、缓存命中率、对话轮次和估算价值。
 - **TAB 补全服务**：在公益服务、官方直连和自定义服务之间选择连接方式。
 - **跨平台运行**：支持 macOS、Windows 和 Linux。
@@ -101,8 +101,7 @@ Cursor 的 Tab 补全由独立的 TAB 服务处理，不经过模型通道。你
 - 直接在 Cursor 中登录自己的账号。如果之前使用旧版生成的 fake 账户，请先退出该账户，再登录自己的账号。
 - 账号拥有官方额度时，官方模型和本地模型可以随时切换混用。
 - **Auto 只使用官方模型**，不会自动使用你配置的本地模型。账号没有官方额度时，请手动选择自己配置的模型。
-- 本地 Bugbot 审查优先使用官方模型；在审查开始前遇到官方用量不足时，会自动改用模型列表中的第一项 BYOK 配置，保留原审查任务和指令。普通限流、登录错误和已经开始的审查不会触发切换；BYOK 调用按所配置服务商的规则计费。
-- 插件、代码库索引等 Cursor 功能可以继续使用。
+- 插件、代码库索引以及未改写的官方配置接口（如 `BootstrapStatsig`、`GetServerConfig`）均直连官方服务。
 
 ## 数据流转
 
@@ -135,24 +134,25 @@ cursor-byok/
 │   │   └── src-tauri/    # Tauri 桌面生命周期
 ├── server/
 │   ├── src/
-│   │   ├── cursor/    # Cursor 协议适配
-│   │   ├── run/       # 通用 Agent Runtime 与内部 Port
-│   │   ├── provider/  # 模型供应商适配
-│   │   ├── model/     # 聚合领域模型
+│   │   ├── local_app/ # MITM 代理、本地 CA 管理与 Cursor 配置接管
+│   │   ├── api/       # Cursor RPC 路由转发与对外 OpenAI / Anthropic 兼容 API
+│   │   ├── cursor/
+│   │   │   ├── inference/ # Cursor 3.35+ RunInference（HTTP/2 + http1_sse 桥）
+│   │   │   ├── protocol/  # Connect 帧编解码与 cursor-proto 重导出
+│   │   │   └── services/  # 模型目录、账号/配额、Commit、Tab、知识库、观测
+│   │   ├── provider/  # 模型供应商适配、路由与调用记录
+│   │   ├── model/     # 规范消息、投影、定价与配置模型
 │   │   ├── store/     # SQLite Repository
-│   │   ├── control/   # 管理面 API
-│   │   ├── harness/   # Cursor 本地集成
-│   │   └── search/    # Web 与 Semble 搜索接入
-│   ├── prompt/
+│   │   ├── control/   # 桌面控制台管理面 API
+│   │   └── search/    # WebCache 本地缓存
+│   ├── prompt/cursor/commit/ # 内置 Commit Message 中英文 Prompt 模板
 │   └── migrations/
 ├── crates/
-│   └── semble-core/   # 本地代码索引与搜索核心库
+│   └── cursor-proto/  # Cursor Protobuf 代码生成与契约校验 crate
 ├── protocols/
-│   └── cursor/        # Cursor 协议定义的唯一来源
-├── support/                     # 仓库辅助设施
-│   ├── cursor-protocol-extractor/ # Cursor 协议提取与 Go 代码生成工具
-│   ├── cursor-capture/            # Cursor 协议抓取和调试工具
-│   └── benchmarks/                # 代码搜索和索引基准测试
+│   └── cursor/        # Cursor 协议定义（inference_v1 / agent_v1 / aiserver_v1）
+├── support/
+│   └── cursor-capture/ # Cursor 协议抓取和调试工具
 ├── images/            # README 展示图片
 ├── Cargo.toml         # Rust 工作区配置
 └── Makefile           # 常用开发、检查和构建命令

@@ -38,8 +38,7 @@ You can connect OpenAI- and Anthropic-compatible services, customize endpoints, 
 - **Multiple API protocols:** Use OpenAI- and Anthropic-compatible APIs or a custom endpoint.
 - **Model management:** Add, duplicate, edit, reorder, and batch-test multiple model configurations.
 - **Connection benchmarks:** Measure time to first token, generation speed, and inspect raw provider responses.
-- **Agent workflows:** Keep tool calling, Skills, MCP, and multi-turn conversations available.
-- **Bugbot quota handling:** Local Bugbot reviews try Cursor first. An official usage-limit error before review work starts restarts the same task on the first configured BYOK model. Other errors and reviews already in progress are not replayed. BYOK provider charges apply.
+- **Agent workflows:** Route Cursor 3.35+ `local_loop` (`RunInference`) requests for configured BYOK models through your own providers while keeping Cursor's native tool execution, Skills, MCP, and multi-turn conversations.
 - **Session metrics:** Track token usage, cache hit rate, conversation turns, and estimated value.
 - **Storage cleanup:** Reclaim SQLite and WAL space after clearing statistics while preserving conversation history and model settings. Writes wait during reclamation; if a reader prevents WAL truncation, cleanup reports that records were deleted but space reclamation is incomplete and can be retried.
 - **Cross-platform:** Run on macOS, Windows, and Linux.
@@ -49,8 +48,7 @@ You can connect OpenAI- and Anthropic-compatible services, customize endpoints, 
 1. Download the latest build for your platform from [GitHub Releases](https://github.com/leookun/cursor-byok/releases/latest).
 2. Launch cursor-byok, open **Model Settings**, and enter the endpoint, API key, and model ID.
 3. Test the model configuration. Once it passes, return to the dashboard and start the service.
-4. Test the model configuration. Once it passes, return to the dashboard and start the service.
-5. After upgrading Cursor or configuring a model for the first time, quit Cursor completely and restart it, then start a new conversation and select the configured model.
+4. After upgrading Cursor or configuring a model for the first time, quit Cursor completely and restart it, then start a new conversation and select the configured model.
 
 For complete installation steps, system configuration, and Frequently Asked Questions, see the [User Guide](https://docs.leokun.cn).
 

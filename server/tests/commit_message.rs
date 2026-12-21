@@ -13,9 +13,9 @@ use axum::{
 use cursor_server::{
     api::cursor,
     cursor::{
-        prompting::{PromptAssets, PromptCompiler},
+        inference::RunInferenceService,
         protocol::{connect, proto::aiserver::v1 as ai},
-        transport::TransportRegistry,
+        CursorState,
     },
     model::{ContentPart, ModelConfigInput, ModelType, ProjectedContent, OPENAI_CHAT_ENDPOINT},
     network::NetworkClients,
@@ -28,15 +28,13 @@ async fn commit_router(
     store: cursor_server::store::Store,
     provider: fake_provider::FakeProvider,
 ) -> axum::Router {
-    let assets = PromptAssets::load(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("prompt/cursor")
-            .as_path(),
-    )
-    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let provider: Arc<dyn cursor_server::provider::Provider> = Arc::new(provider);
     let clients = NetworkClients::new(store.clone());
-    let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
-    cursor::router(registry, clients).unwrap()
+    let run_inference = RunInferenceService::new(store.clone(), provider.clone(), clients.clone());
+    let web_cache = cursor_server::search::WebCache::at(dir.path().join("web")).unwrap();
+    let state = CursorState::new(store, provider, web_cache, run_inference);
+    cursor::router(state, clients).unwrap()
 }
 
 fn model_input(model_id: &str) -> ModelConfigInput {

@@ -1,16 +1,8 @@
 //! Single source of truth for Cursor RPC paths intercepted by the local server.
 
-pub const RUN_SSE: &str = "/agent.v1.AgentService/RunSSE";
+pub const RUN_INFERENCE_SSE: &str = "/aiserver.v1.InferenceService/RunInferenceSSE";
 pub const BIDI_APPEND: &str = "/aiserver.v1.BidiService/BidiAppend";
 
-// Compatibility routes only mocked for local-token sessions (real accounts bypass MITM).
-pub const AVAILABLE_DOCS: &str = "/aiserver.v1.AiService/AvailableDocs";
-pub const EFFECTIVE_USER_PLUGINS: &str = "/aiserver.v1.DashboardService/GetEffectiveUserPlugins";
-pub const USER_PRIVACY_MODE: &str = "/aiserver.v1.DashboardService/GetUserPrivacyMode";
-pub const UPDATE_CONVERSATION_METADATA: &str = "/agent.v1.AgentService/UpdateConversationMetadata";
-
-pub const AI_GET_SERVER_CONFIG: &str = "/aiserver.v1.AiService/GetServerConfig";
-pub const SERVER_CONFIG_GET: &str = "/aiserver.v1.ServerConfigService/GetServerConfig";
 pub const AVAILABLE_MODELS: &str = "/aiserver.v1.AiService/AvailableModels";
 pub const AGENT_GET_USABLE_MODELS: &str = "/agent.v1.AgentService/GetUsableModels";
 pub const AI_GET_USABLE_MODELS: &str = "/aiserver.v1.AiService/GetUsableModels";
@@ -37,24 +29,18 @@ pub const KNOWLEDGE_BASE_LIST: &str = "/aiserver.v1.AiService/KnowledgeBaseList"
 pub const KNOWLEDGE_BASE_UPDATE: &str = "/aiserver.v1.AiService/KnowledgeBaseUpdate";
 pub const KNOWLEDGE_BASE_REMOVE: &str = "/aiserver.v1.AiService/KnowledgeBaseRemove";
 
-pub const BOOTSTRAP_STATSIG: &str = "/aiserver.v1.AnalyticsService/BootstrapStatsig";
 pub const FULL_STRIPE_PROFILE: &str = "/auth/full_stripe_profile";
 pub const STRIPE_PROFILE: &str = "/auth/stripe_profile";
 
-pub(crate) fn is_local_token_only_path(path: &str) -> bool {
-    matches!(
-        path,
-        AVAILABLE_DOCS | EFFECTIVE_USER_PLUGINS | USER_PRIVACY_MODE | UPDATE_CONVERSATION_METADATA
-    )
+pub(crate) fn is_local_token_only_path(_path: &str) -> bool {
+    false
 }
 
 pub(crate) fn is_local_path(path: &str) -> bool {
     matches!(
         path,
-        RUN_SSE
+        RUN_INFERENCE_SSE
             | BIDI_APPEND
-            | AI_GET_SERVER_CONFIG
-            | SERVER_CONFIG_GET
             | AVAILABLE_MODELS
             | AGENT_GET_USABLE_MODELS
             | AI_GET_USABLE_MODELS
@@ -76,7 +62,6 @@ pub(crate) fn is_local_path(path: &str) -> bool {
             | KNOWLEDGE_BASE_REMOVE
             | WRITE_GIT_COMMIT_MESSAGE
             | IS_CONNECTED
-            | BOOTSTRAP_STATSIG
             | FULL_STRIPE_PROFILE
             | STRIPE_PROFILE
     )

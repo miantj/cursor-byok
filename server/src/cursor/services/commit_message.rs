@@ -24,7 +24,7 @@ use crate::{
     api::cursor::proxy::{self, CursorProxy},
     cursor::{
         protocol::{connect, proto::aiserver::v1 as ai},
-        transport::TransportRegistry,
+        CursorState,
     },
     model::{
         ContentPart, ModelInvocation, ModelRequest, ModelSpec, ProjectedContent, ProjectedMessage,
@@ -43,15 +43,15 @@ const GENERATION_TIMEOUT: Duration = Duration::from_secs(180);
 const COMMIT_MAX_OUTPUT_TOKENS: u64 = 30_000;
 
 pub async fn write_git_commit_message(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
     Extension(upstream): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let settings = registry.store().commit_settings().await?;
+    let settings = state.store().commit_settings().await?;
     if settings.is_direct() {
         return forward_direct(upstream, request).await;
     }
-    generate_local(&registry, request, settings).await
+    generate_local(&state, request, settings).await
 }
 
 async fn forward_direct(upstream: CursorProxy, request: Request<Body>) -> Result<Response<Body>> {
@@ -62,7 +62,7 @@ async fn forward_direct(upstream: CursorProxy, request: Request<Body>) -> Result
 }
 
 async fn generate_local(
-    registry: &TransportRegistry,
+    state: &CursorState,
     request: Request<Body>,
     settings: CommitSettings,
 ) -> Result<Response<Body>> {
@@ -82,9 +82,9 @@ async fn generate_local(
         return Err(Error::Protocol("diffs are required".into()));
     }
     let model_id = settings.model_id.trim();
-    ensure_configured_model(registry, model_id).await?;
+    ensure_configured_model(state, model_id).await?;
     let invocation = build_invocation(&settings, model_id, build_user_content(&request, &diffs));
-    let provider = registry.conversations().dependencies().provider.clone();
+    let provider = state.provider().clone();
     let generated = generate(
         provider,
         invocation,
@@ -105,8 +105,8 @@ async fn generate_local(
     Ok(response)
 }
 
-async fn ensure_configured_model(registry: &TransportRegistry, model_id: &str) -> Result<()> {
-    if registry.store().model(model_id).await?.is_some() {
+async fn ensure_configured_model(state: &CursorState, model_id: &str) -> Result<()> {
+    if state.store().model(model_id).await?.is_some() {
         return Ok(());
     }
     Err(Error::Provider(format!(

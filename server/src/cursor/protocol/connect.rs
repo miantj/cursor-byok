@@ -70,7 +70,7 @@ pub fn encode_message<M: Message>(message: &M) -> Result<Bytes> {
 }
 
 pub fn encode_end_stream() -> Bytes {
-    encode_end_stream_payload(b"{}")
+    encode_raw_frame(END_STREAM_FLAG, b"{}")
 }
 
 pub fn encode_error_end_stream(error: &ConnectStreamError) -> Result<Bytes> {
@@ -81,12 +81,12 @@ pub fn encode_error_end_stream(error: &ConnectStreamError) -> Result<Bytes> {
             details: &error.details,
         },
     })?;
-    Ok(encode_end_stream_payload(&payload))
+    Ok(encode_raw_frame(END_STREAM_FLAG, &payload))
 }
 
-fn encode_end_stream_payload(payload: &[u8]) -> Bytes {
+pub fn encode_raw_frame(flags: u8, payload: &[u8]) -> Bytes {
     let mut output = BytesMut::with_capacity(5 + payload.len());
-    output.put_u8(END_STREAM_FLAG);
+    output.put_u8(flags);
     output.put_u32(payload.len() as u32);
     output.extend_from_slice(payload);
     output.freeze()

@@ -883,23 +883,22 @@ mod tests {
         ])
         .await;
         let provider = test_provider(url);
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
-        let result = crate::run::consume_model_cycle(
-            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new()),
-            &event_tx,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        drop(event_tx);
-
+        let mut stream =
+            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new());
+        let mut reasoning = String::new();
+        let mut thinking_started: Option<std::time::Instant> = None;
         let mut thinking_duration = None;
-        while let Some(event) = event_rx.recv().await {
-            if let crate::run::RunEvent::ThinkingEnd { duration } = event {
-                thinking_duration = Some(duration);
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ModelEvent::ThinkingStart => thinking_started = Some(std::time::Instant::now()),
+                ModelEvent::ThinkingDelta(delta) => reasoning.push_str(&delta),
+                ModelEvent::ThinkingEnd => {
+                    thinking_duration = thinking_started.take().map(|start| start.elapsed());
+                }
+                _ => {}
             }
         }
-        assert_eq!(result.reasoning, "**Verifying**");
+        assert_eq!(reasoning, "**Verifying**");
         assert!(
             thinking_duration.unwrap() >= std::time::Duration::from_millis(50),
             "thinking duration must include the silent reasoning phase after output_item.added(reasoning)"
@@ -938,17 +937,22 @@ mod tests {
 
         let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
         let provider = test_provider(url);
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(16);
-        let result = crate::run::consume_model_cycle(
-            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new()),
-            &event_tx,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let mut stream =
+            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new());
+        let mut reasoning = String::new();
+        let mut text = String::new();
+        let mut replay_state = None;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ModelEvent::ThinkingDelta(delta) => reasoning.push_str(&delta),
+                ModelEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelEvent::ProviderReplayState(state) => replay_state = Some(state),
+                _ => {}
+            }
+        }
 
-        assert_eq!(result.reasoning, "");
-        assert_eq!(result.text, "ok");
-        assert!(result.replay_state.is_some());
+        assert_eq!(reasoning, "");
+        assert_eq!(text, "ok");
+        assert!(replay_state.is_some());
     }
 }

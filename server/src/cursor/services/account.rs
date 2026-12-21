@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     api::cursor::proxy,
-    cursor::{protocol::connect, transport::TransportRegistry},
+    cursor::{protocol::connect, CursorState},
     local_app, Result,
 };
 
@@ -302,7 +302,7 @@ pub async fn current_period_usage(
 }
 
 pub async fn usage_limit_status(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
     Extension(upstream): Extension<proxy::CursorProxy>,
     Extension(free_entitlements): Extension<FreeEntitlementCache>,
     request: Request<Body>,
@@ -331,7 +331,7 @@ pub async fn usage_limit_status(
     if status.allowed_model_ids.is_empty() && status.allowed_model_tags.is_empty() {
         return Ok(upstream.into_response());
     }
-    let model_ids = registry
+    let model_ids = state
         .store()
         .models()
         .await?

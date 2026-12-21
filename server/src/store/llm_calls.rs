@@ -21,6 +21,7 @@ const SUMMARY_COLUMNS: &str = "c.call_id, c.run_id, c.conversation_id, c.provide
     c.fast, c.first_valid_response_at_ms, c.ttfr_ms, r.run_kind,
     r.parent_run_id, r.parent_tool_call_id, r.subagent_kind";
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContextUsageAnchor {
     pub(crate) context_input_tokens: u64,
@@ -285,6 +286,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn latest_context_usage(
         &self,
         conversation_id: &str,

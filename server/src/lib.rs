@@ -9,7 +9,6 @@ pub mod local_app;
 pub mod model;
 pub mod network;
 pub mod provider;
-pub mod run;
 pub mod search;
 pub mod store;
 

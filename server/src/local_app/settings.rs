@@ -8,12 +8,11 @@ use crate::{Error, Result};
 const NO_PROXY_KEY: &str = "http.noProxy";
 const PROXY_KEY: &str = "http.proxy";
 
-fn managed_values(url: &str) -> [(&'static str, Value); 5] {
+fn managed_values(url: &str) -> [(&'static str, Value); 4] {
     [
         (PROXY_KEY, Value::from(url)),
         ("http.proxyKerberosServicePrincipal", Value::from(url)),
         ("http.proxySupport", Value::from("on")),
-        ("cursor.general.disableHttp2", Value::Bool(true)),
         ("http.experimental.systemCertificatesV2", Value::Bool(true)),
     ]
 }

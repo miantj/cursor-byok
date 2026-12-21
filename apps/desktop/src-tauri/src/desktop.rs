@@ -214,6 +214,17 @@ pub fn run() -> ExitCode {
                 tauri_plugin_autostart::MacosLauncher::LaunchAgent,
                 Some(vec![AUTOSTART_ARG]),
             ))?;
+            #[cfg(target_os = "macos")]
+            if std::env::current_exe()
+                .ok()
+                .is_some_and(|path| path.to_string_lossy().contains("/AppTranslocation/"))
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                tracing::warn!(
+                    "running from macOS AppTranslocation temporary path; disabling autostart to avoid stale LaunchAgent"
+                );
+                let _ = app.autolaunch().disable();
+            }
             let config = Config::desktop()?;
             #[cfg(dev)]
             let config = {

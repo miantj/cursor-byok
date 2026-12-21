@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
+    cursor::inference::RunInferenceService,
     store::{Store, TabMode, TabSettings},
     Error, Result,
 };
@@ -81,6 +82,7 @@ struct Inner {
     ca_initialization: Mutex<()>,
     lifecycle: Mutex<()>,
     backend_addr: RwLock<Option<SocketAddr>>,
+    run_inference: RwLock<Option<RunInferenceService>>,
     tab_mode: Arc<RwLock<TabMode>>,
     proxy: Mutex<ProxyRuntime>,
 }
@@ -94,6 +96,7 @@ impl CursorHarness {
                 ca_initialization: Mutex::new(()),
                 lifecycle: Mutex::new(()),
                 backend_addr: RwLock::new(None),
+                run_inference: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
                 proxy: Mutex::new(ProxyRuntime::default()),
             }),
@@ -102,6 +105,10 @@ impl CursorHarness {
 
     pub fn set_backend_addr(&self, addr: SocketAddr) {
         *self.inner.backend_addr.write() = Some(addr);
+    }
+
+    pub fn set_run_inference(&self, service: RunInferenceService) {
+        *self.inner.run_inference.write() = Some(service);
     }
 
     pub async fn proxy_port(&self) -> Option<u16> {
@@ -208,12 +215,14 @@ impl CursorHarness {
         let ca = self.inner.ca.load()?;
         let requested_port = self.inner.store.port_settings().await?.proxy_port;
         *self.inner.tab_mode.write() = self.inner.store.tab_settings().await?.mode;
+        let run_inference = self.inner.run_inference.read().clone();
         let (url, actual_port) = proxy
             .start(
                 backend_addr,
                 ca,
                 requested_port,
                 self.inner.tab_mode.clone(),
+                run_inference,
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {

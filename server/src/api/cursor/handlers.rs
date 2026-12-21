@@ -1,8 +1,8 @@
-//! Implements Cursor HTTP endpoints outside the Agent Run stream.
+//! Implements Cursor HTTP endpoints for the `local_loop` (`RunInference`) runtime.
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{DefaultBodyLimit, Extension, State},
-    http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode},
+    http::{header, HeaderValue, Request, Response, StatusCode},
     routing::{get, post},
     Router,
 };
@@ -10,76 +10,44 @@ use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
     api::cursor::{
-        bidi, bugbot_fallback,
+        bidi,
         proxy::{self, CursorProxy},
-        run_sse,
     },
     cursor::{
+        inference::BidiAppendRoute,
         protocol::{
             connect,
             proto::{agent::v1 as agent, aiserver::v1 as ai},
         },
         services::{
-            account, analytics, commit_message, compatibility, entitlement::FreeEntitlementCache,
-            knowledge, model_catalog, server_config, tab,
+            account, commit_message, entitlement::FreeEntitlementCache, knowledge, model_catalog, tab,
         },
-        transport::{BugbotReplay, TransportParent, TransportRegistry, TransportRoute},
+        CursorState,
     },
     Result,
 };
 
-#[cfg(test)]
-#[path = "bugbot_tests.rs"]
-mod bugbot_tests;
-
-#[cfg(test)]
-#[path = "model_selection_tests.rs"]
-mod model_selection_tests;
-
-const MISSING_MODEL_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-
-pub fn router(
-    registry: TransportRegistry,
-    clients: crate::network::NetworkClients,
-) -> Result<Router> {
+pub fn router(state: CursorState, clients: crate::network::NetworkClients) -> Result<Router> {
     let proxy = CursorProxy::cursor(clients);
     let knowledge = knowledge::KnowledgeService::managed()?;
-    Ok(router_with_proxy(registry, proxy, knowledge))
+    Ok(router_with_proxy(state, proxy, knowledge))
 }
 
 fn router_with_proxy(
-    registry: TransportRegistry,
+    state: CursorState,
     proxy: CursorProxy,
     knowledge_service: knowledge::KnowledgeService,
 ) -> Router {
-    let web_cache = registry.web_cache().router();
+    let web_cache = state.web_cache().router();
     let free_entitlements = FreeEntitlementCache::default();
     Router::new()
         .route("/__byok-api__/healthz", get(health))
         .route("/favicon.ico", get(favicon))
-        .route(super::routes::RUN_SSE, post(run_sse_handler))
+        .route(
+            super::routes::RUN_INFERENCE_SSE,
+            post(run_inference_sse_handler),
+        )
         .route(super::routes::BIDI_APPEND, post(bidi_handler))
-        .route(
-            super::routes::AVAILABLE_DOCS,
-            post(compatibility::available_docs),
-        )
-        .route(
-            super::routes::EFFECTIVE_USER_PLUGINS,
-            post(compatibility::effective_user_plugins),
-        )
-        .route(
-            super::routes::USER_PRIVACY_MODE,
-            post(compatibility::user_privacy_mode),
-        )
-        .route(
-            super::routes::UPDATE_CONVERSATION_METADATA,
-            post(compatibility::update_conversation_metadata),
-        )
-        .route(
-            super::routes::AI_GET_SERVER_CONFIG,
-            post(server_config::get),
-        )
-        .route(super::routes::SERVER_CONFIG_GET, post(server_config::get))
         .route(
             super::routes::AVAILABLE_MODELS,
             post(model_catalog::available_models),
@@ -144,10 +112,6 @@ fn router_with_proxy(
             post(knowledge::remove),
         )
         .route(
-            super::routes::BOOTSTRAP_STATSIG,
-            post(analytics::bootstrap_statsig),
-        )
-        .route(
             super::routes::FULL_STRIPE_PROFILE,
             get(account::stripe_profile),
         )
@@ -160,7 +124,7 @@ fn router_with_proxy(
         .layer(Extension(proxy))
         .layer(Extension(knowledge_service))
         .layer(Extension(free_entitlements))
-        .with_state(registry)
+        .with_state(state)
         .merge(web_cache)
 }
 
@@ -172,12 +136,8 @@ async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// `NetworkService/IsConnected` probe. Cursor's always-local extension checks
-/// connectivity roughly 10s after any slow request starts; a 404/error here is
-/// treated as "network disconnected" and aborts in-flight work (e.g. commit
-/// message generation) even while the model is still streaming. Always answer
-/// connected with an empty `IsConnectedResponse` so local BYOK generation is
-/// never cancelled by this probe.
+/// `NetworkService/IsConnected` probe; always report connected so slow local
+/// BYOK calls (e.g. commit message generation) are never cancelled by the probe.
 async fn is_connected() -> Result<Response<Body>> {
     let payload = connect::encode_message(&ai::IsConnectedResponse {})?;
     let mut response = Response::new(Body::from(payload));
@@ -189,225 +149,57 @@ async fn is_connected() -> Result<Response<Body>> {
     Ok(response)
 }
 
-async fn run_sse_handler(
-    State(registry): State<TransportRegistry>,
+async fn run_inference_sse_handler(
+    State(state): State<CursorState>,
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
-    let request: agent::BidiRequestId = connect::decode_unary(&body)?;
-    let route = registry.wait_route(&request.request_id).await;
-    let trace = registry.trace(&request.request_id);
-    trace.resume();
-    trace.request(
-        "run_sse_request",
-        body.clone(),
-        serde_json::json!({"request_id": request.request_id}),
-    );
-    match route {
-        crate::cursor::transport::TransportRoute::Local => {
-            run_sse::stream(&registry, &request.request_id).await
-        }
-        crate::cursor::transport::TransportRoute::Upstream(generation) => {
-            let response = proxy::forward(
-                Extension(proxy),
-                Request::from_parts(parts, Body::from(body)),
-            )
-            .await?;
-            run_sse::upstream(
-                registry,
-                request.request_id,
-                generation,
-                response,
-                Some(trace),
-            )
-            .await
-        }
+    let req: agent::BidiRequestId = connect::decode_unary(&body)?;
+    if let Some(response) = state.run_inference().take_sse_stream(&req.request_id).await {
+        return Ok(response);
     }
+    proxy::forward(
+        Extension(proxy),
+        Request::from_parts(parts, Body::from(body)),
+    )
+    .await
 }
 
 async fn bidi_handler(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
-    let request: ai::BidiAppendRequest = connect::decode_unary(&body)?;
-    let decoded = bidi::decode(&request)?;
-    let first_model = decoded.model_id().map(str::to_owned);
-    let conversation_id = decoded.conversation_id().map(str::to_owned);
-    let trace_metadata = decoded.trace_metadata();
-    let trace = registry.trace(&decoded.request_id);
-    let local_bugbot = matches!(&decoded.message.message,
-        Some(agent::agent_client_message::Message::RunRequest(request))
-            if request.subagent_type_name.as_deref() == Some("bugbot"))
-        && registry.local(&decoded.request_id).await.is_some();
-    let is_heartbeat = matches!(
-        decoded.message.message.as_ref(),
-        Some(agent::agent_client_message::Message::ClientHeartbeat(_))
-    );
-    let local = if let Some(model_id) = decoded.model_id() {
-        if local_bugbot || registry.store().model(model_id).await?.is_some() {
-            tracing::info!(
-                request_id = decoded.request_id,
-                model_id,
-                "routing Cursor Run to BYOK provider"
-            );
-            true
-        } else {
-            tracing::info!(
-                request_id = decoded.request_id,
-                model_id,
-                "routing Cursor Run to Cursor upstream"
-            );
-            false
-        }
-    } else {
-        match registry
-            .wait_route_for(&decoded.request_id, MISSING_MODEL_ROUTE_WAIT)
-            .await
-        {
-            Some(TransportRoute::Local) => true,
-            Some(TransportRoute::Upstream(_)) => false,
-            None if registry.recently_closed(&decoded.request_id) => {
-                trace.resume();
-                trace.request(
-                    "bidi_request",
-                    body,
-                    trace_outcome(trace_metadata, true, "closed", None),
-                );
-                return Ok(bidi::append_response());
+    let append: ai::BidiAppendRequest = connect::decode_unary(&body)?;
+    let (request_id, payload) = bidi::extract_payload(&append)?;
+    let service = state.run_inference();
+    if let Some(route) = service
+        .try_route_existing_bidi_append(request_id, &payload)
+        .await
+    {
+        return match route {
+            BidiAppendRoute::Handled => Ok(bidi::append_response()),
+            BidiAppendRoute::ForwardUpstream | BidiAppendRoute::NotRunInference => {
+                proxy::forward(
+                    Extension(proxy),
+                    Request::from_parts(parts, Body::from(body)),
+                )
+                .await
             }
-            None if is_heartbeat => {
-                trace.resume();
-                trace.request(
-                    "bidi_request",
-                    body,
-                    trace_outcome(trace_metadata, true, "early_heartbeat", None),
-                );
-                return Ok(bidi::append_response());
-            }
-            None => {
-                trace.resume();
-                trace.request(
-                    "bidi_request",
-                    body.clone(),
-                    trace_outcome(trace_metadata, false, "missing_transport", None),
-                );
-                return Err(crate::Error::Protocol(
-                    "first BidiAppend message must select a model".into(),
-                ));
-            }
-        }
-    };
-    if first_model.is_some() {
-        trace.begin(
-            conversation_id.as_deref(),
-            if local {
-                "local_byok"
-            } else {
-                "cursor_official"
-            },
-            first_model.as_deref(),
-        );
-    } else {
-        trace.resume();
+        };
     }
-    if !local {
-        if first_model.is_some() {
-            let mut replay = BugbotReplay::new(decoded.seqno, &decoded.message, None);
-            if let Some(replay) = &mut replay {
-                replay.parent = parent_headers(&parts.headers)?;
-            }
-            registry.mark_upstream(&decoded.request_id, replay).await;
-        }
-        trace.request(
-            "bidi_request",
-            body.clone(),
-            trace_outcome(trace_metadata, true, "upstream", None),
-        );
-        let replay = registry.bugbot_replay(&decoded.request_id).await;
-        if let Some((generation, replay)) = replay {
-            // Serialize appends with the handoff so no in-flight client message is lost.
-            let mut replay = replay.lock().await;
-            if replay.switched {
-                bidi::append(&registry, decoded, replay.parent.clone()).await?;
-                return Ok(bidi::append_response());
-            }
-            replay.record(decoded.seqno, &decoded.message);
-            let response = proxy::forward(
+    match service.try_start_bidi_append(request_id, &payload).await {
+        BidiAppendRoute::Handled => Ok(bidi::append_response()),
+        BidiAppendRoute::ForwardUpstream | BidiAppendRoute::NotRunInference => {
+            proxy::forward(
                 Extension(proxy),
                 Request::from_parts(parts, Body::from(body)),
             )
-            .await?;
-            let (response, switched) =
-                bugbot_fallback::http_error(&registry, &decoded.request_id, response, &mut replay)
-                    .await?;
-            if switched {
-                registry.finish_upstream(decoded.request_id, generation);
-                return Ok(bidi::append_response());
-            }
-            return Ok(response);
-        }
-        return proxy::forward(
-            Extension(proxy),
-            Request::from_parts(parts, Body::from(body)),
-        )
-        .await;
-    }
-    let parent = match parent_headers(&parts.headers) {
-        Ok(parent) => parent,
-        Err(error) => {
-            trace.request(
-                "bidi_request",
-                body,
-                trace_outcome(
-                    trace_metadata,
-                    false,
-                    "invalid_parent",
-                    Some(error.to_string()),
-                ),
-            );
-            return Err(error);
-        }
-    };
-    match bidi::append(&registry, decoded, parent).await {
-        Ok(_) => trace.request(
-            "bidi_request",
-            body,
-            trace_outcome(trace_metadata, true, "local", None),
-        ),
-        Err(error) => {
-            trace.request(
-                "bidi_request",
-                body,
-                trace_outcome(
-                    trace_metadata,
-                    false,
-                    "command_rejected",
-                    Some(error.to_string()),
-                ),
-            );
-            return Err(error);
+            .await
         }
     }
-    Ok(bidi::append_response())
-}
-
-fn trace_outcome(
-    mut metadata: serde_json::Value,
-    accepted: bool,
-    route_outcome: &str,
-    error: Option<String>,
-) -> serde_json::Value {
-    if let Some(metadata) = metadata.as_object_mut() {
-        metadata.insert("accepted".into(), accepted.into());
-        metadata.insert("route_outcome".into(), route_outcome.into());
-        if let Some(error) = error {
-            metadata.insert("error".into(), error.into());
-        }
-    }
-    metadata
 }
 
 async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts, Bytes)> {
@@ -416,58 +208,4 @@ async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts,
         .await
         .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
     Ok((parts, body))
-}
-
-fn parent_headers(headers: &HeaderMap) -> Result<Option<TransportParent>> {
-    let request_id = header_text(headers, "x-parent-request-id")?;
-    let tool_call_id = header_text(headers, "x-parent-agent-tool-call-id")?;
-    match (request_id, tool_call_id) {
-        // A tracing parent alone does not establish a new subagent ownership link.
-        (_, None) => Ok(None),
-        (Some(request_id), Some(tool_call_id)) => Ok(Some(TransportParent {
-            request_id: request_id.into(),
-            tool_call_id: tool_call_id.into(),
-        })),
-        _ => Err(crate::Error::Protocol(
-            "Cursor subagent request must include both parent headers".into(),
-        )),
-    }
-}
-
-fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
-    headers
-        .get(name)
-        .map(|value| value.to_str())
-        .transpose()
-        .map_err(|error| crate::Error::Protocol(format!("invalid {name} header: {error}")))
-}
-
-#[cfg(test)]
-mod parent_header_tests {
-    use super::*;
-
-    #[test]
-    fn tracing_parent_does_not_require_a_subagent_tool_call() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-parent-request-id",
-            HeaderValue::from_static("previous-turn"),
-        );
-        assert_eq!(parent_headers(&headers).unwrap(), None);
-
-        headers.insert(
-            "x-parent-agent-tool-call-id",
-            HeaderValue::from_static("task-call"),
-        );
-        assert_eq!(
-            parent_headers(&headers).unwrap(),
-            Some(TransportParent {
-                request_id: "previous-turn".into(),
-                tool_call_id: "task-call".into(),
-            })
-        );
-
-        headers.remove("x-parent-request-id");
-        assert!(parent_headers(&headers).is_err());
-    }
 }

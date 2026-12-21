@@ -50,11 +50,6 @@ impl BufferedResponse {
 }
 
 impl CursorProxy {
-    #[cfg(test)]
-    pub(crate) fn for_test(clients: crate::network::NetworkClients, upstream: String) -> Self {
-        Self { clients, upstream }
-    }
-
     pub fn cursor(clients: crate::network::NetworkClients) -> Self {
         Self {
             clients,
@@ -190,16 +185,35 @@ pub async fn forward_buffered(
         .await
         .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
     let result = async {
-        let upstream = send_upstream(
-            proxy
-                .client()
-                .await?
-                .request(method.clone(), url)
-                .headers(headers)
-                .body(body),
+        let client = proxy.client().await?;
+        let upstream = match send_upstream(
+            client
+                .request(method.clone(), &url)
+                .headers(headers.clone())
+                .body(body.clone()),
             Some(CURSOR_RESPONSE_HEADERS_TIMEOUT),
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(error) if is_transient_connect_error(&error) => {
+                tracing::debug!(
+                    %method,
+                    path,
+                    error = %crate::error::error_detail(&error),
+                    "retrying transient Cursor buffered upstream connect failure once"
+                );
+                send_upstream(
+                    client
+                        .request(method.clone(), &url)
+                        .headers(headers)
+                        .body(body),
+                    Some(CURSOR_RESPONSE_HEADERS_TIMEOUT),
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         let status = upstream.status();
         let mut headers = upstream.headers().clone();
         remove_hop_by_hop_headers(&mut headers);
@@ -237,11 +251,15 @@ pub async fn forward_buffered(
     Ok(buffered)
 }
 
+fn is_transient_connect_error(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Http(inner) if inner.is_connect())
+}
+
 fn is_long_lived_upstream_path(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     matches!(
         path,
-        routes::BIDI_APPEND | routes::RUN_SSE | routes::WRITE_GIT_COMMIT_MESSAGE
+        routes::BIDI_APPEND | routes::RUN_INFERENCE_SSE | routes::WRITE_GIT_COMMIT_MESSAGE
     )
 }
 
@@ -284,7 +302,7 @@ fn upstream_url(headers: &axum::http::HeaderMap, fallback: &str, path: &str) -> 
     Ok(url.into())
 }
 
-fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
+pub(crate) fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
     let connection_headers = headers
         .get(header::CONNECTION)
         .and_then(|value| value.to_str().ok())
@@ -328,7 +346,7 @@ mod tests {
             response_headers_timeout(&format!("{}?foo=bar", routes::BIDI_APPEND)),
             None
         );
-        assert_eq!(response_headers_timeout(routes::RUN_SSE), None);
+        assert_eq!(response_headers_timeout(routes::RUN_INFERENCE_SSE), None);
         assert_eq!(
             response_headers_timeout(routes::WRITE_GIT_COMMIT_MESSAGE),
             None

@@ -62,6 +62,7 @@ pub(crate) fn error_detail(error: &dyn std::error::Error) -> String {
 }
 
 impl Error {
+    #[cfg(test)]
     pub(crate) fn is_retryable(&self) -> bool {
         match self {
             Self::ProviderResponse { retryable, .. } => *retryable,

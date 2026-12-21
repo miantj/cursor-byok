@@ -7,7 +7,7 @@ use axum::{
     Router,
 };
 
-use crate::{api::cursor::proxy, cursor::transport::TransportRegistry, Result};
+use crate::{api::cursor::proxy, cursor::CursorState, Result};
 
 pub const TAB_PATHS: [&str; 16] = [
     "/aiserver.v1.AiService/StreamCpp",
@@ -32,18 +32,18 @@ pub fn is_tab_path(path: &str) -> bool {
     TAB_PATHS.contains(&path)
 }
 
-pub fn router() -> Router<TransportRegistry> {
+pub fn router() -> Router<CursorState> {
     TAB_PATHS.into_iter().fold(Router::new(), |router, path| {
         router.route(path, post(forward))
     })
 }
 
 async fn forward(
-    State(registry): State<TransportRegistry>,
+    State(state): State<CursorState>,
     Extension(upstream): Extension<proxy::CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let settings = registry.store().tab_settings().await?;
+    let settings = state.store().tab_settings().await?;
     match settings.service_url() {
         Some(service_url) => proxy::forward_to_service(&upstream, request, service_url).await,
         None => proxy::forward(Extension(upstream), request).await,

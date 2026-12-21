@@ -1,13 +1,8 @@
-//! Exposes the Cursor protocol adapter and its conversation runtime.
+//! Exposes the Cursor protocol adapter for local_loop inference and IDE services.
 
-pub mod checkpoint;
-pub mod compile;
-pub mod conversation;
-pub mod prompting;
+pub mod inference;
 pub mod protocol;
 pub mod services;
-pub mod tools;
-pub mod transport;
+mod state;
 
-pub use conversation::TransportCommand;
-pub use transport::{TransportHandle, TransportParent, TransportRegistry, TransportRoute};
+pub use state::CursorState;
