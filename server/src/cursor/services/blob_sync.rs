@@ -25,6 +25,8 @@ type BlobSetSender = oneshot::Sender<Result<()>>;
 const SET_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const GET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_CONCURRENT_REMOTE_GETS: usize = 32;
+const MAX_CONCURRENT_REMOTE_SETS: usize = 32;
+const SLOW_SET_ACK_WARN_MS: u128 = 1_000;
 
 #[derive(Clone)]
 pub struct BlobSynchronizer {
@@ -125,6 +127,65 @@ impl BlobSynchronizer {
         }
         result?;
         Ok(id)
+    }
+
+    pub async fn persist_many(&self, blobs: &[&[u8]]) -> Result<Vec<BlobId>> {
+        if blobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if blobs.len() == 1 {
+            return Ok(vec![self.persist(blobs[0], &[]).await?]);
+        }
+        let ids: Vec<BlobId> = blobs.iter().map(|data| BlobId::digest(data)).collect();
+        let batch: Vec<(BlobId, &[u8])> = ids.iter().cloned().zip(blobs.iter().copied()).collect();
+        self.inner.store.put_blobs_batch(&batch).await?;
+
+        let mut unique = Vec::with_capacity(blobs.len());
+        let mut seen = HashSet::with_capacity(blobs.len());
+        for (id, data) in ids.iter().zip(blobs.iter()) {
+            if seen.insert(id.clone()) {
+                unique.push((id.clone(), data.to_vec()));
+            }
+        }
+
+        let results: Vec<(BlobId, usize, Result<()>)> = stream::iter(unique)
+            .map(|(id, data)| {
+                let sync = self.clone();
+                async move {
+                    let byte_count = data.len();
+                    let result = sync.ensure_set(&id, &data).await;
+                    (id, byte_count, result)
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_REMOTE_SETS)
+            .collect()
+            .await;
+
+        let mut first_error = None;
+        for (id, byte_count, result) in results {
+            if let Some(trace) = self.inner.handle.trace() {
+                trace.linked_blob(
+                    "blob_set",
+                    "byok_server",
+                    &id,
+                    serde_json::json!({
+                        "byte_count": byte_count,
+                        "status": if result.is_ok() { "acknowledged" } else { "error" },
+                        "error": result.as_ref().err().map(ToString::to_string),
+                        "edges": [],
+                    }),
+                );
+            }
+            if let Err(error) = result {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(ids)
     }
 
     async fn ensure_set(&self, blob_id: &BlobId, data: &[u8]) -> Result<()> {
@@ -378,13 +439,24 @@ impl BlobSynchronizer {
                         }
                         let _ = pending.result.send(Err(rejected));
                     } else {
-                        tracing::debug!(
-                            request_id = self.request_id(),
-                            kv_id = message.id,
-                            blob_id = pending.blob_id.to_base64(),
-                            elapsed_ms = pending.sent_at.elapsed().as_millis(),
-                            "Cursor acknowledged Blob SET"
-                        );
+                        let elapsed_ms = pending.sent_at.elapsed().as_millis();
+                        if elapsed_ms >= SLOW_SET_ACK_WARN_MS {
+                            tracing::warn!(
+                                request_id = self.request_id(),
+                                kv_id = message.id,
+                                blob_id = pending.blob_id.to_base64(),
+                                elapsed_ms,
+                                "slow Cursor Blob SET acknowledgement"
+                            );
+                        } else {
+                            tracing::debug!(
+                                request_id = self.request_id(),
+                                kv_id = message.id,
+                                blob_id = pending.blob_id.to_base64(),
+                                elapsed_ms,
+                                "Cursor acknowledged Blob SET"
+                            );
+                        }
                         self.inner.acked_blobs.lock().insert(pending.blob_id);
                         let _ = pending.result.send(Ok(()));
                     }
@@ -481,5 +553,77 @@ mod tests {
         }
         assert!(!map.lock().contains_key(&1));
         assert!(map.lock().contains_key(&2));
+    }
+
+    #[tokio::test]
+    async fn persist_many_stores_all_blobs_and_preserves_order() {
+        use prost::Message;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("blobs.db").display()
+        ))
+        .await
+        .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let trace = crate::cursor::services::observability::CursorTraceService::new(store.clone())
+            .recorder("persist-many-test");
+        let handle = TransportHandle::new(
+            "persist-many-test".into(),
+            tx,
+            Arc::new(crate::cursor::transport::OutputHub::default()),
+            trace,
+        );
+        let mut frames = handle.subscribe();
+        let sync = BlobSynchronizer::new("persist-many-test".into(), store.clone(), handle);
+
+        let sync_ack = sync.clone();
+        let ack_task = tokio::spawn(async move {
+            let mut kv_ids = Vec::new();
+            while kv_ids.len() < 3 {
+                let frame = frames.recv().await.unwrap();
+                let (_, payload) = crate::cursor::protocol::connect::decode_frames(&frame)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let server = pb::AgentServerMessage::decode(payload).unwrap();
+                if let Some(pb::agent_server_message::Message::KvServerMessage(kv)) = server.message
+                {
+                    kv_ids.push(kv.id);
+                }
+            }
+            // Acknowledge in reverse order to exercise concurrent SET handling.
+            for id in kv_ids.into_iter().rev() {
+                sync_ack
+                    .handle_client(pb::KvClientMessage {
+                        id,
+                        message: Some(pb::kv_client_message::Message::SetBlobResult(
+                            pb::SetBlobResult { error: None },
+                        )),
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let ids = sync
+            .persist_many(&[b"alpha", b"beta", b"alpha", b"gamma"])
+            .await
+            .unwrap();
+        ack_task.await.unwrap();
+
+        assert_eq!(
+            ids,
+            vec![
+                BlobId::digest(b"alpha"),
+                BlobId::digest(b"beta"),
+                BlobId::digest(b"alpha"),
+                BlobId::digest(b"gamma"),
+            ]
+        );
+        assert_eq!(store.get_blob(&ids[0]).await.unwrap().unwrap(), b"alpha");
+        assert_eq!(store.get_blob(&ids[1]).await.unwrap().unwrap(), b"beta");
+        assert_eq!(store.get_blob(&ids[3]).await.unwrap().unwrap(), b"gamma");
     }
 }

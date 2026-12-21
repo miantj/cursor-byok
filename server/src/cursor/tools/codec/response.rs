@@ -50,6 +50,11 @@ pub async fn client_event(
     };
     let pb::exec_client_message::Message::ShellStream(stream) = wire_result else {
         let entry = take(message.id, pending).await?;
+        if let pb::exec_client_message::Message::McpStateExecResult(mcp_state) = wire_result {
+            if let Some(pb::mcp_state_exec_result::Result::Success(success)) = &mcp_state.result {
+                pending.record_mcp_state(success).await;
+            }
+        }
         return match entry.stage {
             ExecStage::EditRead => advance_edit(entry, wire_result, pending).await,
             ExecStage::Direct | ExecStage::DynamicMcp(_) | ExecStage::EditWrite(_) => {

@@ -59,9 +59,18 @@ impl CheckpointWorker {
         let (failures, failure_receiver) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             while let Some(job) = receiver.recv().await {
+                let started = std::time::Instant::now();
+                let kind_name = match &job.kind {
+                    CheckpointKind::Settled(_) => "settled",
+                    CheckpointKind::ToolStarted { .. } => "tool_started",
+                    CheckpointKind::ToolSettled(_) => "tool_settled",
+                    CheckpointKind::Final { .. } => "final",
+                    CheckpointKind::Compaction { .. } => "compaction",
+                };
                 builder.record_context_tokens(job.context_tokens);
                 let presentation = job.presentation;
                 let ready = job.ready;
+                let step_count = presentation.steps.len();
                 let result = match job.kind {
                     CheckpointKind::Settled(checkpoint_id)
                     | CheckpointKind::ToolSettled(checkpoint_id) => {
@@ -119,6 +128,17 @@ impl CheckpointWorker {
                     }
                 };
 
+                let elapsed_ms = started.elapsed().as_millis();
+                if elapsed_ms >= 1_000 {
+                    tracing::warn!(
+                        request_id = handle.request_id(),
+                        kind = kind_name,
+                        step_count,
+                        elapsed_ms,
+                        failed = result.is_err(),
+                        "slow checkpoint worker job"
+                    );
+                }
                 let failed = result.is_err();
                 if let Some(ready) = ready {
                     let _ = ready.send(result);

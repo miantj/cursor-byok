@@ -15,8 +15,8 @@ use crate::{
         transport::TransportParent,
     },
     model::{
-        CanonicalMessage, ContentPart, ConversationId, MessageContent, Origin, PreparedRun,
-        PromptSpec, Role, RunAction, RunId, RunKind,
+        CanonicalMessage, CheckpointId, ContentPart, ConversationId, MessageContent, Origin,
+        PreparedRun, PromptSpec, Role, RunAction, RunId, RunKind,
     },
     store::{BlobId, Store},
     Error, Result,
@@ -258,7 +258,7 @@ pub(crate) async fn prepare(
         }
         Some(_) | None => store.ensure_conversation(&conversation_id).await?,
     };
-    let base_checkpoint_id = match input_id.as_deref() {
+    let anchored_checkpoint_id = match input_id.as_deref() {
         Some(input_id) => {
             store
                 .anchor_input(&conversation_id, input_id, proposed_base_checkpoint_id)
@@ -286,7 +286,7 @@ pub(crate) async fn prepare(
         Some(_) => None,
         None => Some(
             store
-                .load_checkpoint_messages_shared(base_checkpoint_id)
+                .load_checkpoint_messages_shared(anchored_checkpoint_id)
                 .await?,
         ),
     };
@@ -363,7 +363,7 @@ pub(crate) async fn prepare(
     let latest_request_context = request_context_message
         .clone()
         .or_else(|| prior_request_context.cloned());
-    let mut initial_messages = if compacting {
+    let initial_messages = if compacting {
         Vec::new()
     } else {
         match (turn_user.clone(), event_id) {
@@ -418,10 +418,16 @@ pub(crate) async fn prepare(
             }
         }
     };
-    let (base_checkpoint_id, reused) = store
-        .match_checkpoint_prefix(&conversation_id, base_checkpoint_id, &initial_messages)
-        .await?;
-    initial_messages.drain(..reused);
+    let (base_checkpoint_id, initial_messages) = resolve_replayed_base_checkpoint(
+        request_id,
+        &conversation_id,
+        store,
+        anchored_checkpoint_id,
+        proposed_base_checkpoint_id,
+        base_messages.as_deref(),
+        initial_messages,
+    )
+    .await?;
     let action = if compacting {
         RunAction::Compact
     } else if starts_turn {
@@ -757,6 +763,90 @@ fn exec_context(
         admin_command_denylist: request_context.admin_command_denylist.clone(),
         mcp_routes: context::meta_mcp_routes(request_context),
     }
+}
+
+async fn resolve_replayed_base_checkpoint(
+    request_id: &str,
+    conversation_id: &ConversationId,
+    store: &Store,
+    anchored_checkpoint_id: CheckpointId,
+    proposed_base_checkpoint_id: CheckpointId,
+    hydrated_base_messages: Option<&[std::sync::Arc<CanonicalMessage>]>,
+    initial_messages: Vec<CanonicalMessage>,
+) -> Result<(CheckpointId, Vec<CanonicalMessage>)> {
+    let (matched_checkpoint_id, reused) = store
+        .match_checkpoint_prefix(conversation_id, anchored_checkpoint_id, &initial_messages)
+        .await?;
+    let remaining_after_match = initial_messages[reused..].to_vec();
+    if proposed_base_checkpoint_id == anchored_checkpoint_id {
+        return Ok((matched_checkpoint_id, remaining_after_match));
+    }
+
+    let proposed_messages = match hydrated_base_messages {
+        Some(messages) => messages.to_vec(),
+        None => store
+            .load_checkpoint_messages_shared(proposed_base_checkpoint_id)
+            .await?
+            .to_vec(),
+    };
+    let matched_messages = store
+        .load_checkpoint_messages_shared(matched_checkpoint_id)
+        .await?;
+
+    let proposed_canonical: Vec<CanonicalMessage> = proposed_messages
+        .iter()
+        .map(|message| message.as_ref().clone())
+        .collect();
+    let proposed_projected = crate::model::project_messages(&proposed_canonical)?.len();
+
+    let mut matched_combined: Vec<CanonicalMessage> = matched_messages
+        .iter()
+        .map(|message| message.as_ref().clone())
+        .collect();
+    matched_combined.extend(remaining_after_match.iter().cloned());
+    let matched_projected = crate::model::project_messages(&matched_combined)?.len();
+
+    let runtime_already_committed = initial_messages.iter().any(|message| {
+        message.runtime_event_id.is_some() && message_present_in(&proposed_messages, message)
+    });
+
+    if proposed_projected > matched_projected
+        || (hydrated_base_messages.is_some() && runtime_already_committed)
+    {
+        let remaining = if runtime_already_committed {
+            Vec::new()
+        } else {
+            initial_messages
+                .into_iter()
+                .filter(|message| !message_present_in(&proposed_messages, message))
+                .collect()
+        };
+        tracing::info!(
+            request_id,
+            conversation_id = conversation_id.as_str(),
+            anchored_checkpoint_id = anchored_checkpoint_id.0,
+            matched_checkpoint_id = matched_checkpoint_id.0,
+            proposed_checkpoint_id = proposed_base_checkpoint_id.0,
+            matched_projected,
+            proposed_projected,
+            remaining_initial = remaining.len(),
+            "keeping newer proposed checkpoint instead of rolling back to stale input anchor"
+        );
+        return Ok((proposed_base_checkpoint_id, remaining));
+    }
+
+    Ok((matched_checkpoint_id, remaining_after_match))
+}
+
+fn message_present_in(
+    messages: &[std::sync::Arc<CanonicalMessage>],
+    target: &CanonicalMessage,
+) -> bool {
+    messages.iter().any(|existing| {
+        existing.message_id == target.message_id
+            || (target.runtime_event_id.is_some()
+                && existing.runtime_event_id == target.runtime_event_id)
+    })
 }
 
 #[cfg(test)]

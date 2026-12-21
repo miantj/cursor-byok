@@ -50,9 +50,12 @@ impl CheckpointBuilder {
                 )));
             }
         }
-        for message in wire_messages.iter().skip(roots.ids.len()) {
-            roots.ids.push(self.sync.persist(message, &[]).await?);
-            roots.generated.push(message.clone());
+        let new_messages = &wire_messages[roots.ids.len()..];
+        if !new_messages.is_empty() {
+            let slices: Vec<&[u8]> = new_messages.iter().map(Vec::as_slice).collect();
+            let new_ids = self.sync.persist_many(&slices).await?;
+            roots.ids.extend(new_ids);
+            roots.generated.extend(new_messages.iter().cloned());
         }
         Ok(roots.ids.clone())
     }
@@ -86,18 +89,19 @@ impl CheckpointBuilder {
             .as_ref()
             .and_then(|roots| roots.ids.first())
             .cloned();
+        let keep_first_system = wire_messages.first().is_some_and(|message| {
+            previous_system
+                .as_ref()
+                .is_some_and(|id| *id == BlobId::digest(message))
+        });
+        let start = usize::from(keep_first_system);
+        let to_persist: Vec<&[u8]> = wire_messages[start..].iter().map(Vec::as_slice).collect();
+        let persisted = self.sync.persist_many(&to_persist).await?;
         let mut ids = Vec::with_capacity(wire_messages.len());
-        for (index, message) in wire_messages.iter().enumerate() {
-            if index == 0
-                && previous_system
-                    .as_ref()
-                    .is_some_and(|id| *id == BlobId::digest(message))
-            {
-                ids.push(previous_system.clone().expect("checked system root"));
-            } else {
-                ids.push(self.sync.persist(message, &[]).await?);
-            }
+        if keep_first_system {
+            ids.push(previous_system.expect("checked system root"));
         }
+        ids.extend(persisted);
         self.roots = Some(RootFrontier {
             base_count: ids.len(),
             ids: ids.clone(),

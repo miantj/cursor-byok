@@ -13,6 +13,14 @@ use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Re
 
 use super::edit::EditWrite;
 
+pub(crate) type SharedMcpRoutes = Arc<Mutex<HashMap<(String, String), DiscoveredMcpRoute>>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct DiscoveredMcpRoute {
+    pub server_identifier: String,
+    pub route: McpRoute,
+}
+
 #[derive(Clone, Default)]
 pub struct CursorToolRuntime {
     next_id: Arc<AtomicU32>,
@@ -20,6 +28,7 @@ pub struct CursorToolRuntime {
     interactions: Arc<Mutex<HashMap<u32, PendingInteraction>>>,
     completed: Arc<Mutex<HashMap<u32, String>>>,
     interrupted: Arc<Mutex<HashSet<u32>>>,
+    mcp_routes: SharedMcpRoutes,
 }
 
 pub(crate) struct PendingExec {
@@ -120,13 +129,72 @@ pub(crate) struct PendingInteraction {
 
 impl CursorToolRuntime {
     pub(crate) fn next_run(&self) -> Self {
+        self.next_run_with_mcp_routes(self.mcp_routes.clone())
+    }
+
+    pub(crate) fn next_run_with_mcp_routes(&self, mcp_routes: SharedMcpRoutes) -> Self {
         Self {
             next_id: self.next_id.clone(),
             execs: Arc::new(Mutex::new(HashMap::new())),
             interactions: Arc::new(Mutex::new(HashMap::new())),
             completed: Arc::new(Mutex::new(HashMap::new())),
             interrupted: self.interrupted.clone(),
+            mcp_routes,
         }
+    }
+
+    pub(crate) async fn record_mcp_state(&self, state: &pb::McpStateSuccess) {
+        let mut routes = self.mcp_routes.lock().await;
+        for server in &state.servers {
+            if server.server_identifier.trim().is_empty() {
+                continue;
+            }
+            for tool in &server.tools {
+                if tool.tool_name.trim().is_empty() {
+                    continue;
+                }
+                let name = if tool.name.trim().is_empty() {
+                    format!("{}-{}", server.server_identifier, tool.tool_name)
+                } else {
+                    tool.name.clone()
+                };
+                let provider_identifier = if !tool.provider_identifier.trim().is_empty() {
+                    tool.provider_identifier.clone()
+                } else if !server.server_name.trim().is_empty() {
+                    server.server_name.clone()
+                } else {
+                    server.server_identifier.clone()
+                };
+                let discovered = DiscoveredMcpRoute {
+                    server_identifier: server.server_identifier.clone(),
+                    route: McpRoute {
+                        name,
+                        provider_identifier,
+                        tool_name: tool.tool_name.clone(),
+                        description: tool.description.clone(),
+                    },
+                };
+                routes.insert(
+                    (server.server_identifier.clone(), tool.tool_name.clone()),
+                    discovered.clone(),
+                );
+                if !server.server_name.trim().is_empty()
+                    && server.server_name != server.server_identifier
+                {
+                    routes
+                        .entry((server.server_name.clone(), tool.tool_name.clone()))
+                        .or_insert(discovered);
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn mcp_route(&self, server: &str, tool: &str) -> Option<DiscoveredMcpRoute> {
+        self.mcp_routes
+            .lock()
+            .await
+            .get(&(server.to_string(), tool.to_string()))
+            .cloned()
     }
 
     pub async fn reserve_exec(&self, call: &ToolCall, context: &ExecContext) -> Result<u32> {

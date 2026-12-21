@@ -542,6 +542,180 @@ async fn recovery_rejects_a_kv_get_payload_whose_hash_does_not_match_the_blob_id
         .contains("Blob hash mismatch"));
 }
 
+#[tokio::test]
+async fn replaying_anchored_user_message_with_newer_conversation_state_preserves_progress_without_shrinking(
+) {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    // Attempt 1, cycle 1: tool round 1 (will complete and settle into Cursor's checkpoint).
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "model-1".into(),
+        },
+        ModelEvent::ToolCallStart {
+            index: 0,
+            call_id: "read-1".into(),
+            name: "Read".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: "{\"path\":\"/tmp/a\"}".into(),
+        },
+        ModelEvent::ToolCallEnd { index: 0 },
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]);
+    // Attempt 1, cycle 2: tool round 2 (client will disconnect before returning result).
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "model-2".into(),
+        },
+        ModelEvent::ToolCallStart {
+            index: 0,
+            call_id: "read-2".into(),
+            name: "Read".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 0,
+            delta: "{\"path\":\"/tmp/b\"}".into(),
+        },
+        ModelEvent::ToolCallEnd { index: 0 },
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]);
+    // Attempt 2 (replayed UserMessageAction with the settled 4-root ConversationStateStructure):
+    provider.push(vec![
+        ModelEvent::Start {
+            model_call_id: "model-3".into(),
+        },
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("recovered after replay".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+
+    let first = registry.get_or_create("replay-attempt-1").await.unwrap();
+    let mut first_output = first.subscribe();
+    first
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(start_request()),
+        })
+        .await
+        .unwrap();
+    let mut first_seqno = 1;
+    let mut replied_read_1 = false;
+    let settled_after_round_1 = loop {
+        let server = next_message(&mut first_output).await;
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                acknowledge(&first, &mut first_seqno, kv.id).await;
+            }
+            Some(pb::agent_server_message::Message::ExecServerMessage(exec)) if !replied_read_1 => {
+                replied_read_1 = true;
+                first
+                    .command(TransportCommand::Append {
+                        seqno: first_seqno,
+                        message: Box::new(read_result(exec.id)),
+                    })
+                    .await
+                    .unwrap();
+                first_seqno += 1;
+            }
+            Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(state))
+                if replied_read_1
+                    && state.pending_tool_calls.is_empty()
+                    && state.root_prompt_messages_json.len() >= 4 =>
+            {
+                break state;
+            }
+            _ => {}
+        }
+    };
+    first.disconnect().await;
+
+    // Replay the exact same UserMessageAction ("user-1") carrying the newer settled state.
+    let replay = registry.get_or_create("replay-attempt-2").await.unwrap();
+    let mut replay_output = replay.subscribe();
+    let mut replay_request = start_request();
+    if let Some(pb::agent_client_message::Message::RunRequest(req)) =
+        replay_request.message.as_mut()
+    {
+        req.run_id = Some("replay-attempt-2".into());
+        req.conversation_state = Some(settled_after_round_1.clone());
+    }
+    replay
+        .command(TransportCommand::Append {
+            seqno: 0,
+            message: Box::new(replay_request),
+        })
+        .await
+        .unwrap();
+    let mut replay_seqno = 1;
+    let mut saw_turn_ended = false;
+    let mut last_checkpoint_roots = 0usize;
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), replay_output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+        if flags & connect::END_STREAM_FLAG != 0 {
+            let end_json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert!(
+                end_json.get("error").is_none(),
+                "replayed turn must not fail with history shrink error: {end_json}"
+            );
+            break;
+        }
+        let server = pb::AgentServerMessage::decode(payload).unwrap();
+        match server.message {
+            Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
+                acknowledge(&replay, &mut replay_seqno, kv.id).await;
+            }
+            Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(state)) => {
+                last_checkpoint_roots = state.root_prompt_messages_json.len();
+            }
+            Some(pb::agent_server_message::Message::InteractionUpdate(update))
+                if matches!(
+                    update.message,
+                    Some(pb::interaction_update::Message::TurnEnded(_))
+                ) =>
+            {
+                saw_turn_ended = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_turn_ended, "replayed turn should complete cleanly");
+    assert!(
+        last_checkpoint_roots > settled_after_round_1.root_prompt_messages_json.len(),
+        "final checkpoint must grow monotonically beyond the replayed frontier"
+    );
+
+    let requests = provider.requests();
+    let replay_provider_req = requests.last().expect("expected replay provider call");
+    let tool_results = replay_provider_req
+        .history
+        .iter()
+        .filter(|message| message.role == cursor_server::model::Role::Tool)
+        .count();
+    assert_eq!(
+        tool_results, 1,
+        "replayed turn must preserve the already-committed tool round"
+    );
+}
+
 fn start_request() -> pb::AgentClientMessage {
     pb::AgentClientMessage {
         message: Some(pb::agent_client_message::Message::RunRequest(

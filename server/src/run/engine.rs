@@ -1239,11 +1239,19 @@ pub(super) async fn wait_for_state_ready(
     ready: tokio::sync::oneshot::Receiver<Result<(), RunOutcome>>,
     cancellation: &CancellationToken,
 ) -> std::result::Result<(), RunOutcome> {
+    let started = std::time::Instant::now();
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(RunOutcome::Cancelled),
         result = ready => result,
     };
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= 1_000 {
+        tracing::warn!(
+            elapsed_ms,
+            "slow checkpoint commit barrier before continuing run"
+        );
+    }
     match result {
         Ok(result) => result,
         Err(_) => Err(client_failure()),

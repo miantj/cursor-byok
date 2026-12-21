@@ -411,6 +411,139 @@ async fn unknown_mcp_descriptor_returns_a_tool_error_without_client_discovery() 
 }
 
 #[tokio::test]
+async fn get_mcp_tools_registers_routes_for_subsequent_call_mcp_tool() {
+    let runtime = CursorToolRuntime::default();
+    let dispatcher = ToolDispatcher::new(runtime.clone());
+    let completed = HashSet::new();
+    let started = HashSet::new();
+    let mut discovery = call("get-mcp-1", "GetMcpTools");
+    discovery.arguments = json!({});
+
+    let dispatched = dispatcher
+        .start_batch(
+            &[discovery],
+            ToolBatchState {
+                completed: &completed,
+                started: &started,
+                response_text: "",
+                response_thinking: "",
+            },
+            &[],
+            &BTreeMap::new(),
+            &exec_context(),
+        )
+        .await
+        .unwrap();
+    let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) =
+        dispatched[0].messages[1].message.as_ref()
+    else {
+        panic!("expected GetMcpTools exec request");
+    };
+
+    let event = codec::client_event(
+        &pb::ExecClientMessage {
+            id: exec.id,
+            message: Some(pb::exec_client_message::Message::McpStateExecResult(
+                pb::McpStateExecResult {
+                    result: Some(pb::mcp_state_exec_result::Result::Success(
+                        pb::McpStateSuccess {
+                            servers: vec![pb::McpStateServer {
+                                server_name: "codegraph".into(),
+                                server_identifier: "user-codegraph".into(),
+                                status: Some("connected".into()),
+                                tools: vec![pb::McpToolDefinition {
+                                    name: String::new(),
+                                    provider_identifier: String::new(),
+                                    tool_name: "codegraph_explore".into(),
+                                    description: "Explore codebase".into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                        },
+                    )),
+                },
+            )),
+            ..Default::default()
+        },
+        &runtime,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(event, codec::ClientExecEvent::Completed(_)));
+
+    // Calling by exact server_identifier with an empty ExecContext.mcp_routes must succeed.
+    let mut exact = call("call-mcp-1", "CallMcpTool");
+    exact.arguments = json!({
+        "server": "user-codegraph",
+        "toolName": "codegraph_explore",
+        "arguments": {"query": "router"}
+    });
+    let exact_dispatched = dispatcher
+        .start_batch(
+            &[exact],
+            ToolBatchState {
+                completed: &completed,
+                started: &started,
+                response_text: "",
+                response_thinking: "",
+            },
+            &[],
+            &BTreeMap::new(),
+            &exec_context(),
+        )
+        .await
+        .unwrap();
+    assert!(exact_dispatched[0].completion.is_none());
+    let Some(pb::agent_server_message::Message::ExecServerMessage(mcp_exec)) =
+        exact_dispatched[0].messages[1].message.as_ref()
+    else {
+        panic!("expected CallMcpTool exec request after GetMcpTools discovery");
+    };
+    let Some(pb::exec_server_message::Message::McpArgs(args)) = mcp_exec.message.as_ref() else {
+        panic!("expected McpArgs");
+    };
+    assert_eq!(args.server_identifier, "user-codegraph");
+    assert_eq!(args.provider_identifier, "codegraph");
+    assert_eq!(args.name, "user-codegraph-codegraph_explore");
+    assert_eq!(args.tool_name, "codegraph_explore");
+
+    // Calling by server_name alias should resolve to the canonical server_identifier.
+    let mut alias = call("call-mcp-2", "CallMcpTool");
+    alias.arguments = json!({
+        "server": "codegraph",
+        "toolName": "codegraph_explore",
+        "arguments": {"query": "router"}
+    });
+    let alias_dispatched = dispatcher
+        .start_batch(
+            &[alias],
+            ToolBatchState {
+                completed: &completed,
+                started: &started,
+                response_text: "",
+                response_thinking: "",
+            },
+            &[],
+            &BTreeMap::new(),
+            &exec_context(),
+        )
+        .await
+        .unwrap();
+    assert!(alias_dispatched[0].completion.is_none());
+    let Some(pb::agent_server_message::Message::ExecServerMessage(alias_exec)) =
+        alias_dispatched[0].messages[1].message.as_ref()
+    else {
+        panic!("expected CallMcpTool exec request via server_name alias");
+    };
+    let Some(pb::exec_server_message::Message::McpArgs(alias_args)) = alias_exec.message.as_ref()
+    else {
+        panic!("expected McpArgs for alias");
+    };
+    assert_eq!(alias_args.server_identifier, "user-codegraph");
+}
+
+#[tokio::test]
 async fn invalid_tool_arguments_complete_as_tool_errors() {
     let dispatcher = ToolDispatcher::new(CursorToolRuntime::default());
     let completed = HashSet::new();

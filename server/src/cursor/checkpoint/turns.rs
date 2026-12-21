@@ -32,11 +32,18 @@ impl CheckpointBuilder {
                 .collect();
         };
         let changed = !presentation.steps.is_empty();
-        for step in &presentation.steps {
-            let mut encoded = Vec::new();
-            step.encode(&mut encoded)?;
-            let id = self.sync.persist(&encoded, &[]).await?;
-            turn.current.steps.push(id.as_bytes().to_vec());
+        if changed {
+            let mut encoded_steps = Vec::with_capacity(presentation.steps.len());
+            for step in &presentation.steps {
+                let mut encoded = Vec::new();
+                step.encode(&mut encoded)?;
+                encoded_steps.push(encoded);
+            }
+            let slices: Vec<&[u8]> = encoded_steps.iter().map(Vec::as_slice).collect();
+            let step_ids = self.sync.persist_many(&slices).await?;
+            for id in step_ids {
+                turn.current.steps.push(id.as_bytes().to_vec());
+            }
         }
         if changed || turn.current_id.is_none() {
             let wrapper = pb::ConversationTurnStructure {

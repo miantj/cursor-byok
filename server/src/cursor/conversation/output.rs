@@ -118,10 +118,44 @@ impl ConversationOutput {
         let superseded = self.superseded.clone();
         let result = tokio::select! {
             biased;
-            _ = superseded.cancelled() => Ok(RunFinish::Transport(TransportFinish::Cancelled)),
-            _ = cancellation.cancelled() => Ok(RunFinish::Transport(TransportFinish::Cancelled)),
+            _ = superseded.cancelled() => {
+                tracing::info!(
+                    request_id = self.handle.request_id(),
+                    conversation_id = self.context.exec.conversation_id,
+                    run_id = %self.run.run_id(),
+                    "ConversationOutput stopping because generation was superseded or disconnected"
+                );
+                Ok(RunFinish::Transport(TransportFinish::Cancelled))
+            }
+            _ = cancellation.cancelled() => {
+                tracing::info!(
+                    request_id = self.handle.request_id(),
+                    conversation_id = self.context.exec.conversation_id,
+                    run_id = %self.run.run_id(),
+                    "ConversationOutput stopping because Run was cancelled"
+                );
+                Ok(RunFinish::Transport(TransportFinish::Cancelled))
+            }
             result = self.run_inner() => match result {
-                Err(Error::Cancelled) => Ok(RunFinish::Transport(TransportFinish::Cancelled)),
+                Err(Error::Cancelled) => {
+                    tracing::info!(
+                        request_id = self.handle.request_id(),
+                        conversation_id = self.context.exec.conversation_id,
+                        run_id = %self.run.run_id(),
+                        "ConversationOutput inner loop cancelled"
+                    );
+                    Ok(RunFinish::Transport(TransportFinish::Cancelled))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        request_id = self.handle.request_id(),
+                        conversation_id = self.context.exec.conversation_id,
+                        run_id = %self.run.run_id(),
+                        %error,
+                        "ConversationOutput inner loop exited with error"
+                    );
+                    Err(error)
+                }
                 result => result,
             },
         };

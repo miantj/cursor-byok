@@ -5,7 +5,9 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
-    cursor::{prompting::PromptCompiler, transport::TransportHandle},
+    cursor::{
+        prompting::PromptCompiler, tools::runtime::SharedMcpRoutes, transport::TransportHandle,
+    },
     model::{ConversationId, RunId},
     network::NetworkClients,
     provider::Provider,
@@ -37,6 +39,7 @@ struct RegistryInner {
     pending: Mutex<HashMap<ConversationId, PendingMessages>>,
     /// User-stop mark. `None` means the cancelled turn had no user message id.
     stopped: Mutex<HashMap<ConversationId, Option<String>>>,
+    mcp_routes: Mutex<HashMap<ConversationId, SharedMcpRoutes>>,
     changed: Notify,
     pub dependencies: ConversationDependencies,
 }
@@ -61,6 +64,7 @@ impl ConversationRegistry {
                 current: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
                 stopped: Mutex::new(HashMap::new()),
+                mcp_routes: Mutex::new(HashMap::new()),
                 changed: Notify::new(),
                 dependencies: ConversationDependencies {
                     store,
@@ -246,6 +250,16 @@ impl ConversationRegistry {
             .remove(conversation_id)
             .map(|mut pending| pending.drain().collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) async fn mcp_routes(&self, conversation_id: &ConversationId) -> SharedMcpRoutes {
+        self.inner
+            .mcp_routes
+            .lock()
+            .await
+            .entry(conversation_id.clone())
+            .or_default()
+            .clone()
     }
 
     pub async fn shutdown(&self) {

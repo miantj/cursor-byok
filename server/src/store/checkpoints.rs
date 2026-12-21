@@ -5,7 +5,10 @@ use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, Transaction};
 
 use crate::{
-    model::{CanonicalMessage, CheckpointId, ConversationId, RunId},
+    model::{
+        project_messages, CanonicalMessage, CheckpointId, ConversationId, ProjectedContent,
+        ProjectedMessage, Role, RunId,
+    },
     Error, Result,
 };
 
@@ -190,48 +193,67 @@ impl Store {
         let current_messages = self
             .load_checkpoint_messages_shared_tx(&mut tx, current)
             .await?;
-        let extends_current = messages.len() >= current_messages.len()
-            && messages
+        if let Some(suffix_start) = projected_extension_start(&messages, &current_messages) {
+            if suffix_start == messages.len() {
+                tx.commit().await?;
+                return Ok(current);
+            }
+            let additions: Vec<CanonicalMessage> = messages[suffix_start..]
                 .iter()
-                .zip(current_messages.iter())
-                .all(|(left, right)| left.as_ref() == right.as_ref());
-        let (parent, additions): (CheckpointId, Vec<CanonicalMessage>) = if extends_current {
-            (
-                current,
-                messages[current_messages.len()..]
-                    .iter()
-                    .map(|message| message.as_ref().clone())
-                    .collect(),
-            )
-        } else {
-            let root: i64 = sqlx::query_scalar(
+                .map(|message| message.as_ref().clone())
+                .collect();
+            let extended_digest =
+                message_digest_shared(current_messages.clone(), additions.clone()).await?;
+            if let Some(existing) = sqlx::query_scalar::<_, i64>(
                 "SELECT checkpoint_id FROM conversation_checkpoints
-                 WHERE conversation_id = ? AND parent_checkpoint_id IS NULL",
+                 WHERE conversation_id = ? AND state_digest = ?",
             )
             .bind(conversation_id.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-            (
-                CheckpointId(root),
-                messages
-                    .iter()
-                    .map(|message| message.as_ref().clone())
-                    .collect(),
+            .bind(extended_digest.as_slice())
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                tx.commit().await?;
+                return Ok(CheckpointId(existing));
+            }
+            let checkpoint = Self::insert_checkpoint_tx(
+                &mut tx,
+                conversation_id,
+                current,
+                &additions,
+                extended_digest,
             )
-        };
-        let checkpoint =
-            Self::insert_checkpoint_tx(&mut tx, conversation_id, parent, &additions, digest)
-                .await?;
-        tx.commit().await?;
-        if extends_current {
+            .await?;
+            tx.commit().await?;
             self.checkpoint_cache.put_extended(
                 checkpoint,
                 &current_messages,
                 additions.into_iter(),
             );
-        } else {
-            self.checkpoint_cache.put(checkpoint, messages);
+            return Ok(checkpoint);
         }
+
+        let root: i64 = sqlx::query_scalar(
+            "SELECT checkpoint_id FROM conversation_checkpoints
+             WHERE conversation_id = ? AND parent_checkpoint_id IS NULL",
+        )
+        .bind(conversation_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let additions: Vec<CanonicalMessage> = messages
+            .iter()
+            .map(|message| message.as_ref().clone())
+            .collect();
+        let checkpoint = Self::insert_checkpoint_tx(
+            &mut tx,
+            conversation_id,
+            CheckpointId(root),
+            &additions,
+            digest,
+        )
+        .await?;
+        tx.commit().await?;
+        self.checkpoint_cache.put(checkpoint, messages);
         Ok(checkpoint)
     }
 
@@ -511,6 +533,125 @@ fn message_digest_iter<'a>(
     Ok(hasher.finalize().into())
 }
 
+fn projected_extension_start(
+    incoming: &[Arc<CanonicalMessage>],
+    current: &[Arc<CanonicalMessage>],
+) -> Option<usize> {
+    if incoming.len() >= current.len()
+        && incoming
+            .iter()
+            .zip(current.iter())
+            .all(|(left, right)| left.as_ref() == right.as_ref())
+    {
+        return Some(current.len());
+    }
+    if current.is_empty() {
+        return None;
+    }
+    let incoming_canonical: Vec<CanonicalMessage> = incoming
+        .iter()
+        .map(|message| message.as_ref().clone())
+        .collect();
+    let current_canonical: Vec<CanonicalMessage> = current
+        .iter()
+        .map(|message| message.as_ref().clone())
+        .collect();
+    let incoming_projected = project_messages(&incoming_canonical).ok()?;
+    let current_projected = project_messages(&current_canonical).ok()?;
+    if incoming_projected.len() < current_projected.len() {
+        return None;
+    }
+    if !incoming_projected
+        .iter()
+        .zip(current_projected.iter())
+        .all(|(left, right)| projected_messages_equivalent(left, right))
+    {
+        return None;
+    }
+    if incoming_projected.len() == current_projected.len() {
+        return Some(incoming.len());
+    }
+    // Cursor-hydrated histories decode 1:1 with projected messages (each assistant
+    // message already contains all calls for its round). Only slice a suffix when
+    // incoming has that 1:1 mapping so canonical offsets stay exact.
+    (incoming_projected.len() == incoming.len()).then_some(current_projected.len())
+}
+
+fn projected_messages_equivalent(incoming: &ProjectedMessage, current: &ProjectedMessage) -> bool {
+    if incoming.role != current.role {
+        return false;
+    }
+    let is_cursor_hydrated_id = incoming.message_id.starts_with("cursor-root:");
+    match incoming.role {
+        Role::System => {
+            incoming.message_id == current.message_id && incoming.content == current.content
+        }
+        Role::User => {
+            let identity_pinned = incoming.message_id.starts_with("runtime:")
+                || incoming.message_id.starts_with("request-context:")
+                || current.message_id.starts_with("runtime:")
+                || current.message_id.starts_with("request-context:");
+            if identity_pinned || !is_cursor_hydrated_id {
+                incoming.message_id == current.message_id && incoming.content == current.content
+            } else {
+                incoming.content == current.content
+            }
+        }
+        Role::Assistant => {
+            if !is_cursor_hydrated_id && incoming.message_id != current.message_id {
+                return false;
+            }
+            match (&incoming.content, &current.content) {
+                (
+                    ProjectedContent::Assistant {
+                        text: left_text,
+                        thinking: left_thinking,
+                        replay_state: left_replay,
+                        calls: left_calls,
+                    },
+                    ProjectedContent::Assistant {
+                        text: right_text,
+                        thinking: right_thinking,
+                        replay_state: right_replay,
+                        calls: right_calls,
+                    },
+                ) => {
+                    left_text == right_text
+                        && left_thinking == right_thinking
+                        && left_replay == right_replay
+                        && left_calls.len() == right_calls.len()
+                        && left_calls
+                            .iter()
+                            .zip(right_calls.iter())
+                            .all(|(left, right)| {
+                                left.call_id == right.call_id
+                                    && left.name == right.name
+                                    && left.arguments == right.arguments
+                            })
+                }
+                _ => false,
+            }
+        }
+        Role::Tool => {
+            if !is_cursor_hydrated_id && incoming.message_id != current.message_id {
+                return false;
+            }
+            match (&incoming.content, &current.content) {
+                (ProjectedContent::ToolResult(left), ProjectedContent::ToolResult(right)) => {
+                    left.call_id == right.call_id
+                        && left.name == right.name
+                        && left.content == right.content
+                        && left.is_error == right.is_error
+                        && (left.image.is_none() || left.image == right.image)
+                        && (left.provider_parts.is_empty()
+                            || left.provider_parts == right.provider_parts)
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -710,5 +851,194 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((matched, count), (c3, 2));
+    }
+
+    #[tokio::test]
+    async fn import_checkpoint_reuses_current_when_cursor_hydrated_history_matches_projection() {
+        let (_dir, store) = temp_store().await;
+        let conversation = ConversationId::new("conv-hydrated-reuse");
+        let root = store.ensure_conversation(&conversation).await.unwrap();
+        let claimed = store
+            .claim_run(&prepared_run("run-1", &conversation, root))
+            .await
+            .unwrap();
+
+        let rc = CanonicalMessage::text(
+            "request-context:event-1",
+            Role::User,
+            Origin::Prompt,
+            "<user_info>macOS</user_info>",
+        );
+        let runtime = CanonicalMessage {
+            message_id: "runtime:event-1".into(),
+            role: Role::User,
+            origin: Origin::Runtime,
+            content: crate::model::MessageContent::Parts {
+                parts: vec![crate::model::ContentPart::Text {
+                    text: "inspect".into(),
+                }],
+            },
+            runtime_event_id: Some("event-1".into()),
+        };
+        let cp1 = store
+            .append_checkpoint(&conversation, &claimed.run_id, root, &[rc, runtime])
+            .await
+            .unwrap();
+
+        let round_id = ToolRoundId::new("round-multi");
+        store
+            .create_tool_round(
+                &round_id,
+                &claimed.run_id,
+                cp1,
+                &ToolRoundAssistant {
+                    text: String::new(),
+                    thinking: "checking files".into(),
+                    model_call_id: "model-1".into(),
+                    replay_state: None,
+                },
+                &[
+                    ToolCall {
+                        index: 1,
+                        call_id: "call-a".into(),
+                        model_call_id: "model-1".into(),
+                        name: "Read".into(),
+                        arguments_text: r#"{"path":"a.rs"}"#.into(),
+                        arguments: serde_json::json!({"path": "a.rs"}),
+                        argument_error: None,
+                    },
+                    ToolCall {
+                        index: 2,
+                        call_id: "call-b".into(),
+                        model_call_id: "model-1".into(),
+                        name: "Read".into(),
+                        arguments_text: r#"{"path":"b.rs"}"#.into(),
+                        arguments: serde_json::json!({"path": "b.rs"}),
+                        argument_error: None,
+                    },
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .commit_tool_result(
+                &conversation,
+                &claimed.run_id,
+                &round_id,
+                &ToolResult {
+                    call_id: "call-a".into(),
+                    content: "contents-a".into(),
+                    is_error: false,
+                    image: None,
+                },
+            )
+            .await
+            .unwrap();
+        let settled = store
+            .commit_tool_result(
+                &conversation,
+                &claimed.run_id,
+                &round_id,
+                &ToolResult {
+                    call_id: "call-b".into(),
+                    content: "contents-b".into(),
+                    is_error: false,
+                    image: None,
+                },
+            )
+            .await
+            .unwrap();
+        let final_cp = store
+            .append_checkpoint(
+                &conversation,
+                &claimed.run_id,
+                settled.checkpoint_id,
+                &[CanonicalMessage {
+                    message_id: "final-1".into(),
+                    role: Role::Assistant,
+                    origin: Origin::Assistant,
+                    content: crate::model::MessageContent::Assistant {
+                        text: "done".into(),
+                        thinking: String::new(),
+                        tool_round_id: None,
+                        replay_state: None,
+                        tool_calls: Vec::new(),
+                    },
+                    runtime_event_id: None,
+                }],
+            )
+            .await
+            .unwrap();
+
+        let stored = store.load_checkpoint_messages(final_cp).await.unwrap();
+        let wire = crate::cursor::checkpoint::messages::stable_messages(
+            "system prompt",
+            &stored,
+            "test-model",
+        )
+        .unwrap();
+        let hydrated: Vec<CanonicalMessage> = wire
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(ordinal, bytes)| {
+                let id = format!(
+                    "cursor-root:{}:{ordinal}",
+                    crate::store::BlobId::digest(bytes).to_base64()
+                );
+                crate::cursor::checkpoint::messages::decode(bytes, id).unwrap()
+            })
+            .collect();
+
+        let rows_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoint_messages")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        let imported = store
+            .import_checkpoint(&conversation, &hydrated)
+            .await
+            .unwrap();
+        let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoint_messages")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            imported, final_cp,
+            "hydrated round-trip must reuse current checkpoint without re-importing under root"
+        );
+        assert_eq!(
+            rows_after, rows_before,
+            "reusing current checkpoint must not insert duplicate checkpoint_messages rows"
+        );
+
+        // Extending the hydrated history by 1 message should attach under current with only 1 new row.
+        let mut extended = hydrated;
+        extended.push(CanonicalMessage::text(
+            "cursor-root:extra:99",
+            Role::User,
+            Origin::User,
+            "official follow-up",
+        ));
+        let extended_cp = store
+            .import_checkpoint(&conversation, &extended)
+            .await
+            .unwrap();
+        let parent_id: i64 = sqlx::query_scalar(
+            "SELECT parent_checkpoint_id FROM conversation_checkpoints WHERE checkpoint_id = ?",
+        )
+        .bind(extended_cp.0)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let added_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM checkpoint_messages WHERE checkpoint_id = ?")
+                .bind(extended_cp.0)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(CheckpointId(parent_id), final_cp);
+        assert_eq!(added_rows, 1);
     }
 }

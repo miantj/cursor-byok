@@ -142,6 +142,11 @@ impl ConversationRuntime {
                         None => {
                             handle.mark_disconnected();
                             if let Some(generation) = current.as_ref() {
+                                tracing::info!(
+                                    request_id = handle.request_id(),
+                                    generation = generation.id,
+                                    "transport command channel closed while generation active"
+                                );
                                 generation.superseded.cancel();
                                 if let Some(run) = generation.run.lock().clone() {
                                     run.cancel();
@@ -155,15 +160,6 @@ impl ConversationRuntime {
                 match command {
                     TransportCommand::Disconnect => {
                         handle.mark_disconnected();
-                        if let Some(generation) = current.as_ref() {
-                            generation.superseded.cancel();
-                            if let Some(run) = generation.run.lock().clone() {
-                                run.cancel();
-                            }
-                            for id in generation.tool_runtime.drain_running().await {
-                                let _ = handle.emit(&codec::abort(id));
-                            }
-                        }
                         let turn_completed = waiting_for_action
                             || current.as_ref().is_some_and(|generation| {
                                 generation
@@ -172,6 +168,22 @@ impl ConversationRuntime {
                                     .as_ref()
                                     .is_none_or(|run| run.phase() != RunPhase::Running)
                             });
+                        if let Some(generation) = current.as_ref() {
+                            if !turn_completed {
+                                tracing::info!(
+                                    request_id = handle.request_id(),
+                                    generation = generation.id,
+                                    "client disconnected while generation active"
+                                );
+                            }
+                            generation.superseded.cancel();
+                            if let Some(run) = generation.run.lock().clone() {
+                                run.cancel();
+                            }
+                            for id in generation.tool_runtime.drain_running().await {
+                                let _ = handle.emit(&codec::abort(id));
+                            }
+                        }
                         if turn_completed {
                             super::finish_success(&handle);
                         } else {
@@ -595,6 +607,12 @@ async fn start_generation(
     request: pb::AgentRunRequest,
 ) {
     let previous_finished = if let Some(previous) = current.take() {
+        tracing::info!(
+            request_id = handle.request_id(),
+            previous_generation = previous.id,
+            next_generation = *next_generation,
+            "superseding active generation with new RunRequest"
+        );
         previous.superseded.cancel();
         if let Some(run) = previous.run.lock().clone() {
             run.cancel();
@@ -609,7 +627,19 @@ async fn start_generation(
     let (results, result_receiver) = tool_result_channel();
     let (runtime_actions, runtime_action_receiver) =
         mpsc::unbounded_channel::<pb::ConversationAction>();
-    let tool_runtime = tool_runtime_factory.next_run();
+    let tool_runtime = match request
+        .conversation_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    {
+        Some(conversation_id) => {
+            let mcp_routes = registry
+                .mcp_routes(&crate::model::ConversationId::new(conversation_id))
+                .await;
+            tool_runtime_factory.next_run_with_mcp_routes(mcp_routes)
+        }
+        None => tool_runtime_factory.next_run(),
+    };
     let tools = ToolDispatcher::with_results(
         tool_runtime.clone(),
         results.clone(),

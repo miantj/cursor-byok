@@ -23,10 +23,14 @@ pub(super) async fn start(
         "callmcptool" => {
             let server = required(call, "server")?;
             let tool = required(call, "toolName")?;
-            let Some(route) = context
+            let (resolved_server, route) = if let Some(route) = context
                 .mcp_routes
                 .get(&(server.to_string(), tool.to_string()))
-            else {
+            {
+                (server.to_string(), route.clone())
+            } else if let Some(discovered) = runtime.mcp_route(server, tool).await {
+                (discovered.server_identifier, discovered.route)
+            } else {
                 return Ok(ToolStart {
                     messages: Vec::new(),
                     completion: Some(result::mcp_failure(
@@ -36,7 +40,7 @@ pub(super) async fn start(
                 });
             };
             let id = runtime.reserve_exec(call, context).await?;
-            match codec::mcp_meta_request(id, call, server, route) {
+            match codec::mcp_meta_request(id, call, &resolved_server, &route) {
                 Ok(message) => message,
                 Err(error) => {
                     runtime.discard_exec(id).await;
