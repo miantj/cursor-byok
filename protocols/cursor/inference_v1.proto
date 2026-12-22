@@ -179,10 +179,37 @@ message RunInferencePromptModelMetadata {
   string prompt_version = 2;
   optional int32 agent_token_limit = 32;
   string persona = 35;
+  map<string, RunInferenceFlagValue> feature_flags = 36;
   optional string effort_level = 39;
   bool supports_assistant_message_prefill = 40;
   bool enable_line_numbers = 41;
   string self_identity_name = 44;
+  repeated RunInferenceAgentModeConfig agent_mode_configs = 46;
+  optional bool use_new_plan_mode_prompts = 47;
+  optional RunInferenceAskQuestionConfig ask_question_config = 48;
+}
+
+message RunInferenceFlagValue {
+  oneof value {
+    bool bool_value = 1;
+    double number_value = 2;
+    string string_value = 3;
+  }
+}
+
+message RunInferenceAgentModeConfig {
+  string mode_id = 1;
+  bool enable_ask_question_tool = 2;
+  optional RunInferenceSwitchModeToolConfig switch_mode_tool_config = 3;
+}
+
+message RunInferenceSwitchModeToolConfig {
+  repeated string target_modes = 1;
+}
+
+message RunInferenceAskQuestionConfig {
+  string tool_name = 1;
+  bool auto_reject_first = 2;
 }
 
 message RunInferenceInvocationResponse {

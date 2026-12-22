@@ -28,6 +28,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     api::cursor::proxy::remove_hop_by_hop_headers,
+    cursor::{
+        protocol::connect::{encode_error_end_stream, ConnectCode, ConnectStreamError},
+        services::observability::CursorTraceRecorder,
+    },
     local_app::proxy_host_allowed,
     model::ModelConfig,
     network::NetworkClients,
@@ -59,12 +63,78 @@ pub enum BidiAppendRoute {
     NotRunInference,
 }
 
+pub enum SseRoute {
+    Byok(axum::response::Response<axum::body::Body>),
+    Official(OfficialSseTrace),
+    Passthrough,
+}
+
+pub struct OfficialSseTrace {
+    trace: CursorTraceRecorder,
+    cleanup: Option<OfficialSseCleanup>,
+}
+
+impl OfficialSseTrace {
+    pub fn fail(mut self, message: &str) {
+        self.trace.finish("error", Some(message.to_owned()));
+        self.cleanup = None;
+    }
+
+    pub fn wrap_response(
+        mut self,
+        response: axum::response::Response<axum::body::Body>,
+    ) -> axum::response::Response<axum::body::Body> {
+        let status = response.status();
+        self.trace.response_started(status.as_u16());
+        let (parts, body) = response.into_parts();
+        let stream = TracedUpstreamStream {
+            inner: Box::pin(body.into_data_stream()),
+            status,
+            trace: Some(self.trace.clone()),
+            _cleanup: self.cleanup.take(),
+        };
+        axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+    }
+}
+
+impl Drop for OfficialSseTrace {
+    fn drop(&mut self) {
+        if self.cleanup.is_some() {
+            self.trace.finish("cancelled", None);
+        }
+    }
+}
+
+struct OfficialSseCleanup {
+    sessions: Arc<Mutex<HashMap<String, SseSession>>>,
+    key: String,
+    trace: CursorTraceRecorder,
+}
+
+impl Drop for OfficialSseCleanup {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .expect("RunInference SSE sessions lock poisoned");
+        if matches!(
+            sessions.get(&self.key),
+            Some(SseSession::Upstream { trace, .. }) if trace.same_trace(&self.trace)
+        ) {
+            sessions.remove(&self.key);
+        }
+    }
+}
+
 enum SseSession {
     Byok {
         in_tx: mpsc::Sender<Result<Bytes, ProxyError>>,
         out_rx: Option<mpsc::Receiver<Result<Bytes, ProxyError>>>,
     },
-    Upstream(tokio::time::Instant),
+    Upstream {
+        unclaimed_since: Option<tokio::time::Instant>,
+        trace: CursorTraceRecorder,
+    },
 }
 
 #[derive(Clone)]
@@ -92,27 +162,35 @@ impl RunInferenceService {
         request_id: &str,
         payload: &[u8],
     ) -> Option<BidiAppendRoute> {
-        let sender = {
+        enum Existing {
+            Byok(mpsc::Sender<Result<Bytes, ProxyError>>),
+            Upstream(CursorTraceRecorder),
+        }
+        let existing = {
             let sessions = self
                 .sse_sessions
                 .lock()
                 .expect("RunInference SSE sessions lock poisoned");
             match sessions.get(request_id)? {
-                SseSession::Upstream(_) => return Some(BidiAppendRoute::ForwardUpstream),
-                SseSession::Byok { in_tx, .. } => in_tx.clone(),
+                SseSession::Upstream { trace, .. } => Existing::Upstream(trace.clone()),
+                SseSession::Byok { in_tx, .. } => Existing::Byok(in_tx.clone()),
             }
         };
         let frame = encode_raw_connect_frame(0, payload);
-        // If the session already closed, treat tail appends as safely consumed.
-        let _ = sender.send(Ok(frame)).await;
-        Some(BidiAppendRoute::Handled)
+        match existing {
+            Existing::Upstream(trace) => {
+                trace.request(frame);
+                Some(BidiAppendRoute::ForwardUpstream)
+            }
+            Existing::Byok(sender) => {
+                // If the session already closed, treat tail appends as safely consumed.
+                let _ = sender.send(Ok(frame)).await;
+                Some(BidiAppendRoute::Handled)
+            }
+        }
     }
 
-    pub async fn try_start_bidi_append(
-        &self,
-        request_id: &str,
-        payload: &[u8],
-    ) -> BidiAppendRoute {
+    pub async fn try_start_bidi_append(&self, request_id: &str, payload: &[u8]) -> BidiAppendRoute {
         let Ok(message) = RunInferenceClientMessage::decode(payload) else {
             return BidiAppendRoute::NotRunInference;
         };
@@ -133,8 +211,18 @@ impl RunInferenceService {
             }
         };
         let Some(model) = matched else {
+            let trace = self
+                .start_trace(
+                    Some(request_id),
+                    Some(&run_request.conversation_id),
+                    "cursor_official",
+                    Some(&requested_model.model_id),
+                )
+                .await;
+            trace.request(encode_raw_connect_frame(0, payload));
             tracing::debug!(
-                request_id,
+                request_id = trace.request_id(),
+                client_request_id = request_id,
                 conversation_id = %run_request.conversation_id,
                 model_id = %requested_model.model_id,
                 "routing Cursor RunInference (http1_sse) to official upstream"
@@ -146,23 +234,55 @@ impl RunInferenceService {
             prune_stale_upstream_sessions(&mut sessions);
             sessions.insert(
                 request_id.to_owned(),
-                SseSession::Upstream(tokio::time::Instant::now()),
+                SseSession::Upstream {
+                    unclaimed_since: Some(tokio::time::Instant::now()),
+                    trace: trace.clone(),
+                },
             );
             drop(sessions);
+            let sessions = self.sse_sessions.clone();
+            let key = request_id.to_owned();
+            tokio::spawn(async move {
+                tokio::time::sleep(UPSTREAM_SSE_TTL).await;
+                let mut sessions = sessions
+                    .lock()
+                    .expect("RunInference SSE sessions lock poisoned");
+                if matches!(
+                    sessions.get(&key),
+                    Some(SseSession::Upstream {
+                        unclaimed_since: Some(_),
+                        trace: current,
+                    }) if current.same_trace(&trace)
+                ) {
+                    sessions.remove(&key);
+                    trace.finish("cancelled", None);
+                }
+            });
             self.sse_notify.notify_waiters();
             return BidiAppendRoute::ForwardUpstream;
         };
 
+        let trace = self
+            .start_trace(
+                Some(request_id),
+                Some(&run_request.conversation_id),
+                "local_byok",
+                Some(&model.model_id),
+            )
+            .await;
+        trace.request(encode_raw_connect_frame(0, payload));
         tracing::info!(
-            request_id,
+            request_id = trace.request_id(),
+            client_request_id = request_id,
             conversation_id = %run_request.conversation_id,
             model_id = %model.model_id,
             model_hash = %model.model_hash,
             "routing Cursor RunInference (http1_sse) to BYOK provider"
         );
         let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
-        let (msg_tx, msg_rx) = mpsc::channel::<Option<ServerMsg>>(STREAM_CHANNEL_CAPACITY);
-        let (byte_tx, byte_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
+        let (byte_tx, byte_rx) =
+            mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
+        let session_in_tx = in_tx.downgrade();
         {
             let mut sessions = self
                 .sse_sessions
@@ -178,34 +298,20 @@ impl RunInferenceService {
             );
         }
         self.sse_notify.notify_waiters();
-        let sessions = self.sse_sessions.clone();
-        let key = request_id.to_owned();
-        let provider = self.provider.clone();
-        tokio::spawn(run_server_writer(msg_rx, byte_tx));
-        tokio::spawn(async move {
-            run_byok_session(
-                provider,
-                model,
-                run_request,
-                message.append_seq,
-                ProxyBody::from_stream(ReceiverStream::new(in_rx)),
-                ConnectFrameDecoder::default(),
-                Vec::new(),
-                msg_tx,
-            )
-            .await;
-            sessions
-                .lock()
-                .expect("RunInference SSE sessions lock poisoned")
-                .remove(&key);
-        });
+        self.start_byok_tasks(
+            model,
+            run_request,
+            message.append_seq,
+            ProxyBody::from_stream(ReceiverStream::new(in_rx)),
+            ConnectFrameDecoder::default(),
+            trace,
+            byte_tx,
+            Some((request_id.to_owned(), session_in_tx)),
+        );
         BidiAppendRoute::Handled
     }
 
-    pub async fn take_sse_stream(
-        &self,
-        request_id: &str,
-    ) -> Option<axum::response::Response<axum::body::Body>> {
+    pub async fn take_sse_route(&self, request_id: &str) -> SseRoute {
         let deadline = tokio::time::Instant::now() + SSE_ROUTE_WAIT;
         loop {
             let notified = self.sse_notify.notified();
@@ -215,12 +321,27 @@ impl RunInferenceService {
                     .lock()
                     .expect("RunInference SSE sessions lock poisoned");
                 match sessions.get_mut(request_id) {
-                    Some(SseSession::Upstream(_)) => {
-                        sessions.remove(request_id);
-                        return None;
+                    Some(SseSession::Upstream {
+                        unclaimed_since,
+                        trace,
+                    }) => {
+                        if unclaimed_since.take().is_none() {
+                            return SseRoute::Passthrough;
+                        }
+                        let trace = trace.clone();
+                        return SseRoute::Official(OfficialSseTrace {
+                            cleanup: Some(OfficialSseCleanup {
+                                sessions: self.sse_sessions.clone(),
+                                key: request_id.to_owned(),
+                                trace: trace.clone(),
+                            }),
+                            trace,
+                        });
                     }
                     Some(SseSession::Byok { out_rx, .. }) => {
-                        let rx = out_rx.take()?;
+                        let Some(rx) = out_rx.take() else {
+                            return SseRoute::Passthrough;
+                        };
                         let stream = ReceiverStream::new(rx).map(|item| {
                             item.map_err(|error| std::io::Error::other(error.to_string()))
                         });
@@ -233,13 +354,13 @@ impl RunInferenceService {
                             .header("x-cursor-agent-transport-mode", "http1_sse")
                             .body(axum::body::Body::from_stream(stream))
                             .expect("static RunInferenceSSE response");
-                        return Some(response);
+                        return SseRoute::Byok(response);
                     }
                     None => {}
                 }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return None;
+                return SseRoute::Passthrough;
             }
         }
     }
@@ -269,7 +390,16 @@ impl RunInferenceService {
             }
         };
 
+        let client_request_id = parts
+            .headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
         let Some(ClientMsg::RunRequest(run_request)) = first_message.message.clone() else {
+            let trace = self
+                .start_trace(client_request_id.as_deref(), None, "cursor_official", None)
+                .await;
             return self
                 .forward_upstream(
                     original_uri,
@@ -278,6 +408,7 @@ impl RunInferenceService {
                     first_payload,
                     decoder.into_remaining_bytes(),
                     body,
+                    trace,
                 )
                 .await;
         };
@@ -297,17 +428,45 @@ impl RunInferenceService {
 
         match matched {
             Some(model) => {
+                let trace = self
+                    .start_trace(
+                        client_request_id.as_deref(),
+                        Some(&run_request.conversation_id),
+                        "local_byok",
+                        Some(&model.model_id),
+                    )
+                    .await;
+                trace.request(encode_raw_connect_frame(first_flags, &first_payload));
+                if !decoder.is_empty() {
+                    trace.request(decoder.buffered_bytes());
+                }
                 tracing::info!(
+                    request_id = trace.request_id(),
                     conversation_id = %run_request.conversation_id,
                     model_id = %model.model_id,
                     model_hash = %model.model_hash,
                     "routing Cursor RunInference (local_loop) to BYOK provider"
                 );
-                let leftover = drain_ready_frames(&mut decoder);
-                self.handle_byok_run(model, run_request, first_message.append_seq, body, decoder, leftover)
+                self.handle_byok_run(
+                    model,
+                    run_request,
+                    first_message.append_seq,
+                    body,
+                    decoder,
+                    trace,
+                )
             }
             None => {
+                let trace = self
+                    .start_trace(
+                        client_request_id.as_deref(),
+                        Some(&run_request.conversation_id),
+                        "cursor_official",
+                        Some(model_id),
+                    )
+                    .await;
                 tracing::debug!(
+                    request_id = trace.request_id(),
                     conversation_id = %run_request.conversation_id,
                     model_id,
                     "forwarding Cursor RunInference (local_loop) to official upstream over HTTP/2"
@@ -319,6 +478,7 @@ impl RunInferenceService {
                     first_payload,
                     decoder.into_remaining_bytes(),
                     body,
+                    trace,
                 )
                 .await
             }
@@ -332,7 +492,9 @@ impl RunInferenceService {
         let models = self.store.models().await?;
         // Match only the synthetic `model_hash` published in AvailableModels so official
         // Cursor models sharing an upstream `model_id` string are never hijacked.
-        Ok(models.into_iter().find(|model| model.model_hash == model_id))
+        Ok(models
+            .into_iter()
+            .find(|model| model.model_hash == model_id))
     }
 
     fn handle_byok_run(
@@ -342,18 +504,92 @@ impl RunInferenceService {
         initial_client_seq: u64,
         body: ProxyBody,
         decoder: ConnectFrameDecoder,
-        leftover: Vec<(u8, Bytes)>,
+        trace: CursorTraceRecorder,
     ) -> Response<ProxyBody> {
-        let (msg_tx, msg_rx) = mpsc::channel::<Option<ServerMsg>>(STREAM_CHANNEL_CAPACITY);
-        let (byte_tx, byte_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
-        tokio::spawn(run_server_writer(msg_rx, byte_tx));
-        let provider = self.provider.clone();
-        tokio::spawn(async move {
-            run_byok_session(provider, model, run_request, initial_client_seq, body, decoder, leftover, msg_tx).await;
-        });
+        let (byte_tx, byte_rx) =
+            mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
+        self.start_byok_tasks(
+            model,
+            run_request,
+            initial_client_seq,
+            body,
+            decoder,
+            trace,
+            byte_tx,
+            None,
+        );
         connect_stream_response(ProxyBody::from_stream(ReceiverStream::new(byte_rx)))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn start_byok_tasks(
+        &self,
+        model: ModelConfig,
+        run_request: RunInferenceRunRequest,
+        initial_client_seq: u64,
+        body: ProxyBody,
+        decoder: ConnectFrameDecoder,
+        trace: CursorTraceRecorder,
+        byte_tx: mpsc::Sender<Result<Bytes, ProxyError>>,
+        sse_cleanup: Option<(String, mpsc::WeakSender<Result<Bytes, ProxyError>>)>,
+    ) {
+        let (msg_tx, msg_rx) = mpsc::channel::<ServerOutput>(STREAM_CHANNEL_CAPACITY);
+        trace.response_started(200);
+        let writer = tokio::spawn(run_server_writer(msg_rx, byte_tx, Some(trace.clone())));
+        let provider = self.provider.clone();
+        let sessions = sse_cleanup.as_ref().map(|_| self.sse_sessions.clone());
+        tokio::spawn(async move {
+            let end = run_byok_session(
+                provider,
+                model,
+                run_request,
+                initial_client_seq,
+                body,
+                decoder,
+                msg_tx,
+                Some(trace.clone()),
+            )
+            .await;
+            finish_local_trace(&trace, end, writer.await.unwrap_or(false));
+            if let (Some(sessions), Some((key, session_in_tx))) = (sessions, sse_cleanup) {
+                if let Some(session_in_tx) = session_in_tx.upgrade() {
+                    let mut sessions = sessions
+                        .lock()
+                        .expect("RunInference SSE sessions lock poisoned");
+                    if matches!(
+                        sessions.get(&key),
+                        Some(SseSession::Byok { in_tx, .. }) if in_tx.same_channel(&session_in_tx)
+                    ) {
+                        sessions.remove(&key);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Cursor's request id becomes the trace id when it is a UUID, so client logs map to traces.
+    async fn start_trace(
+        &self,
+        client_request_id: Option<&str>,
+        conversation_id: Option<&str>,
+        route: &str,
+        model_id: Option<&str>,
+    ) -> CursorTraceRecorder {
+        let request_id = client_request_id
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .unwrap_or_else(uuid::Uuid::new_v4)
+            .to_string();
+        CursorTraceRecorder::start(
+            self.store.clone(),
+            request_id,
+            conversation_id.filter(|value| !value.is_empty()),
+            route,
+            model_id.filter(|value| !value.is_empty()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn forward_upstream(
         &self,
         original_uri: hudsucker::hyper::Uri,
@@ -362,7 +598,15 @@ impl RunInferenceService {
         first_payload: Bytes,
         buffered_remainder: Bytes,
         body: ProxyBody,
+        trace: CursorTraceRecorder,
     ) -> Response<ProxyBody> {
+        let first_frame = encode_raw_connect_frame(first_flags, &first_payload);
+        trace.request(first_frame.clone());
+        if !buffered_remainder.is_empty() {
+            trace.request(buffered_remainder.clone());
+        }
+        let mut trace_guard = CancelTraceOnDrop(Some(trace));
+
         let path = original_uri
             .path_and_query()
             .map_or(RUN_INFERENCE_PATH, |value| value.as_str());
@@ -380,12 +624,13 @@ impl RunInferenceService {
         let client = match self.clients.cursor_client().await {
             Ok(client) => client,
             Err(error) => {
-                tracing::error!(%error, "failed building HTTP/2 client for RunInference upstream");
+                let detail = crate::error::error_detail(&error);
+                tracing::error!(error = %detail, "failed building HTTP/2 client for RunInference upstream");
+                trace_guard.finish_error(format!("upstream client unavailable: {detail}"));
                 return bad_gateway("upstream client unavailable");
             }
         };
 
-        let first_frame = encode_raw_connect_frame(first_flags, &first_payload);
         let prefix = if buffered_remainder.is_empty() {
             vec![Ok::<Bytes, std::io::Error>(first_frame)]
         } else {
@@ -394,10 +639,15 @@ impl RunInferenceService {
                 Ok::<Bytes, std::io::Error>(buffered_remainder),
             ]
         };
-        let outgoing = stream::iter(prefix).chain(
-            body_data_stream(body)
-                .map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))),
-        );
+        let request_trace = trace_guard.clone_recorder();
+        let outgoing =
+            stream::iter(prefix).chain(body_data_stream(body).map(move |result| match result {
+                Ok(bytes) => {
+                    request_trace.request(bytes.clone());
+                    Ok(bytes)
+                }
+                Err(error) => Err(std::io::Error::other(error.to_string())),
+            }));
 
         let upstream = match client
             .post(url)
@@ -409,7 +659,9 @@ impl RunInferenceService {
         {
             Ok(response) => response,
             Err(error) => {
-                tracing::error!(%error, "Cursor RunInference upstream HTTP/2 request failed");
+                let detail = crate::error::error_detail(&error);
+                tracing::error!(error = %detail, "Cursor RunInference upstream HTTP/2 request failed");
+                trace_guard.finish_error(detail);
                 return bad_gateway("upstream RunInference failed");
             }
         };
@@ -419,9 +671,14 @@ impl RunInferenceService {
         response_headers.remove(header::CONTENT_LENGTH);
         remove_hop_by_hop_headers(&mut response_headers);
 
-        let response_stream = upstream
-            .bytes_stream()
-            .map(|chunk| chunk.map_err(|error| ProxyError::Io(std::io::Error::other(error))));
+        let trace = trace_guard.take();
+        trace.response_started(status.as_u16());
+        let response_stream = TracedUpstreamStream {
+            inner: Box::pin(upstream.bytes_stream()),
+            status,
+            trace: Some(trace),
+            _cleanup: None,
+        };
         let mut response = Response::new(ProxyBody::from_stream(response_stream));
         *response.status_mut() = status;
         *response.headers_mut() = response_headers;
@@ -429,18 +686,127 @@ impl RunInferenceService {
     }
 }
 
+struct CancelTraceOnDrop(Option<CursorTraceRecorder>);
+
+impl CancelTraceOnDrop {
+    fn clone_recorder(&self) -> CursorTraceRecorder {
+        self.0
+            .as_ref()
+            .expect("trace recorder not yet taken")
+            .clone()
+    }
+
+    fn finish_error(&mut self, message: String) {
+        if let Some(trace) = self.0.take() {
+            trace.finish("error", Some(message));
+        }
+    }
+
+    fn take(mut self) -> CursorTraceRecorder {
+        self.0.take().expect("trace recorder not yet taken")
+    }
+}
+
+impl Drop for CancelTraceOnDrop {
+    fn drop(&mut self) {
+        if let Some(trace) = self.0.take() {
+            trace.finish("cancelled", None);
+        }
+    }
+}
+
+struct TracedUpstreamStream<S> {
+    inner: Pin<Box<S>>,
+    status: StatusCode,
+    trace: Option<CursorTraceRecorder>,
+    _cleanup: Option<OfficialSseCleanup>,
+}
+
+impl<S, E> Stream for TracedUpstreamStream<S>
+where
+    S: Stream<Item = Result<Bytes, E>>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(trace) = &self.trace {
+                    trace.response(chunk.clone());
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                if let Some(trace) = self.trace.take() {
+                    trace.finish("error", Some(error.to_string()));
+                }
+                self._cleanup = None;
+                Poll::Ready(Some(Err(std::io::Error::other(error))))
+            }
+            Poll::Ready(None) => {
+                if let Some(trace) = self.trace.take() {
+                    if self.status.is_success() {
+                        trace.finish("completed", None);
+                    } else {
+                        trace.finish(
+                            "error",
+                            Some(format!("upstream HTTP {}", self.status.as_u16())),
+                        );
+                    }
+                }
+                self._cleanup = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S> Drop for TracedUpstreamStream<S> {
+    fn drop(&mut self) {
+        if let Some(trace) = self.trace.take() {
+            trace.finish("cancelled", None);
+        }
+    }
+}
+
+enum ServerOutput {
+    Message(Box<ServerMsg>),
+    End(Option<ConnectStreamError>),
+}
+
+impl ServerOutput {
+    fn message(message: ServerMsg) -> Self {
+        Self::Message(Box::new(message))
+    }
+}
+
 /// Assigns strictly monotonic `seq` values from a single task so concurrent
 /// `invoke_model` / `heartbeat` replies can never arrive out of order.
+/// Returns whether the terminal END_STREAM frame reached the response body.
 async fn run_server_writer(
-    mut msg_rx: mpsc::Receiver<Option<ServerMsg>>,
+    mut msg_rx: mpsc::Receiver<ServerOutput>,
     byte_tx: mpsc::Sender<Result<Bytes, ProxyError>>,
-) {
+    trace: Option<CursorTraceRecorder>,
+) -> bool {
     let mut seq: u64 = 1;
-    while let Some(item) = msg_rx.recv().await {
+    loop {
+        let item = tokio::select! {
+            biased;
+            () = byte_tx.closed() => break,
+            item = msg_rx.recv() => match item {
+                Some(item) => item,
+                None => break,
+            },
+        };
         let bytes = match item {
-            Some(message) => {
+            ServerOutput::Message(message) => {
                 let envelope = RunInferenceServerMessage {
-                    message: Some(message),
+                    message: Some(*message),
                     seq,
                 };
                 seq += 1;
@@ -452,15 +818,61 @@ async fn run_server_writer(
                     }
                 }
             }
-            None => encode_end_stream(),
+            ServerOutput::End(error) => {
+                let encoded = match error {
+                    Some(error) => encode_error_end_stream(&error),
+                    None => Ok(encode_end_stream()),
+                };
+                return match encoded {
+                    Ok(bytes) => {
+                        let sent = byte_tx.send(Ok(bytes.clone())).await.is_ok();
+                        if sent {
+                            if let Some(trace) = &trace {
+                                trace.response(bytes);
+                            }
+                        }
+                        sent
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "failed encoding RunInference end frame");
+                        false
+                    }
+                };
+            }
         };
-        if byte_tx.send(Ok(bytes)).await.is_err() {
+        if byte_tx.send(Ok(bytes.clone())).await.is_err() {
             break;
         }
+        if let Some(trace) = &trace {
+            trace.response(bytes);
+        }
+    }
+    false
+}
+
+fn finish_local_trace(trace: &CursorTraceRecorder, end: SessionEnd, terminal_sent: bool) {
+    match end {
+        SessionEnd::ProtocolError(error) => trace.finish("error", Some(error.to_string())),
+        SessionEnd::FinishRun { aborted: true, .. } | SessionEnd::ResponseClosed => {
+            trace.finish("cancelled", None)
+        }
+        _ if !terminal_sent => trace.finish("cancelled", None),
+        _ => trace.finish("completed", None),
     }
 }
 
 type ActiveInvocations = Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>;
+
+enum SessionEnd {
+    FinishRun {
+        aborted: bool,
+        turn_completed: Option<bool>,
+    },
+    ClientEndStream,
+    RequestEof,
+    ResponseClosed,
+    ProtocolError(crate::Error),
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn run_byok_session(
@@ -470,22 +882,26 @@ async fn run_byok_session(
     initial_client_seq: u64,
     body: ProxyBody,
     mut decoder: ConnectFrameDecoder,
-    leftover: Vec<(u8, Bytes)>,
-    tx: mpsc::Sender<Option<ServerMsg>>,
-) {
+    tx: mpsc::Sender<ServerOutput>,
+    trace: Option<CursorTraceRecorder>,
+) -> SessionEnd {
     let last_client_seq = Arc::new(AtomicU64::new(initial_client_seq));
-    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_id = trace
+        .as_ref()
+        .map(|trace| trace.request_id().to_owned())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let conversation_id = run_request.conversation_id.clone();
 
-    let resolved_model = run_request
-        .requested_model
-        .clone()
-        .unwrap_or_else(|| InferenceRequestedModel {
-            model_id: model.model_hash.clone(),
-            max_mode: false,
-            parameters: Vec::new(),
-            built_in_model: false,
-        });
+    let resolved_model =
+        run_request
+            .requested_model
+            .clone()
+            .unwrap_or_else(|| InferenceRequestedModel {
+                model_id: model.model_hash.clone(),
+                max_mode: false,
+                parameters: Vec::new(),
+                built_in_model: false,
+            });
 
     let ready = RunInferenceRunReady {
         resolved_model: Some(resolved_model),
@@ -502,6 +918,7 @@ async fn run_byok_session(
             supports_assistant_message_prefill: false,
             enable_line_numbers: true,
             self_identity_name: model.display_name.clone(),
+            ..super::metadata::local_loop_defaults()
         }),
         accepts_client_heartbeat: true,
         accepts_agent_events: false,
@@ -518,75 +935,96 @@ async fn run_byok_session(
         accepts_delta_base_seeds: false,
     };
 
-    if tx.send(Some(ServerMsg::RunReady(ready))).await.is_err() {
-        return;
+    if tx
+        .send(ServerOutput::message(ServerMsg::RunReady(ready)))
+        .await
+        .is_err()
+    {
+        return SessionEnd::ResponseClosed;
     }
 
     let active_invocations: ActiveInvocations = Arc::new(Mutex::new(HashMap::new()));
     let mut call_index: u64 = 0;
-
-    for (flags, payload) in leftover {
-        if !handle_client_frame(
-            flags,
-            payload,
-            &provider,
-            &model,
-            &run_id,
-            &conversation_id,
-            &mut call_index,
-            &active_invocations,
-            &tx,
-            &last_client_seq,
-        )
-        .await
-        {
-            cancel_all(&active_invocations);
-            let _ = tx.send(None).await;
-            return;
-        }
-    }
-
     let mut incoming = body_data_stream(body);
-    while let Some(chunk) = incoming.next().await {
-        let Ok(bytes) = chunk else {
-            break;
-        };
-        decoder.push(&bytes);
-        loop {
-            match decoder.next_frame() {
-                Ok(Some((flags, payload))) => {
-                    if !handle_client_frame(
-                        flags,
-                        payload,
-                        &provider,
-                        &model,
-                        &run_id,
-                        &conversation_id,
-                        &mut call_index,
-                        &active_invocations,
-                        &tx,
-                        &last_client_seq,
-                    )
-                    .await
-                    {
-                        cancel_all(&active_invocations);
-                        let _ = tx.send(None).await;
-                        return;
-                    }
+
+    // Drain the decoder before awaiting more input, including bytes buffered
+    // alongside RunRequest. The writer closing its receiver also wakes an
+    // idle session, without requiring another client or provider message.
+    let end = loop {
+        if tx.is_closed() {
+            break SessionEnd::ResponseClosed;
+        }
+        match decoder.next_frame() {
+            Ok(Some((flags, payload))) => {
+                if let Some(end) = handle_client_frame(
+                    flags,
+                    payload,
+                    &provider,
+                    &model,
+                    &run_id,
+                    &conversation_id,
+                    &mut call_index,
+                    &active_invocations,
+                    &tx,
+                    &last_client_seq,
+                )
+                .await
+                {
+                    break end;
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::warn!(%error, "malformed RunInference client frame");
-                    cancel_all(&active_invocations);
-                    let _ = tx.send(None).await;
-                    return;
+            }
+            Err(error) => break SessionEnd::ProtocolError(error),
+            Ok(None) => {
+                let chunk = tokio::select! {
+                    biased;
+                    () = tx.closed() => break SessionEnd::ResponseClosed,
+                    chunk = incoming.next() => chunk,
+                };
+                match chunk {
+                    Some(Ok(bytes)) => {
+                        if let Some(trace) = &trace {
+                            trace.request(bytes.clone());
+                        }
+                        decoder.push(&bytes);
+                    }
+                    Some(Err(error)) => {
+                        break SessionEnd::ProtocolError(crate::Error::Protocol(format!(
+                            "RunInference request body error: {error}"
+                        )))
+                    }
+                    None if !decoder.is_empty() => {
+                        break SessionEnd::ProtocolError(crate::Error::Protocol(
+                            "truncated RunInference Connect frame".into(),
+                        ))
+                    }
+                    None => break SessionEnd::RequestEof,
                 }
             }
         }
-    }
+    };
 
     cancel_all(&active_invocations);
-    let _ = tx.send(None).await;
+    let error = match &end {
+        SessionEnd::ResponseClosed => return end,
+        SessionEnd::ProtocolError(error) => {
+            tracing::warn!(%error, "invalid RunInference client stream");
+            Some(ConnectStreamError {
+                code: ConnectCode::InvalidArgument,
+                message: error.to_string(),
+                details: Vec::new(),
+            })
+        }
+        SessionEnd::FinishRun {
+            aborted,
+            turn_completed,
+        } => {
+            tracing::debug!(aborted, ?turn_completed, "RunInference client finished run");
+            None
+        }
+        SessionEnd::ClientEndStream | SessionEnd::RequestEof => None,
+    };
+    let _ = tx.send(ServerOutput::End(error)).await;
+    end
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,16 +1037,13 @@ async fn handle_client_frame(
     conversation_id: &str,
     call_index: &mut u64,
     active_invocations: &ActiveInvocations,
-    tx: &mpsc::Sender<Option<ServerMsg>>,
+    tx: &mpsc::Sender<ServerOutput>,
     last_client_seq: &Arc<AtomicU64>,
-) -> bool {
+) -> Option<SessionEnd> {
     let message = match decode_client_message(flags, &payload) {
         Ok(Some(message)) => message,
-        Ok(None) => return false,
-        Err(error) => {
-            tracing::warn!(%error, "failed decoding RunInference client message");
-            return false;
-        }
+        Ok(None) => return Some(SessionEnd::ClientEndStream),
+        Err(error) => return Some(SessionEnd::ProtocolError(error)),
     };
 
     if message.append_seq > 0 {
@@ -648,7 +1083,7 @@ async fn handle_client_frame(
                 )
                 .await;
             });
-            true
+            None
         }
         Some(ClientMsg::CancelInvocation(cancel)) => {
             let token = active_invocations
@@ -658,18 +1093,24 @@ async fn handle_client_frame(
             if let Some(token) = token {
                 token.cancel();
             }
-            true
+            None
         }
-        Some(ClientMsg::FinishRun(_)) => false,
+        Some(ClientMsg::FinishRun(finish)) => Some(SessionEnd::FinishRun {
+            aborted: finish.aborted,
+            turn_completed: finish.turn_completed,
+        }),
         Some(ClientMsg::ClientHeartbeat(_)) => tx
-            .send(Some(ServerMsg::Heartbeat(RunInferenceHeartbeat {
-                accepts_speculative_invocations: false,
-                accepts_compressed_speculative_invocations: false,
-                client_seq_acked: last_client_seq.load(Ordering::Acquire),
-            })))
+            .send(ServerOutput::message(ServerMsg::Heartbeat(
+                RunInferenceHeartbeat {
+                    accepts_speculative_invocations: false,
+                    accepts_compressed_speculative_invocations: false,
+                    client_seq_acked: last_client_seq.load(Ordering::Acquire),
+                },
+            )))
             .await
-            .is_ok(),
-        _ => true,
+            .err()
+            .map(|_| SessionEnd::ResponseClosed),
+        _ => None,
     }
 }
 
@@ -683,19 +1124,21 @@ async fn execute_invocation(
     provider_call_index: u64,
     cancel: Arc<CancellationToken>,
     active_invocations: ActiveInvocations,
-    tx: mpsc::Sender<Option<ServerMsg>>,
+    tx: mpsc::Sender<ServerOutput>,
 ) {
     let invocation_id = invoke.invocation_id;
     let Some(request) = invoke.request else {
         remove_active_if_current(&active_invocations, &invocation_id, &cancel);
         let _ = tx
-            .send(Some(ServerMsg::InvocationEnd(RunInferenceInvocationEnd {
-                invocation_id,
-                error: Some(RunInferenceInvocationError {
-                    code: 3,
-                    message: "delta/compressed RunInference invocations are disabled".into(),
-                }),
-            })))
+            .send(ServerOutput::message(ServerMsg::InvocationEnd(
+                RunInferenceInvocationEnd {
+                    invocation_id,
+                    error: Some(RunInferenceInvocationError {
+                        code: 3,
+                        message: "delta/compressed RunInference invocations are disabled".into(),
+                    }),
+                },
+            )))
             .await;
         return;
     };
@@ -714,7 +1157,7 @@ async fn execute_invocation(
 
     // Echo the invocation id up front so Cursor does not generate a random UUID and log a mismatch.
     if tx
-        .send(Some(ServerMsg::InvocationResponse(
+        .send(ServerOutput::message(ServerMsg::InvocationResponse(
             RunInferenceInvocationResponse {
                 invocation_id: invocation_id.clone(),
                 response: Some(ResponseTranslator::invocation_id_response(
@@ -725,13 +1168,21 @@ async fn execute_invocation(
         .await
         .is_err()
     {
+        cancel.cancel();
         remove_active_if_current(&active_invocations, &invocation_id, &cancel);
         return;
     }
 
     loop {
         let item = tokio::select! {
-            () = cancel.cancelled() => break,
+            biased;
+            () = cancel.cancelled() => {
+                error_out = Some(RunInferenceInvocationError {
+                    code: 1, // Connect Code.Canceled
+                    message: "Invocation canceled".into(),
+                });
+                break;
+            },
             next = stream.next() => match next {
                 Some(item) => item,
                 None => break,
@@ -742,7 +1193,7 @@ async fn execute_invocation(
                 let done = matches!(event, ModelEvent::Done(_));
                 for response in translator.translate(event) {
                     if tx
-                        .send(Some(ServerMsg::InvocationResponse(
+                        .send(ServerOutput::message(ServerMsg::InvocationResponse(
                             RunInferenceInvocationResponse {
                                 invocation_id: invocation_id.clone(),
                                 response: Some(response),
@@ -751,6 +1202,7 @@ async fn execute_invocation(
                         .await
                         .is_err()
                     {
+                        cancel.cancel();
                         remove_active_if_current(&active_invocations, &invocation_id, &cancel);
                         return;
                     }
@@ -762,7 +1214,7 @@ async fn execute_invocation(
             Err(error) => {
                 let message = error.to_string();
                 let _ = tx
-                    .send(Some(ServerMsg::InvocationResponse(
+                    .send(ServerOutput::message(ServerMsg::InvocationResponse(
                         RunInferenceInvocationResponse {
                             invocation_id: invocation_id.clone(),
                             response: Some(ResponseTranslator::error_response(message.clone())),
@@ -777,18 +1229,26 @@ async fn execute_invocation(
 
     remove_active_if_current(&active_invocations, &invocation_id, &cancel);
     let _ = tx
-        .send(Some(ServerMsg::InvocationEnd(RunInferenceInvocationEnd {
-            invocation_id,
-            error: error_out,
-        })))
+        .send(ServerOutput::message(ServerMsg::InvocationEnd(
+            RunInferenceInvocationEnd {
+                invocation_id,
+                error: error_out,
+            },
+        )))
         .await;
 }
 
 fn prune_stale_upstream_sessions(sessions: &mut HashMap<String, SseSession>) {
     let now = tokio::time::Instant::now();
     sessions.retain(|_, session| match session {
-        SseSession::Upstream(created_at) => now.duration_since(*created_at) < UPSTREAM_SSE_TTL,
-        SseSession::Byok { .. } => true,
+        SseSession::Upstream {
+            unclaimed_since: Some(created_at),
+            trace,
+        } if now.duration_since(*created_at) >= UPSTREAM_SSE_TTL => {
+            trace.finish("cancelled", None);
+            false
+        }
+        _ => true,
     });
 }
 
@@ -842,17 +1302,14 @@ async fn read_first_frame(
                     "RunInference request body error: {error}"
                 )));
             }
+            None if !decoder.is_empty() => {
+                return Err(crate::Error::Protocol(
+                    "truncated RunInference Connect frame".into(),
+                ));
+            }
             None => return Ok(None),
         }
     }
-}
-
-fn drain_ready_frames(decoder: &mut ConnectFrameDecoder) -> Vec<(u8, Bytes)> {
-    let mut frames = Vec::new();
-    while let Ok(Some(frame)) = decoder.next_frame() {
-        frames.push(frame);
-    }
-    frames
 }
 
 fn body_data_stream(
@@ -905,8 +1362,8 @@ mod tests {
         cursor::inference::codec::{
             run_inference_client_message::Message as ClientMsg,
             run_inference_server_message::Message as ServerMsg, InferenceCoreMessage,
-            InferenceMessageRole, InferenceStreamRequest, RunInferenceClientMessage,
-            RunInferenceFinishRun,
+            InferenceMessageRole, InferenceStreamRequest, RunInferenceCancelInvocation,
+            RunInferenceClientMessage, RunInferenceFinishRun, END_STREAM_FLAG,
         },
         model::{ModelInvocation, ModelType, Usage},
         provider::ProviderStream,
@@ -965,11 +1422,465 @@ mod tests {
         }
     }
 
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    struct PendingProvider(mpsc::UnboundedSender<CancellationToken>);
+
+    impl Provider for PendingProvider {
+        fn stream(
+            &self,
+            _invocation: ModelInvocation,
+            cancellation: CancellationToken,
+        ) -> ProviderStream {
+            self.0.send(cancellation).unwrap();
+            Box::pin(stream::pending())
+        }
+    }
+
+    fn invocation_message() -> RunInferenceClientMessage {
+        RunInferenceClientMessage {
+            message: Some(ClientMsg::InvokeModel(RunInferenceInvokeModel {
+                invocation_id: "pending-invocation".into(),
+                request: Some(InferenceStreamRequest::default()),
+                ..Default::default()
+            })),
+            append_seq: 2,
+        }
+    }
+
+    fn finish_message(aborted: bool) -> RunInferenceClientMessage {
+        RunInferenceClientMessage {
+            message: Some(ClientMsg::FinishRun(RunInferenceFinishRun {
+                aborted,
+                turn_completed: Some(!aborted),
+            })),
+            append_seq: 3,
+        }
+    }
+
+    async fn receive<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+        tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+            .await
+            .expect("timed out awaiting provider invocation")
+            .unwrap()
+    }
+
+    async fn next_output(
+        rx: &mut (impl Stream<Item = Result<Bytes, ProxyError>> + Unpin),
+    ) -> Bytes {
+        tokio::time::timeout(TEST_TIMEOUT, rx.next())
+            .await
+            .expect("timed out awaiting output")
+            .expect("missing output frame")
+            .unwrap()
+    }
+
+    async fn final_frame_error_code(
+        mut output: impl Stream<Item = Result<Bytes, ProxyError>> + Unpin,
+    ) -> Option<String> {
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut terminal = false;
+        let mut error_code = None;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while let Some(chunk) = output.next().await {
+                decoder.push(&chunk.unwrap());
+                while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                    assert!(!terminal, "unexpected frame after END_STREAM");
+                    if flags == END_STREAM_FLAG {
+                        terminal = true;
+                        let end: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                        error_code = end["error"]["code"].as_str().map(str::to_owned);
+                        if error_code.is_none() {
+                            assert_eq!(end, serde_json::json!({}));
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("response did not close");
+        assert!(terminal, "missing END_STREAM");
+        assert!(decoder.is_empty());
+        error_code
+    }
+
+    async fn assert_final_frame(
+        output: impl Stream<Item = Result<Bytes, ProxyError>> + Unpin,
+        expected_code: Option<&str>,
+    ) {
+        assert_eq!(
+            final_frame_error_code(output).await.as_deref(),
+            expected_code
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_stops_at_terminal_frame_even_with_more_messages_queued() {
+        let (msg_tx, msg_rx) = mpsc::channel(8);
+        let (byte_tx, byte_rx) = mpsc::channel(8);
+        msg_tx.send(ServerOutput::End(None)).await.unwrap();
+        msg_tx
+            .send(ServerOutput::message(ServerMsg::Heartbeat(
+                RunInferenceHeartbeat::default(),
+            )))
+            .await
+            .unwrap();
+        let writer = tokio::spawn(run_server_writer(msg_rx, byte_tx, None));
+        assert_final_frame(ReceiverStream::new(byte_rx), None).await;
+        writer.await.unwrap();
+        assert!(msg_tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn dropping_http2_response_cancels_idle_and_pending_sessions() {
+        for pending in [false, true] {
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+            let (_dir, service, start) = test_service(Arc::new(PendingProvider(started_tx))).await;
+            let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+            in_tx
+                .send(Ok(encode_connect_frame(&start).unwrap()))
+                .await
+                .unwrap();
+            let response = service
+                .handle(Request::new(ProxyBody::from_stream(ReceiverStream::new(
+                    in_rx,
+                ))))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut output = body_data_stream(response.into_body());
+            next_output(&mut output).await;
+            let cancellation = if pending {
+                in_tx
+                    .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+                    .await
+                    .unwrap();
+                Some(receive(&mut started_rx).await)
+            } else {
+                None
+            };
+            drop(output);
+            if let Some(token) = cancellation {
+                tokio::time::timeout(TEST_TIMEOUT, token.cancelled())
+                    .await
+                    .expect("provider not canceled");
+            }
+            tokio::time::timeout(TEST_TIMEOUT, in_tx.closed())
+                .await
+                .expect("HTTP/2 session still waiting for input");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_sse_response_cancels_idle_and_pending_sessions() {
+        for pending in [false, true] {
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+            let (_dir, service, start) = test_service(Arc::new(PendingProvider(started_tx))).await;
+            assert!(matches!(
+                service
+                    .try_start_bidi_append("req-drop", &start.encode_to_vec())
+                    .await,
+                BidiAppendRoute::Handled
+            ));
+            let SseRoute::Byok(response) = service.take_sse_route("req-drop").await else {
+                panic!("expected BYOK SSE route");
+            };
+            let mut response = response.into_body();
+            let frame = tokio::time::timeout(
+                TEST_TIMEOUT,
+                futures_util::future::poll_fn(|cx| Pin::new(&mut response).poll_frame(cx)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            assert!(frame.is_data());
+            let in_tx = {
+                let sessions = service.sse_sessions.lock().unwrap();
+                let SseSession::Byok { in_tx, .. } = sessions.get("req-drop").unwrap() else {
+                    panic!("expected BYOK session")
+                };
+                in_tx.clone()
+            };
+            let cancellation = if pending {
+                assert!(matches!(
+                    service
+                        .try_route_existing_bidi_append(
+                            "req-drop",
+                            &invocation_message().encode_to_vec()
+                        )
+                        .await,
+                    Some(BidiAppendRoute::Handled)
+                ));
+                Some(receive(&mut started_rx).await)
+            } else {
+                None
+            };
+            drop(response);
+            if let Some(token) = cancellation {
+                tokio::time::timeout(TEST_TIMEOUT, token.cancelled())
+                    .await
+                    .expect("provider not canceled");
+            }
+            tokio::time::timeout(TEST_TIMEOUT, in_tx.closed())
+                .await
+                .expect("SSE session still waiting for input");
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                while service
+                    .sse_sessions
+                    .lock()
+                    .unwrap()
+                    .contains_key("req-drop")
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("SSE session not removed");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_end_with_protocol_error() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        for (name, chunk) in [
+            ("invalid flags", Ok(encode_raw_connect_frame(0x80, b""))),
+            ("invalid protobuf", Ok(encode_raw_connect_frame(0, &[0xff]))),
+            ("invalid gzip", Ok(encode_raw_connect_frame(1, b"bad gzip"))),
+            ("truncated envelope", Ok(Bytes::from_static(&[0, 0, 0]))),
+            (
+                "truncated payload",
+                Ok(Bytes::from_static(&[0, 0, 0, 0, 2, 0])),
+            ),
+            (
+                "body error",
+                Err(ProxyError::Io(std::io::Error::other("body failed"))),
+            ),
+        ] {
+            let response = service
+                .handle(Request::new(ProxyBody::from_stream(stream::iter([
+                    Ok(encode_connect_frame(&start).unwrap()),
+                    chunk,
+                ]))))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(
+                final_frame_error_code(body_data_stream(response.into_body()))
+                    .await
+                    .as_deref(),
+                Some("invalid_argument"),
+                "{name}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_byok_run_records_trace_under_client_request_id() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let request_id = "6f1c2b9e-4d5a-4e8f-9a0b-1c2d3e4f5a6b";
+        let mut request = Request::new(ProxyBody::from_stream(stream::iter([
+            Ok::<_, ProxyError>(encode_connect_frame(&start).unwrap()),
+            Ok(encode_connect_frame(&finish_message(false)).unwrap()),
+        ])));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+        assert_final_frame(body_data_stream(response.into_body()), None).await;
+        let trace = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if let Some(trace) = service.store.cursor_trace(request_id).await.unwrap() {
+                    if trace.status != "running" {
+                        return trace;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("trace must reach a terminal state");
+        assert_eq!(trace.status, "completed");
+        assert_eq!(trace.route, "local_byok");
+        assert!(trace.request_bytes > 0 && trace.response_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn http2_byok_run_links_invocation_run_id_and_captures_pipelined_first_chunk() {
+        struct CaptureRunIdProvider(mpsc::UnboundedSender<String>);
+
+        impl Provider for CaptureRunIdProvider {
+            fn stream(
+                &self,
+                invocation: ModelInvocation,
+                _cancellation: CancellationToken,
+            ) -> ProviderStream {
+                self.0.send(invocation.run_id).unwrap();
+                Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    crate::provider::FinishReason::Stop,
+                ))]))
+            }
+        }
+
+        let (run_id_tx, mut run_id_rx) = mpsc::unbounded_channel();
+        let (_dir, service, start) = test_service(Arc::new(CaptureRunIdProvider(run_id_tx))).await;
+        service.store.set_detailed_logging(true).await.unwrap();
+        let request_id = "8e2a1f4c-9b3d-4a7e-8c1f-2d4e6f8a9b0c";
+
+        let start_frame = encode_connect_frame(&start).unwrap();
+        let invoke_frame = encode_connect_frame(&invocation_message()).unwrap();
+        let finish_frame = encode_connect_frame(&finish_message(false)).unwrap();
+        // Pack RunRequest and InvokeModel into the same first HTTP/2 chunk.
+        let mut combined = start_frame.to_vec();
+        combined.extend_from_slice(&invoke_frame);
+
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(4);
+        in_tx.send(Ok(Bytes::from(combined))).await.unwrap();
+
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+        let seen_run_id = receive(&mut run_id_rx).await;
+        assert_eq!(seen_run_id, request_id);
+
+        in_tx.send(Ok(finish_frame.clone())).await.unwrap();
+        assert_final_frame(body_data_stream(response.into_body()), None).await;
+
+        let trace = tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if let Some(trace) = service.store.cursor_trace(request_id).await.unwrap() {
+                    if trace.status != "running" {
+                        return trace;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("trace must reach a terminal state");
+        let expected_request_bytes =
+            (start_frame.len() + invoke_frame.len() + finish_frame.len()) as i64;
+        assert_eq!(trace.request_bytes, expected_request_bytes);
+        let request_artifacts: Vec<_> = service
+            .store
+            .cursor_trace_artifacts(request_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|artifact| artifact.artifact_type == "run_inference_request")
+            .collect();
+        let captured_bytes: usize = request_artifacts.iter().map(|a| a.data.len()).sum();
+        assert_eq!(captured_bytes as i64, expected_request_bytes);
+    }
+
+    #[tokio::test]
+    async fn buffered_malformed_frame_does_not_wait_for_more_input() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        let mut bytes = encode_connect_frame(&start).unwrap().to_vec();
+        bytes.extend_from_slice(&encode_raw_connect_frame(0x80, b""));
+        in_tx.send(Ok(Bytes::from(bytes))).await.unwrap();
+        let response = service
+            .handle(Request::new(ProxyBody::from_stream(ReceiverStream::new(
+                in_rx,
+            ))))
+            .await;
+        assert_final_frame(
+            body_data_stream(response.into_body()),
+            Some("invalid_argument"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn finish_run_cancels_pending_invocation_and_terminates_response() {
+        for aborted in [false, true] {
+            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+            let (_dir, service, start) = test_service(Arc::new(PendingProvider(started_tx))).await;
+            let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+            in_tx
+                .send(Ok(encode_connect_frame(&start).unwrap()))
+                .await
+                .unwrap();
+            in_tx
+                .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+                .await
+                .unwrap();
+            let response = service
+                .handle(Request::new(ProxyBody::from_stream(ReceiverStream::new(
+                    in_rx,
+                ))))
+                .await;
+            let cancellation = receive(&mut started_rx).await;
+            in_tx
+                .send(Ok(encode_connect_frame(&finish_message(aborted)).unwrap()))
+                .await
+                .unwrap();
+            assert_final_frame(body_data_stream(response.into_body()), None).await;
+            assert!(cancellation.is_cancelled());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_invocation_returns_canceled_error_without_ending_run() {
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (_dir, service, start) = test_service(Arc::new(PendingProvider(started_tx))).await;
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx
+            .send(Ok(encode_connect_frame(&start).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+            .await
+            .unwrap();
+        let response = service
+            .handle(Request::new(ProxyBody::from_stream(ReceiverStream::new(
+                in_rx,
+            ))))
+            .await;
+        let cancellation = receive(&mut started_rx).await;
+        in_tx
+            .send(Ok(encode_connect_frame(&RunInferenceClientMessage {
+                message: Some(ClientMsg::CancelInvocation(RunInferenceCancelInvocation {
+                    invocation_id: "pending-invocation".into(),
+                })),
+                append_seq: 3,
+            })
+            .unwrap()))
+            .await
+            .unwrap();
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        loop {
+            decoder.push(&next_output(&mut output).await);
+            let (flags, payload) = decoder.next_frame().unwrap().unwrap();
+            assert_eq!(flags, 0);
+            let message = RunInferenceServerMessage::decode(payload).unwrap();
+            if let Some(ServerMsg::InvocationEnd(end)) = message.message {
+                assert_eq!(end.invocation_id, "pending-invocation");
+                assert_eq!(
+                    end.error
+                        .expect("cancellation must not signal success")
+                        .code,
+                    1
+                );
+                break;
+            }
+        }
+        assert!(cancellation.is_cancelled());
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(output, None).await;
+    }
+
     #[tokio::test]
     async fn byok_run_emits_ready_without_delta_streams_response_and_finishes() {
         let (msg_tx, msg_rx) = mpsc::channel(32);
         let (tx, mut rx) = mpsc::channel(32);
-        let writer = tokio::spawn(run_server_writer(msg_rx, tx));
+        let writer = tokio::spawn(run_server_writer(msg_rx, tx, None));
         let run_request = RunInferenceRunRequest {
             conversation_id: "conv-1".into(),
             requested_model: Some(InferenceRequestedModel {
@@ -1017,8 +1928,8 @@ mod tests {
             1,
             ProxyBody::from_stream(ReceiverStream::new(in_rx)),
             ConnectFrameDecoder::default(),
-            Vec::new(),
             msg_tx,
+            None,
         ));
 
         let mut decoder = ConnectFrameDecoder::default();
@@ -1076,8 +1987,13 @@ mod tests {
         assert!(got_ready && got_invocation_id && got_text && got_end && got_end_stream);
     }
 
-    #[tokio::test]
-    async fn sse_bridge_routes_run_inference_bidi_append_and_streams_ready() {
+    async fn test_service(
+        provider: Arc<dyn Provider>,
+    ) -> (
+        tempfile::TempDir,
+        RunInferenceService,
+        RunInferenceClientMessage,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::connect(&format!(
             "sqlite://{}",
@@ -1114,9 +2030,9 @@ mod tests {
             .await
             .unwrap();
         let clients = NetworkClients::new(store.clone());
-        let service = RunInferenceService::new(store, Arc::new(MockProvider), clients);
+        let service = RunInferenceService::new(store, provider, clients);
 
-        let start_payload = RunInferenceClientMessage {
+        let start = RunInferenceClientMessage {
             message: Some(ClientMsg::RunRequest(RunInferenceRunRequest {
                 conversation_id: "conv-sse".into(),
                 requested_model: Some(InferenceRequestedModel {
@@ -1129,16 +2045,26 @@ mod tests {
                 ..Default::default()
             })),
             append_seq: 1,
-        }
-        .encode_to_vec();
+        };
+        (dir, service, start)
+    }
+
+    #[tokio::test]
+    async fn sse_bridge_routes_run_inference_bidi_append_and_streams_ready() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let start_payload = start.encode_to_vec();
 
         // Must fail AgentClientMessage decode just like Cursor's real http1_sse BidiAppend.
         assert!(matches!(
-            service.try_start_bidi_append("req-sse", &start_payload).await,
+            service
+                .try_start_bidi_append("req-sse", &start_payload)
+                .await,
             BidiAppendRoute::Handled
         ));
 
-        let response = service.take_sse_stream("req-sse").await.expect("sse stream");
+        let SseRoute::Byok(response) = service.take_sse_route("req-sse").await else {
+            panic!("expected BYOK SSE route");
+        };
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         assert_eq!(
             response
@@ -1172,5 +2098,160 @@ mod tests {
         assert_eq!(flags, 0);
         let msg = RunInferenceServerMessage::decode(payload).unwrap();
         assert!(matches!(msg.message, Some(ServerMsg::RunReady(_))));
+    }
+
+    async fn wait_for_trace(
+        store: &Store,
+        request_id: &str,
+    ) -> crate::model::CursorRunTraceSummary {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if let Some(trace) = store.cursor_trace(request_id).await.unwrap() {
+                    if trace.status != "running" {
+                        return trace;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("trace must reach a terminal state")
+    }
+
+    #[tokio::test]
+    async fn official_sse_route_traces_requests_responses_and_cleans_up_session() {
+        let (_dir, service, _) = test_service(Arc::new(MockProvider)).await;
+        service.store.set_detailed_logging(true).await.unwrap();
+        let request_id = "2b7e1516-28ae-42a6-abf7-158809cf4f3c";
+        let official_start = RunInferenceClientMessage {
+            message: Some(ClientMsg::RunRequest(RunInferenceRunRequest {
+                conversation_id: "conv-official".into(),
+                requested_model: Some(InferenceRequestedModel {
+                    model_id: "claude-4-sonnet".into(),
+                    max_mode: false,
+                    parameters: vec![],
+                    built_in_model: true,
+                }),
+                ..Default::default()
+            })),
+            append_seq: 1,
+        }
+        .encode_to_vec();
+        let finish_payload = finish_message(false).encode_to_vec();
+
+        assert!(matches!(
+            service
+                .try_start_bidi_append(request_id, &official_start)
+                .await,
+            BidiAppendRoute::ForwardUpstream
+        ));
+        let SseRoute::Official(official) = service.take_sse_route(request_id).await else {
+            panic!("expected official SSE route");
+        };
+        assert!(matches!(
+            service
+                .try_route_existing_bidi_append(request_id, &finish_payload)
+                .await,
+            Some(BidiAppendRoute::ForwardUpstream)
+        ));
+
+        let upstream = axum::response::Response::builder()
+            .status(axum::http::StatusCode::OK)
+            .body(axum::body::Body::from_stream(stream::iter([
+                Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-1")),
+                Ok(Bytes::from_static(b"chunk-2")),
+            ])))
+            .unwrap();
+        let wrapped = official.wrap_response(upstream);
+        let body = axum::body::to_bytes(wrapped.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"chunk-1chunk-2");
+
+        assert!(!service
+            .sse_sessions
+            .lock()
+            .unwrap()
+            .contains_key(request_id));
+        let trace = wait_for_trace(&service.store, request_id).await;
+        assert_eq!(trace.route, "cursor_official");
+        assert_eq!(trace.status, "completed");
+        assert_eq!(trace.model_id.as_deref(), Some("claude-4-sonnet"));
+        assert_eq!(trace.http_status, Some(200));
+        assert_eq!(
+            trace.request_bytes,
+            (official_start.len() + 5 + finish_payload.len() + 5) as i64
+        );
+        assert_eq!(trace.response_bytes, 14);
+        assert_eq!(trace.response_event_count, 2);
+        let artifacts = service
+            .store
+            .cursor_trace_artifacts(request_id)
+            .await
+            .unwrap();
+        assert_eq!(artifacts.len(), 4);
+        assert_eq!(artifacts[2].source, "cursor_official");
+    }
+
+    #[tokio::test]
+    async fn traced_upstream_stream_records_http_error_stream_error_and_early_drop() {
+        let (_dir, service, _) = test_service(Arc::new(MockProvider)).await;
+
+        // Non-2xx HTTP response completes with error status.
+        let id = "11111111-1111-4111-8111-111111111111";
+        let trace = service
+            .start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"))
+            .await;
+        trace.response_started(502);
+        let mut s = TracedUpstreamStream {
+            inner: Box::pin(stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+                b"bad gateway",
+            ))])),
+            status: StatusCode::BAD_GATEWAY,
+            trace: Some(trace),
+            _cleanup: None,
+        };
+        while s.next().await.is_some() {}
+        let summary = wait_for_trace(&service.store, id).await;
+        assert_eq!(summary.status, "error");
+        assert_eq!(summary.http_status, Some(502));
+        assert_eq!(summary.error_message.as_deref(), Some("upstream HTTP 502"));
+
+        // Early drop cancels immediately even when another recorder clone (outgoing pump) exists.
+        let id = "22222222-2222-4222-8222-222222222222";
+        let trace = service
+            .start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"))
+            .await;
+        let outgoing_clone = trace.clone();
+        trace.response_started(200);
+        let s = TracedUpstreamStream {
+            inner: Box::pin(stream::pending::<Result<Bytes, std::io::Error>>()),
+            status: StatusCode::OK,
+            trace: Some(trace),
+            _cleanup: None,
+        };
+        drop(s);
+        let summary = wait_for_trace(&service.store, id).await;
+        assert_eq!(summary.status, "cancelled");
+        drop(outgoing_clone);
+
+        // Stream transport error closes trace as error.
+        let id = "33333333-3333-4333-8333-333333333333";
+        let trace = service
+            .start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"))
+            .await;
+        trace.response_started(200);
+        let mut s = TracedUpstreamStream {
+            inner: Box::pin(stream::iter([Err::<Bytes, _>(std::io::Error::other(
+                "stream reset",
+            ))])),
+            status: StatusCode::OK,
+            trace: Some(trace),
+            _cleanup: None,
+        };
+        assert!(s.next().await.unwrap().is_err());
+        let summary = wait_for_trace(&service.store, id).await;
+        assert_eq!(summary.status, "error");
+        assert_eq!(summary.error_message.as_deref(), Some("stream reset"));
     }
 }

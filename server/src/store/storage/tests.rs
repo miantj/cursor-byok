@@ -10,7 +10,7 @@ use crate::{
         CanonicalMessage, ConversationId, NewLlmCall, Origin, ProviderType, Role,
         OPENAI_CHAT_ENDPOINT,
     },
-    store::{BlobEdge, BlobId},
+    store::{BlobEdge, BlobId, CursorTraceArtifactWrite, CursorTraceData, CursorTraceFinish},
 };
 
 const LARGE_BYTES: usize = 4 * 1024 * 1024;
@@ -70,21 +70,41 @@ async fn fixture(path: &Path) -> Store {
         .finish_llm_call("call", "completed", Some("stop"), 20, None, None)
         .await
         .unwrap();
+    let received_at_ms = now_ms();
     store
-        .start_cursor_trace_if_detailed("trace", Some("conversation"), "local_byok", None)
-        .await
-        .unwrap();
-    store
-        .append_cursor_trace_artifact(
+        .start_cursor_trace(
             "trace",
-            "run_sse_chunk",
-            "byok_server",
-            &vec![b't'; LARGE_BYTES],
-            &serde_json::json!({}),
+            Some("conversation"),
+            "local_byok",
+            None,
+            received_at_ms,
         )
         .await
         .unwrap();
-    store.finish_cursor_trace("trace", None).await.unwrap();
+    store
+        .finish_cursor_trace(
+            "trace",
+            received_at_ms,
+            &CursorTraceFinish {
+                status: "completed",
+                error: None,
+                finished_at_ms: now_ms(),
+                data: CursorTraceData {
+                    response_bytes: LARGE_BYTES as i64,
+                    response_event_count: 1,
+                    artifacts: vec![CursorTraceArtifactWrite {
+                        artifact_type: "run_inference_response",
+                        source: "byok_server",
+                        data: vec![b't'; LARGE_BYTES],
+                        byte_count: LARGE_BYTES,
+                        created_at_ms: now_ms(),
+                    }],
+                    ..CursorTraceData::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
     // Put all fixture pages in the main file before measuring. The cleanup itself
     // must shrink both files while the application's connection pool stays open.
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -157,16 +177,16 @@ async fn clear_details_reclaims_files_and_preserves_history_and_shared_blobs() {
         )
         .await
         .unwrap();
-    store
-        .link_cursor_trace_artifact(
-            "trace",
-            "shared",
-            "byok_server",
-            &shared,
-            &serde_json::json!({}),
-        )
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO cursor_run_trace_artifacts (
+            request_id, seq, artifact_type, source, blob_id, created_at_ms
+         ) VALUES ('trace', 1, 'shared', 'byok_server', ?, ?)",
+    )
+    .bind(shared.as_bytes().as_slice())
+    .bind(now_ms())
+    .execute(store.pool())
+    .await
+    .unwrap();
     let call_before = serde_json::to_value(store.llm_call("call").await.unwrap()).unwrap();
     let trace_before = serde_json::to_value(store.cursor_trace("trace").await.unwrap()).unwrap();
     let models_before = serde_json::to_value(store.models().await.unwrap()).unwrap();

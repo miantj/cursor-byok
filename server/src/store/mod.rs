@@ -18,7 +18,7 @@ mod tool_rounds;
 mod writer;
 
 pub use cas::*;
-pub(crate) use cursor_traces::BufferedCursorTraceChunk;
+pub(crate) use cursor_traces::{CursorTraceArtifactWrite, CursorTraceData, CursorTraceFinish};
 pub(crate) use llm_calls::BufferedLlmChunk;
 #[cfg(test)]
 pub(crate) use llm_calls::ContextUsageAnchor;

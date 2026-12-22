@@ -152,9 +152,7 @@ impl HttpHandler for CursorRelay {
                 return RequestOrResponse::Response(service.handle(request).await);
             }
         }
-        let is_local_token = super::request_uses_local_cursor_token(request.headers());
-        let locally_routed =
-            should_route_locally(original.path(), *self.tab_mode.read(), is_local_token);
+        let locally_routed = should_route_locally(original.path(), *self.tab_mode.read());
         if is_cursor_host(host) && locally_routed {
             if let Ok(value) = original.to_string().parse() {
                 request.headers_mut().insert(UPSTREAM_URL_HEADER, value);
@@ -195,9 +193,8 @@ pub fn is_cursor_host(host: &str) -> bool {
     host.ends_with(".cursor.sh")
 }
 
-fn should_route_locally(path: &str, tab_mode: TabMode, is_local_token: bool) -> bool {
+fn should_route_locally(path: &str, tab_mode: TabMode) -> bool {
     crate::api::cursor::routes::is_local_path(path)
-        || (is_local_token && crate::api::cursor::routes::is_local_token_only_path(path))
         || (is_tab_path(path) && tab_mode != TabMode::Direct)
 }
 
@@ -218,8 +215,8 @@ mod tests {
             "/auth/stripe_profile",
         ] {
             assert!(
-                should_route_locally(path, TabMode::Direct, true),
-                "{path} must stay local for local-token sessions"
+                should_route_locally(path, TabMode::Direct),
+                "{path} must stay local"
             );
         }
         for path in [
@@ -232,12 +229,8 @@ mod tests {
             "/agent.v1.AgentService/UpdateConversationMetadata",
         ] {
             assert!(
-                !should_route_locally(path, TabMode::Direct, true),
+                !should_route_locally(path, TabMode::Direct),
                 "{path} must pass through to preserve Cursor local_loop and server config"
-            );
-            assert!(
-                !should_route_locally(path, TabMode::Direct, false),
-                "{path} must pass through for real Cursor accounts"
             );
         }
     }

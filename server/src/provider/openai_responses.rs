@@ -169,6 +169,7 @@ impl Provider for OpenAiResponsesProvider {
             let mut reasoning_items = Vec::new();
             let mut saw_tool = false;
             let mut saw_completed_item = false;
+            let mut saw_done_marker = false;
             let mut terminal = false;
             loop {
                 let event = tokio::select! {
@@ -177,7 +178,7 @@ impl Provider for OpenAiResponsesProvider {
                 };
                 let Some(event) = event else { break };
                 let event = event.map_err(|error| map_sse_error("OpenAI Responses", error))?;
-                if event.data == "[DONE]" { break; }
+                if event.data == "[DONE]" { saw_done_marker = true; break; }
                 let value: Value = serde_json::from_str(&event.data)?;
                 if let Some(error) = provider_event_error("OpenAI Responses", &value) {
                     Err(error)?;
@@ -319,7 +320,7 @@ impl Provider for OpenAiResponsesProvider {
                     _ => {}
                 }
             }
-            if !terminal && saw_completed_item {
+            if !terminal && saw_done_marker && saw_completed_item {
                 if let Some(event) = thinking.close() { yield event; }
                 if text_open { yield ModelEvent::TextEnd; }
                 if tools.values().any(|tool| !tool.ended) {
@@ -729,6 +730,113 @@ mod tests {
                 request_timeout: std::time::Duration::from_secs(10),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn completed_output_items_do_not_make_clean_eof_successful() {
+        for (item, item_end) in [
+            (
+                json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "hello"}]}),
+                ModelEvent::TextEnd,
+            ),
+            (
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_tool", "name": "Glob", "arguments": "{}", "status": "completed"}),
+                ModelEvent::ToolCallEnd { index: 0 },
+            ),
+        ] {
+            let payload = format!(
+                "{}{}",
+                sse("response.created", json!({"type": "response.created"})),
+                sse(
+                    "response.output_item.done",
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                ),
+            );
+            let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
+            let events = test_provider(url)
+                .stream(
+                    test_invocation(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .collect::<Vec<_>>()
+                .await;
+
+            assert!(events
+                .iter()
+                .any(|event| event.as_ref().is_ok_and(|event| event == &item_end)));
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, Ok(ModelEvent::Done(_)))),
+                "item completion without a terminal event produced Done: {events:?}"
+            );
+            let error = events.last().unwrap().as_ref().unwrap_err();
+            assert!(error.is_retryable(), "{error}");
+            assert!(
+                error.to_string().contains("stream ended without"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_output_items_with_terminal_markers_finish_successfully() {
+        for (item, finish) in [
+            (
+                json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "hello"}]}),
+                FinishReason::Stop,
+            ),
+            (
+                json!({"type": "function_call", "id": "fc_1", "call_id": "call_tool", "name": "Glob", "arguments": "{}", "status": "completed"}),
+                FinishReason::ToolUse,
+            ),
+        ] {
+            let item_done = sse(
+                "response.output_item.done",
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            );
+            for (terminal, expected_finish) in [
+                ("data: [DONE]\n\n".to_string(), finish),
+                (
+                    sse(
+                        "response.completed",
+                        json!({"type": "response.completed", "response": {}}),
+                    ),
+                    finish,
+                ),
+                (
+                    sse(
+                        "response.incomplete",
+                        json!({"type": "response.incomplete", "response": {}}),
+                    ),
+                    FinishReason::Length,
+                ),
+            ] {
+                let url = spawn_sse_server(vec![(
+                    std::time::Duration::ZERO,
+                    format!("{item_done}{terminal}"),
+                )])
+                .await;
+                let events = test_provider(url)
+                    .stream(
+                        test_invocation(),
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(events.last(), Some(&ModelEvent::Done(expected_finish)));
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, ModelEvent::Done(_)))
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     #[tokio::test]

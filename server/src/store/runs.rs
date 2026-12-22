@@ -179,6 +179,14 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
+            "UPDATE cursor_run_traces SET status = 'error', finished_at_ms = ?,
+             error_message = 'server stopped while the Cursor request was still active'
+             WHERE status = 'running'",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
             "UPDATE conversations SET active_run_id = NULL, updated_at_ms = ?
              WHERE active_run_id IN (SELECT run_id FROM runs WHERE status = 'running')",
         )
@@ -350,6 +358,37 @@ fn run_kind_columns(kind: &RunKind) -> (Option<&str>, Option<&str>, &'static str
 mod tests {
     use super::*;
     use crate::model::ConversationId;
+
+    #[tokio::test]
+    async fn connecting_fails_cursor_traces_left_active_by_a_stopped_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        for (request_id, status) in [("abandoned", "running"), ("done", "completed")] {
+            sqlx::query(
+                "INSERT INTO cursor_run_traces (request_id, route, status, received_at_ms)
+                 VALUES (?, 'cursor_official', ?, 1)",
+            )
+            .bind(request_id)
+            .bind(status)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        store.pool().close().await;
+        let store = Store::connect(&url).await.unwrap();
+        let abandoned = store.cursor_trace("abandoned").await.unwrap().unwrap();
+        assert_eq!(abandoned.status, "error");
+        assert_eq!(
+            abandoned.error_message.as_deref(),
+            Some("server stopped while the Cursor request was still active")
+        );
+        assert!(abandoned.finished_at_ms.is_some());
+        assert_eq!(
+            store.cursor_trace("done").await.unwrap().unwrap().status,
+            "completed"
+        );
+    }
 
     #[tokio::test]
     async fn connecting_fails_runs_left_active_by_a_stopped_process() {

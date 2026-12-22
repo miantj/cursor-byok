@@ -14,7 +14,7 @@ use crate::{
         proxy::{self, CursorProxy},
     },
     cursor::{
-        inference::BidiAppendRoute,
+        inference::{BidiAppendRoute, SseRoute},
         protocol::{
             connect,
             proto::{agent::v1 as agent, aiserver::v1 as ai},
@@ -156,14 +156,31 @@ async fn run_inference_sse_handler(
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
     let req: agent::BidiRequestId = connect::decode_unary(&body)?;
-    if let Some(response) = state.run_inference().take_sse_stream(&req.request_id).await {
-        return Ok(response);
+    match state.run_inference().take_sse_route(&req.request_id).await {
+        SseRoute::Byok(response) => Ok(response),
+        SseRoute::Official(official) => {
+            let response = match proxy::forward(
+                Extension(proxy),
+                Request::from_parts(parts, Body::from(body)),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    official.fail(&error.to_string());
+                    return Err(error);
+                }
+            };
+            Ok(official.wrap_response(response))
+        }
+        SseRoute::Passthrough => {
+            proxy::forward(
+                Extension(proxy),
+                Request::from_parts(parts, Body::from(body)),
+            )
+            .await
+        }
     }
-    proxy::forward(
-        Extension(proxy),
-        Request::from_parts(parts, Body::from(body)),
-    )
-    .await
 }
 
 async fn bidi_handler(

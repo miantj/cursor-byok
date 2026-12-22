@@ -32,10 +32,6 @@ pub const KNOWLEDGE_BASE_REMOVE: &str = "/aiserver.v1.AiService/KnowledgeBaseRem
 pub const FULL_STRIPE_PROFILE: &str = "/auth/full_stripe_profile";
 pub const STRIPE_PROFILE: &str = "/auth/stripe_profile";
 
-pub(crate) fn is_local_token_only_path(_path: &str) -> bool {
-    false
-}
-
 pub(crate) fn is_local_path(path: &str) -> bool {
     matches!(
         path,

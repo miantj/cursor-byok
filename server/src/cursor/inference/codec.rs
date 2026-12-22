@@ -1,6 +1,6 @@
 //! Wire codec for Cursor's `aiserver.v1.InferenceService/RunInference` Connect bidi RPC.
 //! Field numbers match `protocols/cursor/inference_v1.proto` (extracted from Cursor 3.35.11).
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
 use bytes::{Bytes, BytesMut};
 use flate2::read::GzDecoder;
@@ -258,6 +258,8 @@ pub struct RunInferencePromptModelMetadata {
     pub agent_token_limit: Option<i32>,
     #[prost(string, tag = "35")]
     pub persona: String,
+    #[prost(btree_map = "string, message", tag = "36")]
+    pub feature_flags: BTreeMap<String, RunInferenceFlagValue>,
     #[prost(string, optional, tag = "39")]
     pub effort_level: Option<String>,
     #[prost(bool, tag = "40")]
@@ -266,6 +268,56 @@ pub struct RunInferencePromptModelMetadata {
     pub enable_line_numbers: bool,
     #[prost(string, tag = "44")]
     pub self_identity_name: String,
+    #[prost(message, repeated, tag = "46")]
+    pub agent_mode_configs: Vec<RunInferenceAgentModeConfig>,
+    #[prost(bool, optional, tag = "47")]
+    pub use_new_plan_mode_prompts: Option<bool>,
+    #[prost(message, optional, tag = "48")]
+    pub ask_question_config: Option<RunInferenceAskQuestionConfig>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RunInferenceFlagValue {
+    #[prost(oneof = "run_inference_flag_value::Value", tags = "1, 2, 3")]
+    pub value: Option<run_inference_flag_value::Value>,
+}
+
+pub mod run_inference_flag_value {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Value {
+        #[prost(bool, tag = "1")]
+        BoolValue(bool),
+        #[prost(double, tag = "2")]
+        NumberValue(f64),
+        #[prost(string, tag = "3")]
+        StringValue(String),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RunInferenceAgentModeConfig {
+    #[prost(string, tag = "1")]
+    pub mode_id: String,
+    #[prost(bool, tag = "2")]
+    pub enable_ask_question_tool: bool,
+    #[prost(message, optional, tag = "3")]
+    pub switch_mode_tool_config: Option<RunInferenceSwitchModeToolConfig>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RunInferenceSwitchModeToolConfig {
+    #[prost(string, repeated, tag = "1")]
+    pub target_modes: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RunInferenceAskQuestionConfig {
+    #[prost(string, tag = "1")]
+    pub tool_name: String,
+    #[prost(bool, tag = "2")]
+    pub auto_reject_first: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -646,6 +698,10 @@ impl ConnectFrameDecoder {
         Ok(Some((flags, raw.slice(5..))))
     }
 
+    pub fn buffered_bytes(&self) -> Bytes {
+        Bytes::copy_from_slice(&self.buffer)
+    }
+
     pub fn into_remaining_bytes(self) -> Bytes {
         self.buffer.freeze()
     }
@@ -706,6 +762,61 @@ mod tests {
     use flate2::{write::GzEncoder, Compression};
 
     use super::*;
+
+    #[test]
+    fn prompt_metadata_matches_cursor_wire_tags_and_presence() {
+        // Independent wire fixture from the Cursor 3.35.11 message descriptors.
+        // Map entries contain oneof values (including false), not JSON or scalar values.
+        let wire = hex::decode(concat!(
+            "a202070a016212020800",                     // tag 36, map["b"] = bool false
+            "a2020e0a016e1209110000000000408f40",       // tag 36, map["n"] = double 1000
+            "a202110a0173120c1a0a616c6c2d737461746963", // tag 36, map["s"] = "all-static"
+            "f202170a056167656e7410011a0c0a04636861740a04706c616e", // tag 46, agent + switch targets
+            "f202060a0463686174", // tag 46, chat, AskQuestion disabled
+            "f80200",             // tag 47, explicitly false (optional)
+            "82030f0a0b41736b5175657374696f6e1001", // tag 48, AskQuestion + auto reject true
+        ))
+        .unwrap();
+        use run_inference_flag_value::Value;
+
+        let expected = RunInferencePromptModelMetadata {
+            feature_flags: [
+                ("b", Value::BoolValue(false)),
+                ("n", Value::NumberValue(1000.0)),
+                ("s", Value::StringValue("all-static".into())),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), RunInferenceFlagValue { value: Some(value) }))
+            .collect(),
+            agent_mode_configs: vec![
+                RunInferenceAgentModeConfig {
+                    mode_id: "agent".into(),
+                    enable_ask_question_tool: true,
+                    switch_mode_tool_config: Some(RunInferenceSwitchModeToolConfig {
+                        target_modes: vec!["chat".into(), "plan".into()],
+                    }),
+                },
+                RunInferenceAgentModeConfig {
+                    mode_id: "chat".into(),
+                    ..Default::default()
+                },
+            ],
+            use_new_plan_mode_prompts: Some(false),
+            ask_question_config: Some(RunInferenceAskQuestionConfig {
+                tool_name: "AskQuestion".into(),
+                auto_reject_first: true,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            RunInferencePromptModelMetadata::decode(wire.as_slice()).unwrap(),
+            expected
+        );
+        assert_eq!(expected.encode_to_vec(), wire);
+        let absent = RunInferencePromptModelMetadata::decode(&[][..]).unwrap();
+        assert_eq!(absent.use_new_plan_mode_prompts, None);
+        assert_eq!(absent.ask_question_config, None);
+    }
 
     #[test]
     fn decodes_gzip_compressed_connect_frame() {
