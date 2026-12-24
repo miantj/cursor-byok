@@ -49,6 +49,7 @@ where
     let value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
     Err(Error::ProviderResponse {
         message: format!("{label} {status}: {body}"),
+        kind: super::classify_provider_error(Some(status), &value),
         retryable: super::retryable_provider_response(Some(status), &value),
         retry_after,
     })

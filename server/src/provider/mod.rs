@@ -82,6 +82,7 @@ fn provider_event_error(label: &str, value: &serde_json::Value) -> Option<crate:
     });
     Some(crate::Error::ProviderResponse {
         message: format!("{label} error: {detail}"),
+        kind: classify_provider_error(None, value),
         retryable: retryable_provider_response(None, value),
         retry_after: None,
     })
@@ -93,6 +94,70 @@ fn provider_error_payload(value: &serde_json::Value) -> &serde_json::Value {
         .filter(|error| !error.is_null())
         .or_else(|| value.get("error").filter(|error| !error.is_null()))
         .unwrap_or(value)
+}
+
+pub(super) fn classify_provider_error(
+    status: Option<reqwest::StatusCode>,
+    value: &serde_json::Value,
+) -> crate::error::ProviderErrorKind {
+    use crate::error::ProviderErrorKind;
+
+    let error = provider_error_payload(value);
+    let identities = ["code", "type"].map(|key| error.get(key).and_then(serde_json::Value::as_str));
+    for identity in identities.iter().flatten() {
+        match *identity {
+            "context_length_exceeded" | "prompt_too_long" | "request_too_large" => {
+                return ProviderErrorKind::InputTokenLimit;
+            }
+            "max_output_tokens" | "output_token_limit" => {
+                return ProviderErrorKind::OutputTokenLimit;
+            }
+            "rate_limit_error" | "rate_limit_exceeded" => {
+                return ProviderErrorKind::RateLimit;
+            }
+            "authentication_error" | "invalid_api_key" => {
+                return ProviderErrorKind::Authentication;
+            }
+            "permission_error" => {
+                return ProviderErrorKind::Permission;
+            }
+            "overloaded_error" | "service_unavailable" => {
+                return ProviderErrorKind::Overloaded;
+            }
+            "content_policy_violation" | "content_filter" => {
+                return ProviderErrorKind::ContentFilter;
+            }
+            _ => {}
+        }
+    }
+    if let Some(status) = status {
+        match status.as_u16() {
+            401 => return ProviderErrorKind::Authentication,
+            403 => return ProviderErrorKind::Permission,
+            413 => return ProviderErrorKind::InputTokenLimit,
+            429 => return ProviderErrorKind::RateLimit,
+            503 | 529 => return ProviderErrorKind::Overloaded,
+            408 | 425 | 500 | 502 | 504 => return ProviderErrorKind::Transient,
+            _ => {}
+        }
+    }
+    if identities.iter().flatten().any(|identity| {
+        matches!(
+            *identity,
+            "server_error"
+                | "api_error"
+                | "internal_error"
+                | "upstream_error"
+                | "upstream_stream_read_error"
+                | "stream_error"
+                | "timeout"
+                | "bad_gateway"
+                | "gateway_timeout"
+        )
+    }) {
+        return ProviderErrorKind::Transient;
+    }
+    ProviderErrorKind::Unknown
 }
 
 fn retryable_provider_response(
@@ -375,6 +440,55 @@ mod tests {
             &serde_json::json!({"type": "response.completed", "error": null})
         )
         .is_none());
+    }
+
+    #[test]
+    fn classifies_provider_error_kinds_from_status_and_payload() {
+        use crate::error::ProviderErrorKind;
+
+        assert_eq!(
+            classify_provider_error(
+                Some(reqwest::StatusCode::TOO_MANY_REQUESTS),
+                &serde_json::json!({"error": {"type": "rate_limit_error", "message": "limit"}}),
+            ),
+            ProviderErrorKind::RateLimit
+        );
+        assert_eq!(
+            classify_provider_error(
+                Some(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+                &serde_json::json!({"error": {"type": "api_error", "message": "down"}}),
+            ),
+            ProviderErrorKind::Overloaded
+        );
+        assert_eq!(
+            classify_provider_error(
+                None,
+                &serde_json::json!({"type": "error", "code": "upstream_stream_read_error"}),
+            ),
+            ProviderErrorKind::Transient
+        );
+        assert_eq!(
+            classify_provider_error(
+                Some(reqwest::StatusCode::BAD_REQUEST),
+                &serde_json::json!({"error": {"code": "context_length_exceeded"}}),
+            ),
+            ProviderErrorKind::InputTokenLimit
+        );
+        assert_eq!(
+            classify_provider_error(Some(reqwest::StatusCode::UNAUTHORIZED), &serde_json::Value::Null),
+            ProviderErrorKind::Authentication
+        );
+        assert_eq!(
+            classify_provider_error(Some(reqwest::StatusCode::FORBIDDEN), &serde_json::Value::Null),
+            ProviderErrorKind::Permission
+        );
+        assert_eq!(
+            classify_provider_error(
+                Some(reqwest::StatusCode::BAD_REQUEST),
+                &serde_json::json!({"error": {"code": "content_policy_violation"}}),
+            ),
+            ProviderErrorKind::ContentFilter
+        );
     }
 
     fn assert_provider_error(label: &str, value: serde_json::Value, expected: &str) {

@@ -7,6 +7,19 @@ use axum::{
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderErrorKind {
+    RateLimit,
+    Overloaded,
+    InputTokenLimit,
+    OutputTokenLimit,
+    Authentication,
+    Permission,
+    ContentFilter,
+    Transient,
+    Unknown,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("configuration error: {0}")]
@@ -18,6 +31,7 @@ pub enum Error {
     #[error("provider error: {message}")]
     ProviderResponse {
         message: String,
+        kind: ProviderErrorKind,
         retryable: bool,
         retry_after: Option<std::time::Duration>,
     },
@@ -62,7 +76,6 @@ pub(crate) fn error_detail(error: &dyn std::error::Error) -> String {
 }
 
 impl Error {
-    #[cfg(test)]
     pub(crate) fn is_retryable(&self) -> bool {
         match self {
             Self::ProviderResponse { retryable, .. } => *retryable,
@@ -70,6 +83,27 @@ impl Error {
                 error.is_timeout() || error.is_connect() || Self::is_truncated_http_body(error)
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn retry_after(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::ProviderResponse { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn provider_error_kind(&self) -> ProviderErrorKind {
+        match self {
+            Self::ProviderResponse { kind, .. } => *kind,
+            Self::Http(error)
+                if error.is_timeout()
+                    || error.is_connect()
+                    || Self::is_truncated_http_body(error) =>
+            {
+                ProviderErrorKind::Transient
+            }
+            _ => ProviderErrorKind::Unknown,
         }
     }
 
@@ -103,6 +137,7 @@ impl Error {
     pub(crate) fn transient_provider(message: impl Into<String>) -> Self {
         Self::ProviderResponse {
             message: message.into(),
+            kind: ProviderErrorKind::Transient,
             retryable: true,
             retry_after: None,
         }

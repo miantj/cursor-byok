@@ -49,13 +49,16 @@ use super::{
         RunInferenceInvokeModel, RunInferencePromptModelMetadata, RunInferenceRunReady,
         RunInferenceRunRequest, RunInferenceServerMessage, RUN_INFERENCE_PATH,
     },
-    translate::{to_model_invocation, ResponseTranslator},
+    translate::{resolved_context_window_tokens, to_model_invocation, ResponseTranslator},
 };
 
 const CURSOR_UPSTREAM: &str = "https://api2.cursor.sh";
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 const SSE_ROUTE_WAIT: Duration = Duration::from_secs(2);
 const UPSTREAM_SSE_TTL: Duration = Duration::from_secs(30);
+const MAX_INVOCATION_RETRIES: u32 = 3;
+const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 pub enum BidiAppendRoute {
     Handled,
@@ -144,6 +147,7 @@ pub struct RunInferenceService {
     clients: NetworkClients,
     sse_sessions: Arc<Mutex<HashMap<String, SseSession>>>,
     sse_notify: Arc<Notify>,
+    retry_base_delay: Duration,
 }
 
 impl RunInferenceService {
@@ -154,7 +158,14 @@ impl RunInferenceService {
             clients,
             sse_sessions: Arc::new(Mutex::new(HashMap::new())),
             sse_notify: Arc::new(Notify::new()),
+            retry_base_delay: INITIAL_RETRY_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    fn with_retry_base_delay(mut self, retry_base_delay: Duration) -> Self {
+        self.retry_base_delay = retry_base_delay;
+        self
     }
 
     pub async fn try_route_existing_bidi_append(
@@ -537,9 +548,10 @@ impl RunInferenceService {
         trace.response_started(200);
         let writer = tokio::spawn(run_server_writer(msg_rx, byte_tx, Some(trace.clone())));
         let provider = self.provider.clone();
+        let retry_base_delay = self.retry_base_delay;
         let sessions = sse_cleanup.as_ref().map(|_| self.sse_sessions.clone());
         tokio::spawn(async move {
-            let end = run_byok_session(
+            let (end, last_invocation_error) = run_byok_session(
                 provider,
                 model,
                 run_request,
@@ -548,9 +560,15 @@ impl RunInferenceService {
                 decoder,
                 msg_tx,
                 Some(trace.clone()),
+                retry_base_delay,
             )
             .await;
-            finish_local_trace(&trace, end, writer.await.unwrap_or(false));
+            finish_local_trace(
+                &trace,
+                end,
+                last_invocation_error,
+                writer.await.unwrap_or(false),
+            );
             if let (Some(sessions), Some((key, session_in_tx))) = (sessions, sse_cleanup) {
                 if let Some(session_in_tx) = session_in_tx.upgrade() {
                     let mut sessions = sessions
@@ -850,9 +868,15 @@ async fn run_server_writer(
     false
 }
 
-fn finish_local_trace(trace: &CursorTraceRecorder, end: SessionEnd, terminal_sent: bool) {
+fn finish_local_trace(
+    trace: &CursorTraceRecorder,
+    end: SessionEnd,
+    last_invocation_error: Option<String>,
+    terminal_sent: bool,
+) {
     match end {
         SessionEnd::ProtocolError(error) => trace.finish("error", Some(error.to_string())),
+        _ if last_invocation_error.is_some() => trace.finish("error", last_invocation_error),
         SessionEnd::FinishRun { aborted: true, .. } | SessionEnd::ResponseClosed => {
             trace.finish("cancelled", None)
         }
@@ -862,6 +886,26 @@ fn finish_local_trace(trace: &CursorTraceRecorder, end: SessionEnd, terminal_sen
 }
 
 type ActiveInvocations = Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>;
+type LastInvocationError = Arc<Mutex<Option<String>>>;
+
+fn retry_delay(error: &crate::Error, retries_done: u32, base_delay: Duration) -> Duration {
+    base_delay
+        .saturating_mul(1 << retries_done.min(MAX_INVOCATION_RETRIES))
+        .max(error.retry_after().unwrap_or_default())
+}
+
+fn should_retry_invocation(
+    error: &crate::Error,
+    output_sent: bool,
+    retries_done: u32,
+    base_delay: Duration,
+) -> Option<Duration> {
+    if output_sent || !error.is_retryable() || retries_done >= MAX_INVOCATION_RETRIES {
+        return None;
+    }
+    let delay = retry_delay(error, retries_done, base_delay);
+    (delay <= MAX_RETRY_DELAY).then_some(delay)
+}
 
 enum SessionEnd {
     FinishRun {
@@ -884,8 +928,10 @@ async fn run_byok_session(
     mut decoder: ConnectFrameDecoder,
     tx: mpsc::Sender<ServerOutput>,
     trace: Option<CursorTraceRecorder>,
-) -> SessionEnd {
+    retry_base_delay: Duration,
+) -> (SessionEnd, Option<String>) {
     let last_client_seq = Arc::new(AtomicU64::new(initial_client_seq));
+    let last_invocation_error: LastInvocationError = Arc::new(Mutex::new(None));
     let run_id = trace
         .as_ref()
         .map(|trace| trace.request_id().to_owned())
@@ -910,9 +956,7 @@ async fn run_byok_session(
         prompt_model_metadata: Some(RunInferencePromptModelMetadata {
             vendor: model.model_type.as_str().into(),
             prompt_version: "latest".into(),
-            agent_token_limit: model
-                .context_window_tokens
-                .and_then(|value| i32::try_from(value).ok()),
+            agent_token_limit: Some(resolved_context_window_tokens(model.context_window_tokens)),
             persona: "anonymous".into(),
             effort_level: normalize_effort_level(model.reasoning_effort.as_deref()),
             supports_assistant_message_prefill: false,
@@ -940,10 +984,11 @@ async fn run_byok_session(
         .await
         .is_err()
     {
-        return SessionEnd::ResponseClosed;
+        return (SessionEnd::ResponseClosed, None);
     }
 
     let active_invocations: ActiveInvocations = Arc::new(Mutex::new(HashMap::new()));
+    let mut invocation_counts: HashMap<String, u32> = HashMap::new();
     let mut call_index: u64 = 0;
     let mut incoming = body_data_stream(body);
 
@@ -964,9 +1009,12 @@ async fn run_byok_session(
                     &run_id,
                     &conversation_id,
                     &mut call_index,
+                    &mut invocation_counts,
                     &active_invocations,
+                    &last_invocation_error,
                     &tx,
                     &last_client_seq,
+                    retry_base_delay,
                 )
                 .await
                 {
@@ -1005,7 +1053,15 @@ async fn run_byok_session(
 
     cancel_all(&active_invocations);
     let error = match &end {
-        SessionEnd::ResponseClosed => return end,
+        SessionEnd::ResponseClosed => {
+            return (
+                end,
+                last_invocation_error
+                    .lock()
+                    .expect("last invocation error lock poisoned")
+                    .clone(),
+            );
+        }
         SessionEnd::ProtocolError(error) => {
             tracing::warn!(%error, "invalid RunInference client stream");
             Some(ConnectStreamError {
@@ -1024,7 +1080,11 @@ async fn run_byok_session(
         SessionEnd::ClientEndStream | SessionEnd::RequestEof => None,
     };
     let _ = tx.send(ServerOutput::End(error)).await;
-    end
+    let recorded_error = last_invocation_error
+        .lock()
+        .expect("last invocation error lock poisoned")
+        .clone();
+    (end, recorded_error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1036,9 +1096,12 @@ async fn handle_client_frame(
     run_id: &str,
     conversation_id: &str,
     call_index: &mut u64,
+    invocation_counts: &mut HashMap<String, u32>,
     active_invocations: &ActiveInvocations,
+    last_invocation_error: &LastInvocationError,
     tx: &mpsc::Sender<ServerOutput>,
     last_client_seq: &Arc<AtomicU64>,
+    retry_base_delay: Duration,
 ) -> Option<SessionEnd> {
     let message = match decode_client_message(flags, &payload) {
         Ok(Some(message)) => message,
@@ -1053,6 +1116,15 @@ async fn handle_client_frame(
     match message.message {
         Some(ClientMsg::InvokeModel(invoke)) => {
             let invocation_id = invoke.invocation_id.clone();
+            let seen = invocation_counts
+                .entry(invocation_id.clone())
+                .and_modify(|count| *count += 1)
+                .or_insert(0);
+            let base_call_id = if *seen == 0 {
+                invocation_id.clone()
+            } else {
+                format!("{invocation_id}#dup-{seen}")
+            };
             let cancel = Arc::new(CancellationToken::new());
             let previous = active_invocations
                 .lock()
@@ -1067,6 +1139,7 @@ async fn handle_client_frame(
             let model = model.clone();
             let tx = tx.clone();
             let active = active_invocations.clone();
+            let last_error = last_invocation_error.clone();
             let run_id = run_id.to_owned();
             let conversation_id = conversation_id.to_owned();
             tokio::spawn(async move {
@@ -1075,11 +1148,14 @@ async fn handle_client_frame(
                     model,
                     run_id,
                     conversation_id,
+                    base_call_id,
                     invoke,
                     current_index,
                     cancel,
                     active,
+                    last_error,
                     tx,
+                    retry_base_delay,
                 )
                 .await;
             });
@@ -1120,40 +1196,32 @@ async fn execute_invocation(
     model: ModelConfig,
     run_id: String,
     conversation_id: String,
+    base_call_id: String,
     invoke: RunInferenceInvokeModel,
     provider_call_index: u64,
     cancel: Arc<CancellationToken>,
     active_invocations: ActiveInvocations,
+    last_invocation_error: LastInvocationError,
     tx: mpsc::Sender<ServerOutput>,
+    retry_base_delay: Duration,
 ) {
     let invocation_id = invoke.invocation_id;
     let Some(request) = invoke.request else {
         remove_active_if_current(&active_invocations, &invocation_id, &cancel);
+        let message = "delta/compressed RunInference invocations are disabled".to_owned();
+        *last_invocation_error
+            .lock()
+            .expect("last invocation error lock poisoned") = Some(message.clone());
         let _ = tx
             .send(ServerOutput::message(ServerMsg::InvocationEnd(
                 RunInferenceInvocationEnd {
                     invocation_id,
-                    error: Some(RunInferenceInvocationError {
-                        code: 3,
-                        message: "delta/compressed RunInference invocations are disabled".into(),
-                    }),
+                    error: Some(RunInferenceInvocationError { code: 3, message }),
                 },
             )))
             .await;
         return;
     };
-
-    let invocation = to_model_invocation(
-        &run_id,
-        &conversation_id,
-        &invocation_id,
-        provider_call_index,
-        &model,
-        &request,
-    );
-    let mut translator = ResponseTranslator::new(model.context_window_tokens);
-    let mut stream = provider.stream(invocation, (*cancel).clone());
-    let mut error_out = None;
 
     // Echo the invocation id up front so Cursor does not generate a random UUID and log a mismatch.
     if tx
@@ -1173,56 +1241,142 @@ async fn execute_invocation(
         return;
     }
 
-    loop {
-        let item = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                error_out = Some(RunInferenceInvocationError {
-                    code: 1, // Connect Code.Canceled
-                    message: "Invocation canceled".into(),
-                });
-                break;
-            },
-            next = stream.next() => match next {
-                Some(item) => item,
-                None => break,
-            },
+    let mut error_out = None;
+    'retry: for attempt in 0..=MAX_INVOCATION_RETRIES {
+        let call_id = if attempt == 0 {
+            base_call_id.clone()
+        } else {
+            format!("{base_call_id}#retry-{attempt}")
         };
-        match item {
-            Ok(event) => {
-                let done = matches!(event, ModelEvent::Done(_));
-                for response in translator.translate(event) {
-                    if tx
+        let invocation = to_model_invocation(
+            &run_id,
+            &conversation_id,
+            &call_id,
+            provider_call_index,
+            &model,
+            &request,
+        );
+        let mut translator = ResponseTranslator::new(model.context_window_tokens);
+        let mut stream = provider.stream(invocation, (*cancel).clone());
+        let mut output_sent = false;
+
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    error_out = Some(RunInferenceInvocationError {
+                        code: 1, // Connect Code.Canceled
+                        message: "Invocation canceled".into(),
+                    });
+                    break 'retry;
+                },
+                next = stream.next() => match next {
+                    Some(item) => item,
+                    None => {
+                        if cancel.is_cancelled() {
+                            error_out = Some(RunInferenceInvocationError {
+                                code: 1, // Connect Code.Canceled
+                                message: "Invocation canceled".into(),
+                            });
+                        } else {
+                            *last_invocation_error
+                                .lock()
+                                .expect("last invocation error lock poisoned") = None;
+                        }
+                        break 'retry;
+                    }
+                },
+            };
+            match item {
+                Ok(event) => {
+                    let done = matches!(event, ModelEvent::Done(_));
+                    let translated = translator.translate(event);
+                    if !translated.is_empty() {
+                        output_sent = true;
+                    }
+                    for response in translated {
+                        if tx
+                            .send(ServerOutput::message(ServerMsg::InvocationResponse(
+                                RunInferenceInvocationResponse {
+                                    invocation_id: invocation_id.clone(),
+                                    response: Some(response),
+                                },
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            cancel.cancel();
+                            remove_active_if_current(&active_invocations, &invocation_id, &cancel);
+                            return;
+                        }
+                    }
+                    if done {
+                        *last_invocation_error
+                            .lock()
+                            .expect("last invocation error lock poisoned") = None;
+                        break 'retry;
+                    }
+                }
+                Err(error) => {
+                    if let Some(delay) =
+                        should_retry_invocation(&error, output_sent, attempt, retry_base_delay)
+                    {
+                        drop(stream);
+                        tracing::warn!(
+                            run_id = %run_id,
+                            conversation_id = %conversation_id,
+                            invocation_id = %invocation_id,
+                            attempt = attempt + 1,
+                            max_retries = MAX_INVOCATION_RETRIES,
+                            delay_ms = delay.as_millis() as u64,
+                            %error,
+                            "retrying transient RunInference provider error"
+                        );
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                error_out = Some(RunInferenceInvocationError {
+                                    code: 1, // Connect Code.Canceled
+                                    message: "Invocation canceled".into(),
+                                });
+                                break 'retry;
+                            }
+                            () = tx.closed() => {
+                                cancel.cancel();
+                                remove_active_if_current(&active_invocations, &invocation_id, &cancel);
+                                return;
+                            }
+                            () = tokio::time::sleep(delay) => {}
+                        }
+                        continue 'retry;
+                    }
+                    let (stream_error, invocation_error) =
+                        ResponseTranslator::classify_error(&error);
+                    tracing::error!(
+                        run_id = %run_id,
+                        conversation_id = %conversation_id,
+                        invocation_id = %invocation_id,
+                        attempts = attempt + 1,
+                        output_sent,
+                        connect_code = invocation_error.code,
+                        %error,
+                        "RunInference invocation failed"
+                    );
+                    *last_invocation_error
+                        .lock()
+                        .expect("last invocation error lock poisoned") =
+                        Some(invocation_error.message.clone());
+                    let _ = tx
                         .send(ServerOutput::message(ServerMsg::InvocationResponse(
                             RunInferenceInvocationResponse {
                                 invocation_id: invocation_id.clone(),
-                                response: Some(response),
+                                response: Some(stream_error),
                             },
                         )))
-                        .await
-                        .is_err()
-                    {
-                        cancel.cancel();
-                        remove_active_if_current(&active_invocations, &invocation_id, &cancel);
-                        return;
-                    }
+                        .await;
+                    error_out = Some(invocation_error);
+                    break 'retry;
                 }
-                if done {
-                    break;
-                }
-            }
-            Err(error) => {
-                let message = error.to_string();
-                let _ = tx
-                    .send(ServerOutput::message(ServerMsg::InvocationResponse(
-                        RunInferenceInvocationResponse {
-                            invocation_id: invocation_id.clone(),
-                            response: Some(ResponseTranslator::error_response(message.clone())),
-                        },
-                    )))
-                    .await;
-                error_out = Some(RunInferenceInvocationError { code: 13, message });
-                break;
             }
         }
     }
@@ -1930,6 +2084,7 @@ mod tests {
             ConnectFrameDecoder::default(),
             msg_tx,
             None,
+            Duration::from_millis(1),
         ));
 
         let mut decoder = ConnectFrameDecoder::default();
@@ -2253,5 +2408,312 @@ mod tests {
         let summary = wait_for_trace(&service.store, id).await;
         assert_eq!(summary.status, "error");
         assert_eq!(summary.error_message.as_deref(), Some("stream reset"));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_pre_output_errors_with_unique_call_ids_and_completes_trace() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct FlakyProvider {
+            attempts: AtomicUsize,
+            seen_call_ids: Mutex<Vec<String>>,
+        }
+
+        impl Provider for FlakyProvider {
+            fn stream(
+                &self,
+                invocation: ModelInvocation,
+                _cancellation: CancellationToken,
+            ) -> ProviderStream {
+                self.seen_call_ids.lock().unwrap().push(invocation.call_id);
+                match self.attempts.fetch_add(1, AtomicOrdering::SeqCst) {
+                    0 => Box::pin(stream::iter(vec![Err(crate::Error::ProviderResponse {
+                        message: "OpenAI Responses 429 Too Many Requests".into(),
+                        kind: crate::error::ProviderErrorKind::RateLimit,
+                        retryable: true,
+                        retry_after: None,
+                    })])),
+                    1 => Box::pin(stream::iter(vec![
+                        Ok(ModelEvent::Start {
+                            model_call_id: "m-2".into(),
+                        }),
+                        Ok(ModelEvent::ThinkingStart),
+                        Err(crate::Error::ProviderResponse {
+                            message: "OpenAI Responses error: upstream_stream_read_error".into(),
+                            kind: crate::error::ProviderErrorKind::Transient,
+                            retryable: true,
+                            retry_after: None,
+                        }),
+                    ])),
+                    _ => Box::pin(stream::iter(vec![
+                        Ok(ModelEvent::TextDelta("recovered".into())),
+                        Ok(ModelEvent::Done(crate::provider::FinishReason::Stop)),
+                    ])),
+                }
+            }
+        }
+
+        let provider = Arc::new(FlakyProvider {
+            attempts: AtomicUsize::new(0),
+            seen_call_ids: Mutex::new(Vec::new()),
+        });
+        let (_dir, service, start) = test_service(provider.clone()).await;
+        let service = service.with_retry_base_delay(Duration::from_millis(1));
+        let request_id = "44444444-4444-4444-8444-444444444444";
+
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx
+            .send(Ok(encode_connect_frame(&start).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+            .await
+            .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut saw_text = false;
+        let mut saw_clean_end = false;
+        while !saw_clean_end {
+            decoder.push(&next_output(&mut output).await);
+            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                assert_eq!(flags, 0);
+                let msg = RunInferenceServerMessage::decode(payload).unwrap();
+                match msg.message {
+                    Some(ServerMsg::InvocationResponse(resp)) => {
+                        if let Some(crate::cursor::inference::codec::inference_stream_response::Response::TextPart(p)) =
+                            resp.response.and_then(|r| r.response)
+                        {
+                            if p.text == "recovered" {
+                                saw_text = true;
+                            }
+                        }
+                    }
+                    Some(ServerMsg::InvocationEnd(end)) => {
+                        assert!(end.error.is_none(), "retry should succeed cleanly: {:?}", end.error);
+                        saw_clean_end = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(output, None).await;
+        assert!(saw_text);
+        assert_eq!(
+            *provider.seen_call_ids.lock().unwrap(),
+            vec![
+                "pending-invocation",
+                "pending-invocation#retry-1",
+                "pending-invocation#retry-2"
+            ]
+        );
+        let trace = wait_for_trace(&service.store, request_id).await;
+        assert_eq!(trace.status, "completed");
+        assert!(trace.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn exhausted_or_post_output_provider_errors_mark_trace_as_error_with_typed_codes() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        // Case 1: Always-503 exhausts 1 + 3 retries, emits Overloaded / Connect 14, and marks trace "error".
+        struct Always503Provider(AtomicUsize);
+        impl Provider for Always503Provider {
+            fn stream(&self, _: ModelInvocation, _: CancellationToken) -> ProviderStream {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                Box::pin(stream::iter(vec![Err(crate::Error::ProviderResponse {
+                    message: "OpenAI Responses 503 Service Unavailable".into(),
+                    kind: crate::error::ProviderErrorKind::Overloaded,
+                    retryable: true,
+                    retry_after: None,
+                })]))
+            }
+        }
+
+        let provider = Arc::new(Always503Provider(AtomicUsize::new(0)));
+        let (_dir, service, start) = test_service(provider.clone()).await;
+        let service = service.with_retry_base_delay(Duration::from_millis(1));
+        let request_id = "55555555-5555-4555-8555-555555555555";
+
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx
+            .send(Ok(encode_connect_frame(&start).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+            .await
+            .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut saw_overloaded = false;
+        let mut end_code = None;
+        while end_code.is_none() {
+            decoder.push(&next_output(&mut output).await);
+            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                assert_eq!(flags, 0);
+                let msg = RunInferenceServerMessage::decode(payload).unwrap();
+                match msg.message {
+                    Some(ServerMsg::InvocationResponse(resp)) => {
+                        if let Some(crate::cursor::inference::codec::inference_stream_response::Response::Error(err)) =
+                            resp.response.and_then(|r| r.response)
+                        {
+                            assert_eq!(
+                                err.error_type,
+                                crate::cursor::inference::codec::InferenceStreamErrorType::Overloaded as i32
+                            );
+                            saw_overloaded = true;
+                        }
+                    }
+                    Some(ServerMsg::InvocationEnd(end)) => {
+                        end_code = Some(end.error.expect("expected invocation error").code);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(output, None).await;
+        assert!(saw_overloaded);
+        assert_eq!(end_code, Some(14));
+        assert_eq!(
+            provider.0.load(AtomicOrdering::SeqCst),
+            (MAX_INVOCATION_RETRIES + 1) as usize
+        );
+        let trace = wait_for_trace(&service.store, request_id).await;
+        assert_eq!(trace.status, "error");
+        assert!(
+            trace
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("503 Service Unavailable")),
+            "unexpected trace error: {:?}",
+            trace.error_message
+        );
+
+        // Case 2: Error after partial visible output must NOT retry, and must still mark trace "error".
+        struct MidStreamErrorProvider(AtomicUsize);
+        impl Provider for MidStreamErrorProvider {
+            fn stream(&self, _: ModelInvocation, _: CancellationToken) -> ProviderStream {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                Box::pin(stream::iter(vec![
+                    Ok(ModelEvent::TextDelta("partial".into())),
+                    Err(crate::Error::transient_provider("stream dropped mid-text")),
+                ]))
+            }
+        }
+
+        let mid_provider = Arc::new(MidStreamErrorProvider(AtomicUsize::new(0)));
+        let (_dir2, service2, start2) = test_service(mid_provider.clone()).await;
+        let service2 = service2.with_retry_base_delay(Duration::from_millis(1));
+        let request_id2 = "66666666-6666-4666-8666-666666666666";
+
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx
+            .send(Ok(encode_connect_frame(&start2).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+            .await
+            .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id2));
+        let response = service2.handle(request).await;
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut end_code2 = None;
+        while end_code2.is_none() {
+            decoder.push(&next_output(&mut output).await);
+            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                assert_eq!(flags, 0);
+                let msg = RunInferenceServerMessage::decode(payload).unwrap();
+                if let Some(ServerMsg::InvocationEnd(end)) = msg.message {
+                    end_code2 = Some(end.error.expect("expected invocation error").code);
+                }
+            }
+        }
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(true)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(output, None).await;
+        assert_eq!(mid_provider.0.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(end_code2, Some(14));
+        let trace2 = wait_for_trace(&service2.store, request_id2).await;
+        assert_eq!(trace2.status, "error");
+        assert!(trace2
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("stream dropped mid-text")));
+    }
+
+    #[tokio::test]
+    async fn run_ready_uses_default_context_window_when_model_limit_is_unset() {
+        let mut model = test_model();
+        model.context_window_tokens = None;
+
+        let (msg_tx, msg_rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(16);
+        let writer = tokio::spawn(run_server_writer(msg_rx, tx, None));
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(4);
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        let session = tokio::spawn(run_byok_session(
+            Arc::new(MockProvider),
+            model,
+            RunInferenceRunRequest {
+                conversation_id: "conv-default-ctx".into(),
+                ..Default::default()
+            },
+            1,
+            ProxyBody::from_stream(ReceiverStream::new(in_rx)),
+            ConnectFrameDecoder::default(),
+            msg_tx,
+            None,
+            Duration::from_millis(1),
+        ));
+
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut limit = None;
+        while let Some(chunk) = rx.recv().await {
+            decoder.push(&chunk.unwrap());
+            while let Some((flags, body)) = decoder.next_frame().unwrap() {
+                if (flags & END_STREAM_FLAG) != 0 {
+                    continue;
+                }
+                let msg = RunInferenceServerMessage::decode(body).unwrap();
+                if let Some(ServerMsg::RunReady(ready)) = msg.message {
+                    limit = ready.prompt_model_metadata.and_then(|m| m.agent_token_limit);
+                }
+            }
+        }
+        session.await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            limit,
+            Some(crate::cursor::inference::translate::DEFAULT_CONTEXT_WINDOW_TOKENS)
+        );
     }
 }

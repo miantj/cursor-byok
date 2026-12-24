@@ -159,7 +159,12 @@ impl Provider for ProviderRouter {
                     }
                     Err(error) => {
                         let error = normalize_provider_stream_error(error, request_timeout);
-                        tracing::debug!(
+                        tracing::warn!(
+                            call_id = %invocation.call_id,
+                            run_id = %invocation.run_id,
+                            conversation_id = %invocation.conversation_id,
+                            model = %selected,
+                            retryable = error.is_retryable(),
                             error = %error,
                             elapsed_ms,
                             gap_ms,

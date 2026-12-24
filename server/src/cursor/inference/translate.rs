@@ -19,8 +19,18 @@ use super::codec::{
     InferenceExtendedUsageInfo, InferenceInvocationIdInfo, InferenceMessageRole,
     InferenceStreamError, InferenceStreamErrorType, InferenceStreamRequest,
     InferenceStreamResponse, InferenceTextStreamPart, InferenceThinkingStreamPart,
-    InferenceToolCallStreamPart, InferenceUsageInfo, proto_struct_to_json, proto_value_to_json,
+    InferenceToolCallStreamPart, InferenceUsageInfo, RunInferenceInvocationError,
+    proto_struct_to_json, proto_value_to_json,
 };
+
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: i32 = 200_000;
+
+pub fn resolved_context_window_tokens(configured: Option<u64>) -> i32 {
+    configured
+        .and_then(|value| i32::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS)
+}
 
 pub fn to_model_invocation(
     run_id: &str,
@@ -143,9 +153,7 @@ impl ResponseTranslator {
     pub fn new(max_context_tokens: Option<u64>) -> Self {
         Self {
             tool_calls: BTreeMap::new(),
-            max_context_tokens: max_context_tokens
-                .and_then(|value| i32::try_from(value).ok())
-                .unwrap_or(200_000),
+            max_context_tokens: resolved_context_window_tokens(max_context_tokens),
         }
     }
 
@@ -250,14 +258,91 @@ impl ResponseTranslator {
         out
     }
 
-    pub fn error_response(message: String) -> InferenceStreamResponse {
-        wrap(WireResponse::Error(InferenceStreamError {
-            message,
-            code: "provider_error".into(),
-            is_input_token_limit_error: false,
-            is_output_token_limit_error: false,
-            error_type: InferenceStreamErrorType::Unknown as i32,
-        }))
+    pub fn classify_error(
+        error: &crate::Error,
+    ) -> (InferenceStreamResponse, RunInferenceInvocationError) {
+        use crate::error::ProviderErrorKind;
+
+        let message = error.to_string();
+        let (code, error_type, is_input_token_limit_error, is_output_token_limit_error, connect_code) =
+            match error.provider_error_kind() {
+                ProviderErrorKind::RateLimit => (
+                    "rate_limit",
+                    InferenceStreamErrorType::RateLimit,
+                    false,
+                    false,
+                    8, // Connect Code.ResourceExhausted
+                ),
+                ProviderErrorKind::Overloaded => (
+                    "overloaded",
+                    InferenceStreamErrorType::Overloaded,
+                    false,
+                    false,
+                    14, // Connect Code.Unavailable
+                ),
+                ProviderErrorKind::Transient => (
+                    "unavailable",
+                    InferenceStreamErrorType::Unknown,
+                    false,
+                    false,
+                    14, // Connect Code.Unavailable
+                ),
+                ProviderErrorKind::InputTokenLimit => (
+                    "input_token_limit",
+                    InferenceStreamErrorType::InputTokenLimit,
+                    true,
+                    false,
+                    3, // Connect Code.InvalidArgument
+                ),
+                ProviderErrorKind::OutputTokenLimit => (
+                    "output_token_limit",
+                    InferenceStreamErrorType::OutputTokenLimit,
+                    false,
+                    true,
+                    3, // Connect Code.InvalidArgument
+                ),
+                ProviderErrorKind::Authentication => (
+                    "authentication",
+                    InferenceStreamErrorType::Authentication,
+                    false,
+                    false,
+                    16, // Connect Code.Unauthenticated
+                ),
+                ProviderErrorKind::Permission => (
+                    "permission",
+                    InferenceStreamErrorType::Permission,
+                    false,
+                    false,
+                    7, // Connect Code.PermissionDenied
+                ),
+                ProviderErrorKind::ContentFilter => (
+                    "content_filter",
+                    InferenceStreamErrorType::ContentFilter,
+                    false,
+                    false,
+                    3, // Connect Code.InvalidArgument
+                ),
+                ProviderErrorKind::Unknown => (
+                    "provider_error",
+                    InferenceStreamErrorType::Unknown,
+                    false,
+                    false,
+                    13, // Connect Code.Internal
+                ),
+            };
+        (
+            wrap(WireResponse::Error(InferenceStreamError {
+                message: message.clone(),
+                code: code.into(),
+                is_input_token_limit_error,
+                is_output_token_limit_error,
+                error_type: error_type as i32,
+            })),
+            RunInferenceInvocationError {
+                code: connect_code,
+                message,
+            },
+        )
     }
 }
 
@@ -615,5 +700,68 @@ mod tests {
                     && p.args == "{}"
                     && p.tool_index == Some(1)
         ));
+    }
+
+    #[test]
+    fn classifies_provider_errors_into_typed_stream_and_connect_errors() {
+        use crate::error::ProviderErrorKind;
+
+        for (kind, expected_stream_type, expected_connect_code, expected_input_limit) in [
+            (
+                ProviderErrorKind::RateLimit,
+                InferenceStreamErrorType::RateLimit,
+                8,
+                false,
+            ),
+            (
+                ProviderErrorKind::Overloaded,
+                InferenceStreamErrorType::Overloaded,
+                14,
+                false,
+            ),
+            (
+                ProviderErrorKind::Transient,
+                InferenceStreamErrorType::Unknown,
+                14,
+                false,
+            ),
+            (
+                ProviderErrorKind::InputTokenLimit,
+                InferenceStreamErrorType::InputTokenLimit,
+                3,
+                true,
+            ),
+            (
+                ProviderErrorKind::Authentication,
+                InferenceStreamErrorType::Authentication,
+                16,
+                false,
+            ),
+            (
+                ProviderErrorKind::Unknown,
+                InferenceStreamErrorType::Unknown,
+                13,
+                false,
+            ),
+        ] {
+            let error = crate::Error::ProviderResponse {
+                message: "boom".into(),
+                kind,
+                retryable: false,
+                retry_after: None,
+            };
+            let (stream_resp, inv_err) = ResponseTranslator::classify_error(&error);
+            assert_eq!(inv_err.code, expected_connect_code, "{kind:?}");
+            let Some(WireResponse::Error(err)) = stream_resp.response else {
+                panic!("expected InferenceStreamError");
+            };
+            assert_eq!(err.error_type, expected_stream_type as i32, "{kind:?}");
+            assert_eq!(err.is_input_token_limit_error, expected_input_limit, "{kind:?}");
+        }
+        assert_eq!(
+            resolved_context_window_tokens(None),
+            DEFAULT_CONTEXT_WINDOW_TOKENS
+        );
+        assert_eq!(resolved_context_window_tokens(Some(128_000)), 128_000);
     }
 }

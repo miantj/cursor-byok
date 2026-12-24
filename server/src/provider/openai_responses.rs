@@ -125,7 +125,6 @@ impl Provider for OpenAiResponsesProvider {
             let mut body = json!({
                 "model": request.model.model_id, "input": input, "stream": true,
                 "instructions": request.prompt.instructions,
-                "include": ["reasoning.encrypted_content"]
             });
             if !request.prompt.tools.is_empty() {
                 body["tools"] = json!(request.prompt.tools.iter().map(|tool| json!({
@@ -1062,5 +1061,55 @@ mod tests {
         assert_eq!(reasoning, "");
         assert_eq!(text, "ok");
         assert!(replay_state.is_some());
+    }
+
+    #[tokio::test]
+    async fn request_body_omits_unused_encrypted_reasoning_include() {
+        use axum::{
+            body::Body,
+            http::{header, Response},
+            routing::post,
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(None::<Value>));
+        let captured_clone = captured.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured_clone.clone();
+                async move {
+                    *captured.lock().unwrap() = Some(body);
+                    let payload = sse(
+                        "response.completed",
+                        json!({"type": "response.completed", "response": {}}),
+                    );
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let events = test_provider(format!("http://{address}/v1/responses"))
+            .stream(
+                test_invocation(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.last().unwrap().is_ok());
+        let body = captured.lock().unwrap().clone().expect("request captured");
+        assert!(
+            body.get("include").is_none(),
+            "should not request discarded reasoning.encrypted_content: {body}"
+        );
     }
 }
