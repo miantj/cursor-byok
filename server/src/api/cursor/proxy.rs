@@ -57,6 +57,11 @@ impl CursorProxy {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_upstream(clients: crate::network::NetworkClients, upstream: String) -> Self {
+        Self { clients, upstream }
+    }
+
     async fn client(&self) -> Result<reqwest::Client> {
         self.clients.cursor_client().await
     }
@@ -374,5 +379,20 @@ mod tests {
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(error.to_string().contains("waiting for response headers"));
+        assert!(!super::is_transient_connect_error(&error));
+    }
+
+    #[tokio::test]
+    async fn connect_refused_error_is_classified_as_transient_connect_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = send_upstream(
+            reqwest::Client::new().get(format!("http://{address}/")),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+        assert!(super::is_transient_connect_error(&error), "{error}");
     }
 }

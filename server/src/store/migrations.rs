@@ -91,7 +91,7 @@ fn select_migrator(applied: &[AppliedMigration]) -> (Migrator, MigrationLineEndi
     (lf, MigrationLineEndings::Lf)
 }
 
-pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
+pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<Vec<i64>> {
     let started = Instant::now();
     tracing::debug!("running database migrations with diagnostics");
     let applied = load_applied_migrations(pool).await?;
@@ -155,9 +155,11 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
         tracing::error!(
             "database migration history is dirty, unknown, or has a checksum mismatch; running SQLx validation for the exact error"
         );
-        return run_stage("migration history validation", migrator.run(pool)).await;
+        run_stage("migration history validation", migrator.run(pool)).await?;
+        return Ok(Vec::new());
     }
 
+    let mut newly_applied = Vec::new();
     for (index, migration) in migrator.iter().enumerate() {
         if applied_versions.contains(&migration.version) {
             continue;
@@ -170,6 +172,7 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
             ..Migrator::DEFAULT
         };
         run_stage(&stage, prefix.run(pool)).await?;
+        newly_applied.push(migration.version);
         log_database_files(database_path);
         log_sqlite_state(pool).await?;
     }
@@ -181,7 +184,7 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
         elapsed_ms = started.elapsed().as_millis(),
         "database migrations completed"
     );
-    Ok(())
+    Ok(newly_applied)
 }
 
 async fn run_stage<F>(stage: &str, future: F) -> Result<()>
@@ -384,6 +387,8 @@ fn sidecar_path(database_path: &Path, suffix: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use sqlx::sqlite::SqlitePoolOptions;
 
     use super::*;
@@ -442,20 +447,12 @@ mod tests {
                     .fetch_all(&pool)
                     .await
                     .unwrap();
-            let checkpoint_table_exists: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(
-                    SELECT 1 FROM sqlite_master
-                    WHERE type = 'table' AND name = 'conversation_checkpoints'
-                 )",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-
-            let argument_error_column_exists: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(
-                    SELECT 1 FROM pragma_table_info('tool_round_calls')
-                    WHERE name = 'argument_error'
+            let legacy_tables_remaining: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN (
+                    'tool_round_calls', 'tool_rounds', 'input_anchors',
+                    'checkpoint_messages', 'runs', 'conversation_checkpoints',
+                    'messages', 'conversations', 'blob_edges'
                  )",
             )
             .fetch_one(&pool)
@@ -473,11 +470,178 @@ mod tests {
             .unwrap();
 
             assert_eq!(checksum_after, checksum_before);
-            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-            assert_eq!(checkpoint_table_exists, 1);
-            assert_eq!(argument_error_column_exists, 1);
+            assert_eq!(versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(legacy_tables_remaining, 0);
             assert_eq!(conversation_index_exists, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn migration_0011_drops_legacy_tables_reclaims_space_and_preserves_active_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy.db");
+        let url = format!("sqlite://{}", path.display());
+        let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        let lf = migrator_with_line_endings(MigrationLineEndings::Lf);
+        let pre_0011 = Migrator {
+            migrations: Cow::Owned(lf.iter().take(10).cloned().collect()),
+            ..Migrator::DEFAULT
+        };
+        pre_0011.run(&pool).await.unwrap();
+
+        let legacy_blob = vec![b'z'; 2 * 1024 * 1024];
+        let legacy_blob_id = crate::store::BlobId::digest(&legacy_blob);
+        let trace_blob = b"keep-trace-artifact".to_vec();
+        let trace_blob_id = crate::store::BlobId::digest(&trace_blob);
+        let legacy_payload = "m".repeat(1024 * 1024);
+
+        sqlx::query("INSERT INTO conversations(conversation_id, updated_at_ms) VALUES ('c1', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO messages(conversation_id, message_id, role, origin, payload_json, created_at_ms) VALUES ('c1', 'm1', 'user', 'user', ?, 1)")
+            .bind(&legacy_payload)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversation_checkpoints(checkpoint_id, conversation_id, state_digest, created_at_ms) VALUES (1, 'c1', ?, 1)")
+            .bind(legacy_blob_id.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO checkpoint_messages(checkpoint_id, ordinal, conversation_id, message_id) VALUES (1, 0, 'c1', 'm1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO runs(run_id, conversation_id, base_checkpoint_id, head_checkpoint_id, run_kind, parent_run_id, status, created_at_ms, updated_at_ms) VALUES ('r1', 'c1', 1, 1, 'subagent', 'p1', 'completed', 1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tool_rounds(round_id, run_id, base_checkpoint_id, assistant_json, status, created_at_ms, updated_at_ms) VALUES ('tr1', 'r1', 1, '{}', 'completed', 1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO tool_round_calls(round_id, call_index, call_id, model_call_id, name, arguments_json, status) VALUES ('tr1', 0, 'tc1', 'mc1', 'bash', '{}', 'completed')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO input_anchors(conversation_id, input_id, base_checkpoint_id, created_at_ms) VALUES ('c1', 'in1', 1, 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO blobs(blob_id, data, created_at_ms) VALUES (?, ?, 1)")
+            .bind(legacy_blob_id.as_bytes().as_slice())
+            .bind(&legacy_blob)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO blobs(blob_id, data, created_at_ms) VALUES (?, ?, 1)")
+            .bind(trace_blob_id.as_bytes().as_slice())
+            .bind(&trace_blob)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO blob_edges(parent_blob_id, child_blob_id, field_name) VALUES (?, ?, 'legacy')")
+            .bind(legacy_blob_id.as_bytes().as_slice())
+            .bind(trace_blob_id.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO llm_calls(call_id, run_id, conversation_id, provider_call_index, model_hash, provider_type, provider_url, request_type, request_url, model_id, display_name, status, created_at_ms, message_count, tool_count, detailed) VALUES ('call-1', 'r1', 'c1', 0, 'm', 'openai-chat', 'https://x', 'openai-chat', 'https://x', 'gpt', 'GPT', 'completed', 1, 1, 0, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO cursor_run_traces(request_id, conversation_id, route, model_id, status, received_at_ms) VALUES ('trace-1', 'c1', 'local_byok', 'gpt', 'completed', 1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO cursor_run_trace_artifacts(request_id, seq, artifact_type, source, blob_id, created_at_ms) VALUES ('trace-1', 0, 'run_inference_request', 'cursor_client', ?, 1)")
+            .bind(trace_blob_id.as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let size_before = std::fs::metadata(&path).unwrap().len();
+        assert!(size_before >= 3 * 1024 * 1024);
+
+        let store = crate::store::Store::connect(&url).await.unwrap();
+        let size_after = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            size_after < size_before / 4,
+            "expected legacy DB to shrink after migration 0011: before={size_before}, after={size_after}"
+        );
+
+        for table in [
+            "tool_round_calls",
+            "tool_rounds",
+            "input_anchors",
+            "checkpoint_messages",
+            "runs",
+            "conversation_checkpoints",
+            "messages",
+            "conversations",
+            "blob_edges",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)",
+            )
+            .bind(table)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(exists, 0, "{table} should be dropped by migration 0011");
+        }
+
+        // Orphan legacy blob is removed, while active trace artifact blob and active summaries stay intact.
+        assert!(store.get_blob(&legacy_blob_id).await.unwrap().is_none());
+        assert_eq!(
+            store.get_blob(&trace_blob_id).await.unwrap().unwrap(),
+            trace_blob
+        );
+        let call = store.llm_call("call-1").await.unwrap().unwrap();
+        assert_eq!(call.status, "completed");
+        assert_eq!(
+            store.cursor_trace_artifacts("trace-1").await.unwrap()[0].data,
+            trace_blob
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                .fetch_one(store.pool())
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(store.pool())
+            .await
+            .unwrap()
+            .is_empty());
+        let artifact_blob_index_exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'cursor_run_trace_artifacts_blob'
+             )",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(artifact_blob_index_exists, 1);
+        store.pool().close().await;
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Owns reusable outbound HTTP clients configured from persisted proxy settings.
 
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use tokio::sync::RwLock;
 
 use crate::{
@@ -14,6 +16,41 @@ const CURSOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CURSOR_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CURSOR_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpstreamProxyScheme {
+    Http,
+    Https,
+    Socks5,
+    Socks5h,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpstreamProxyAuth {
+    None,
+    Basic(String),
+    UserPass { username: String, password: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamProxy {
+    pub scheme: UpstreamProxyScheme,
+    pub host: String,
+    pub port: u16,
+    pub auth: UpstreamProxyAuth,
+}
+
+impl UpstreamProxy {
+    pub fn display_addr(&self) -> String {
+        let scheme = match self.scheme {
+            UpstreamProxyScheme::Http => "http",
+            UpstreamProxyScheme::Https => "https",
+            UpstreamProxyScheme::Socks5 => "socks5",
+            UpstreamProxyScheme::Socks5h => "socks5h",
+        };
+        format!("{scheme}://{}:{}", self.host, self.port)
+    }
+}
+
 #[derive(Clone)]
 pub struct NetworkClients {
     store: Store,
@@ -24,7 +61,9 @@ pub struct NetworkClients {
 struct ClientCache {
     default: Option<reqwest::Client>,
     cursor: Option<reqwest::Client>,
+    passthrough: Option<reqwest::Client>,
     provider: Option<(Duration, reqwest::Client)>,
+    proxy_settings: Option<ProxySettingsSecret>,
 }
 
 impl NetworkClients {
@@ -56,15 +95,67 @@ impl NetworkClients {
         if let Some(client) = cache.cursor.clone() {
             return Ok(client);
         }
-        let client = client_builder(&self.store)
-            .await?
-            .connect_timeout(CURSOR_CONNECT_TIMEOUT)
-            .pool_idle_timeout(CURSOR_POOL_IDLE_TIMEOUT)
-            .tcp_keepalive(CURSOR_TCP_KEEPALIVE)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = cursor_client_builder(&self.store).await?.build()?;
         cache.cursor = Some(client.clone());
         Ok(client)
+    }
+
+    /// Transparent passthrough client for local MITM forwarding that preserves
+    /// upstream `Content-Encoding` and `Content-Length` headers untouched while
+    /// honoring custom `outbound_proxy` and OS system proxy settings.
+    pub async fn passthrough_client(&self) -> Result<reqwest::Client> {
+        if let Some(client) = self.cache.read().await.passthrough.clone() {
+            return Ok(client);
+        }
+        let mut cache = self.cache.write().await;
+        if let Some(client) = cache.passthrough.clone() {
+            return Ok(client);
+        }
+        let client = cursor_client_builder(&self.store)
+            .await?
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .build()?;
+        cache.passthrough = Some(client.clone());
+        Ok(client)
+    }
+
+    async fn proxy_settings_secret(&self) -> Result<ProxySettingsSecret> {
+        if let Some(settings) = self.cache.read().await.proxy_settings.clone() {
+            return Ok(settings);
+        }
+        let mut cache = self.cache.write().await;
+        if let Some(settings) = cache.proxy_settings.clone() {
+            return Ok(settings);
+        }
+        let settings = self.store.proxy_settings_secret().await?;
+        cache.proxy_settings = Some(settings.clone());
+        Ok(settings)
+    }
+
+    /// Resolves the upstream proxy to use when opening a raw TCP tunnel for
+    /// `CONNECT <authority>`. Returns `Ok(None)` when the destination should be
+    /// connected directly (loopback, `NO_PROXY`, no proxy configured, or when
+    /// the resolved proxy points back to our own local proxy port).
+    pub async fn connect_proxy_for(
+        &self,
+        authority: &str,
+        local_proxy_port: u16,
+    ) -> Result<Option<UpstreamProxy>> {
+        let Some(target_uri) = connect_target_uri(authority) else {
+            return Ok(None);
+        };
+        if target_uri.host().is_some_and(is_loopback_host) {
+            return Ok(None);
+        }
+        let settings = self.proxy_settings_secret().await?;
+        Ok(resolve_connect_proxy_with_settings(
+            &settings,
+            &target_uri,
+            local_proxy_port,
+        ))
     }
 
     pub async fn provider_client(&self, timeout: Duration) -> Result<reqwest::Client> {
@@ -110,6 +201,15 @@ pub async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
     Ok(builder)
 }
 
+async fn cursor_client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
+    Ok(client_builder(store)
+        .await?
+        .connect_timeout(CURSOR_CONNECT_TIMEOUT)
+        .pool_idle_timeout(CURSOR_POOL_IDLE_TIMEOUT)
+        .tcp_keepalive(CURSOR_TCP_KEEPALIVE)
+        .redirect(reqwest::redirect::Policy::none()))
+}
+
 fn custom_proxy(settings: &ProxySettingsSecret) -> Result<reqwest::Proxy> {
     let mut proxy = reqwest::Proxy::all(&settings.address)?
         .no_proxy(reqwest::NoProxy::from_string(LOCAL_NO_PROXY));
@@ -125,7 +225,9 @@ pub fn reject_self_proxy(address: &str, local_proxy_port: u16) -> Result<()> {
     }
     let url = url::Url::parse(address)
         .map_err(|error| Error::Config(format!("invalid proxy address: {error}")))?;
-    if url.port_or_known_default() == Some(local_proxy_port) && url_host_is_loopback(&url) {
+    if url.port_or_known_default() == Some(local_proxy_port)
+        && url.host_str().is_some_and(is_loopback_host)
+    {
         return Err(Error::Config(
             "proxy address cannot point to the Cursor BYOK local proxy".into(),
         ));
@@ -133,15 +235,108 @@ pub fn reject_self_proxy(address: &str, local_proxy_port: u16) -> Result<()> {
     Ok(())
 }
 
-fn url_host_is_loopback(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(host)) => {
-            host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-        }
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
     }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn connect_target_uri(authority: &str) -> Option<axum::http::Uri> {
+    format!("https://{authority}/").parse().ok()
+}
+
+fn resolve_connect_proxy_with_settings(
+    settings: &ProxySettingsSecret,
+    target_uri: &axum::http::Uri,
+    local_proxy_port: u16,
+) -> Option<UpstreamProxy> {
+    if settings.mode.is_custom() {
+        let matcher = Matcher::builder()
+            .all(&settings.address)
+            .no(LOCAL_NO_PROXY)
+            .build();
+        let intercept = matcher.intercept(target_uri)?;
+        let explicit_auth = settings
+            .auth_enabled
+            .then_some((settings.username.as_str(), settings.password.as_str()));
+        return intercept_to_upstream_proxy(&intercept, explicit_auth, local_proxy_port);
+    }
+    let matcher = Matcher::from_system();
+    resolve_connect_proxy_from_matcher(&matcher, target_uri, local_proxy_port)
+}
+
+fn resolve_connect_proxy_from_matcher(
+    matcher: &Matcher,
+    target_uri: &axum::http::Uri,
+    local_proxy_port: u16,
+) -> Option<UpstreamProxy> {
+    let intercept = matcher.intercept(target_uri)?;
+    intercept_to_upstream_proxy(&intercept, None, local_proxy_port)
+}
+
+fn intercept_to_upstream_proxy(
+    intercept: &Intercept,
+    explicit_auth: Option<(&str, &str)>,
+    local_proxy_port: u16,
+) -> Option<UpstreamProxy> {
+    let uri = intercept.uri();
+    let scheme = match uri.scheme_str()? {
+        "http" => UpstreamProxyScheme::Http,
+        "https" => UpstreamProxyScheme::Https,
+        "socks5" => UpstreamProxyScheme::Socks5,
+        "socks5h" => UpstreamProxyScheme::Socks5h,
+        _ => return None,
+    };
+    let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
+    let default_port = match scheme {
+        UpstreamProxyScheme::Http => 80,
+        UpstreamProxyScheme::Https => 443,
+        UpstreamProxyScheme::Socks5 | UpstreamProxyScheme::Socks5h => 1080,
+    };
+    let port = uri.port_u16().unwrap_or(default_port);
+    if local_proxy_port != 0 && port == local_proxy_port && is_loopback_host(host) {
+        return None;
+    }
+    let auth = match (scheme, explicit_auth) {
+        (UpstreamProxyScheme::Http | UpstreamProxyScheme::Https, Some((user, pass))) => {
+            UpstreamProxyAuth::Basic(format!(
+                "Basic {}",
+                STANDARD.encode(format!("{user}:{pass}"))
+            ))
+        }
+        (UpstreamProxyScheme::Socks5 | UpstreamProxyScheme::Socks5h, Some((user, pass))) => {
+            UpstreamProxyAuth::UserPass {
+                username: user.to_owned(),
+                password: pass.to_owned(),
+            }
+        }
+        (UpstreamProxyScheme::Http | UpstreamProxyScheme::Https, None) => intercept
+            .basic_auth()
+            .and_then(|value| value.to_str().ok())
+            .map_or(UpstreamProxyAuth::None, |value| {
+                UpstreamProxyAuth::Basic(value.to_owned())
+            }),
+        (UpstreamProxyScheme::Socks5 | UpstreamProxyScheme::Socks5h, None) => intercept
+            .raw_auth()
+            .map_or(UpstreamProxyAuth::None, |(user, pass)| {
+                UpstreamProxyAuth::UserPass {
+                    username: user.to_owned(),
+                    password: pass.to_owned(),
+                }
+            }),
+    };
+    Some(UpstreamProxy {
+        scheme,
+        host: host.to_owned(),
+        port,
+        auth,
+    })
 }
 
 #[cfg(test)]
@@ -213,6 +408,79 @@ mod tests {
                 .await
                 .is_err(),
             "loopback destination unexpectedly reached the configured proxy"
+        );
+    }
+
+    #[test]
+    fn connect_proxy_resolution_honors_custom_auth_no_proxy_and_self_guard() {
+        let http_settings = ProxySettingsSecret {
+            mode: ProxyMode::Custom,
+            address: "http://127.0.0.1:7897".into(),
+            auth_enabled: true,
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let target = connect_target_uri("metrics.cursor.com:443").unwrap();
+        let resolved = resolve_connect_proxy_with_settings(&http_settings, &target, 53944).unwrap();
+        assert_eq!(resolved.scheme, UpstreamProxyScheme::Http);
+        assert_eq!(resolved.host, "127.0.0.1");
+        assert_eq!(resolved.port, 7897);
+        assert_eq!(
+            resolved.auth,
+            UpstreamProxyAuth::Basic(format!("Basic {}", STANDARD.encode("alice:secret")))
+        );
+
+        // Self-proxy port is rejected to prevent tunnel loops.
+        assert!(resolve_connect_proxy_with_settings(&http_settings, &target, 7897).is_none());
+
+        // Loopback destinations bypass custom proxies.
+        let local_target = connect_target_uri("127.0.0.1:8080").unwrap();
+        assert!(
+            resolve_connect_proxy_with_settings(&http_settings, &local_target, 53944).is_none()
+        );
+
+        // SOCKS5 proxy preserves raw username/password auth.
+        let socks_settings = ProxySettingsSecret {
+            mode: ProxyMode::Custom,
+            address: "socks5h://bob:pw@127.0.0.1:1080".into(),
+            auth_enabled: false,
+            username: String::new(),
+            password: String::new(),
+        };
+        let resolved_socks =
+            resolve_connect_proxy_with_settings(&socks_settings, &target, 53944).unwrap();
+        assert_eq!(resolved_socks.scheme, UpstreamProxyScheme::Socks5h);
+        assert_eq!(resolved_socks.port, 1080);
+        assert_eq!(
+            resolved_socks.auth,
+            UpstreamProxyAuth::UserPass {
+                username: "bob".into(),
+                password: "pw".into(),
+            }
+        );
+
+        // Matcher NO_PROXY bypass works for system/env matchers too.
+        let matcher = Matcher::builder()
+            .https("http://127.0.0.1:7897")
+            .no("internal.example.com,10.0.0.0/8")
+            .build();
+        assert!(resolve_connect_proxy_from_matcher(
+            &matcher,
+            &connect_target_uri("sub.internal.example.com:443").unwrap(),
+            53944
+        )
+        .is_none());
+        assert!(resolve_connect_proxy_from_matcher(
+            &matcher,
+            &connect_target_uri("10.1.2.3:443").unwrap(),
+            53944
+        )
+        .is_none());
+        assert_eq!(
+            resolve_connect_proxy_from_matcher(&matcher, &target, 53944)
+                .unwrap()
+                .port,
+            7897
         );
     }
 }

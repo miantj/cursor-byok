@@ -13,11 +13,14 @@ use tokio::sync::Mutex;
 
 use crate::{
     cursor::inference::RunInferenceService,
+    network::NetworkClients,
     store::{Store, TabMode, TabSettings},
     Error, Result,
 };
 
 use self::{ca::CaManager, proxy::ProxyRuntime};
+
+pub(crate) use proxy::body_data_stream;
 
 pub(crate) fn proxy_host_allowed(host: &str) -> bool {
     proxy::is_cursor_host(host)
@@ -78,6 +81,7 @@ pub struct CursorHarness {
 
 struct Inner {
     store: Store,
+    clients: NetworkClients,
     ca: CaManager,
     ca_initialization: Mutex<()>,
     lifecycle: Mutex<()>,
@@ -88,10 +92,11 @@ struct Inner {
 }
 
 impl CursorHarness {
-    pub fn new(store: Store) -> Result<Self> {
+    pub fn new(store: Store, clients: NetworkClients) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
+                clients,
                 ca: CaManager::managed()?,
                 ca_initialization: Mutex::new(()),
                 lifecycle: Mutex::new(()),
@@ -222,6 +227,7 @@ impl CursorHarness {
                 ca,
                 requested_port,
                 self.inner.tab_mode.clone(),
+                self.inner.clients.clone(),
                 run_inference,
             )
             .await?;

@@ -446,7 +446,9 @@ async fn local_or_confirmed_free_or_forward(
         consume_body(request).await?;
         return local();
     }
-    proxy::forward(Extension(upstream), request).await
+    proxy::forward_buffered(&upstream, request)
+        .await
+        .map(proxy::BufferedResponse::into_response)
 }
 
 async fn local_or_forward(
@@ -458,7 +460,9 @@ async fn local_or_forward(
         consume_body(request).await?;
         return local();
     }
-    proxy::forward(Extension(upstream), request).await
+    proxy::forward_buffered(&upstream, request)
+        .await
+        .map(proxy::BufferedResponse::into_response)
 }
 
 const MAX_UNARY_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -589,5 +593,59 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE),
             Some(&HeaderValue::from_static("application/json"))
         );
+    }
+
+    #[tokio::test]
+    async fn local_or_forward_uses_buffered_upstream_forwarding_for_official_tokens() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let payload = GetEmailResponse {
+                email: "real@example.com".into(),
+                sign_up_type: 1,
+            }
+            .encode_to_vec();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&payload).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("account.db").display()
+        ))
+        .await
+        .unwrap();
+        let upstream = proxy::CursorProxy::for_upstream(
+            crate::network::NetworkClients::new(store),
+            format!("http://{addr}"),
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/aiserver.v1.AuthService/GetEmail")
+            .header(header::AUTHORIZATION, "Bearer official-token")
+            .header(header::CONTENT_TYPE, "application/proto")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = local_or_forward(upstream, request, || {
+            panic!("official token must not invoke local fallback")
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let decoded = GetEmailResponse::decode(body).unwrap();
+        assert_eq!(decoded.email, "real@example.com");
+        server.await.unwrap();
     }
 }

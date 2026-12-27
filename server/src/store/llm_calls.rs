@@ -1,4 +1,6 @@
 //! Persists provider call payloads, timing, and usage.
+use std::sync::atomic::Ordering;
+
 use sqlx::Row;
 
 use crate::{
@@ -8,18 +10,17 @@ use crate::{
 
 use super::{now_ms, Store};
 
-const SUMMARY_COLUMNS: &str = "c.call_id, c.run_id, c.conversation_id, c.provider_call_index,
-    c.model_hash, c.provider_type, c.provider_url, c.request_type,
-    c.request_url, c.model_id, c.display_name, c.status,
-    c.finish_reason, c.created_at_ms, c.request_started_at_ms, c.response_headers_at_ms,
-    c.first_event_at_ms, c.first_text_at_ms, c.finished_at_ms, c.queue_ms,
-    c.ttfb_ms, c.ttft_ms, c.duration_ms, c.input_tokens,
-    c.output_tokens, c.total_tokens, c.cache_read_tokens, c.cache_write_tokens,
-    c.reasoning_tokens, c.usage_json, c.message_count, c.tool_count,
-    c.request_bytes, c.response_bytes, c.stream_event_count, c.http_status,
-    c.error_kind, c.error_message, c.detailed, c.reasoning_effort,
-    c.fast, c.first_valid_response_at_ms, c.ttfr_ms, r.run_kind,
-    r.parent_run_id, r.parent_tool_call_id, r.subagent_kind";
+const SUMMARY_COLUMNS: &str = "call_id, run_id, conversation_id, provider_call_index,
+    model_hash, provider_type, provider_url, request_type,
+    request_url, model_id, display_name, status,
+    finish_reason, created_at_ms, request_started_at_ms, response_headers_at_ms,
+    first_event_at_ms, first_text_at_ms, finished_at_ms, queue_ms,
+    ttfb_ms, ttft_ms, duration_ms, input_tokens,
+    output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
+    reasoning_tokens, usage_json, message_count, tool_count,
+    request_bytes, response_bytes, stream_event_count, http_status,
+    error_kind, error_message, detailed, reasoning_effort,
+    fast, first_valid_response_at_ms, ttfr_ms";
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,9 +33,90 @@ pub(crate) struct ContextUsageAnchor {
 pub(crate) struct BufferedLlmChunk {
     pub(crate) seq: i64,
     pub(crate) elapsed_ms: i64,
-    pub(crate) received_at_ms: i64,
     pub(crate) data: Option<Vec<u8>>,
     pub(crate) byte_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LlmRequestWrite {
+    pub(crate) headers_json: Option<String>,
+    pub(crate) body_json: Option<String>,
+    pub(crate) request_bytes: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LlmCallFinishWrite {
+    pub(crate) status: String,
+    pub(crate) finish_reason: Option<String>,
+    pub(crate) finished_at_ms: i64,
+    pub(crate) duration_ms: i64,
+    pub(crate) error_kind: Option<String>,
+    pub(crate) error_message: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct LlmCallBatch {
+    pub(crate) request: Option<LlmRequestWrite>,
+    pub(crate) response_headers: Option<(i64, i64, u16)>,
+    pub(crate) first_chunk_at_ms: Option<i64>,
+    pub(crate) chunks: Vec<BufferedLlmChunk>,
+    pub(crate) chunk_bytes: usize,
+    pub(crate) first_valid: Option<(i64, i64)>,
+    pub(crate) first_text: Option<(i64, i64)>,
+    pub(crate) usage: Option<Usage>,
+    pub(crate) finish: Option<LlmCallFinishWrite>,
+}
+
+impl LlmCallBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.request.is_none()
+            && self.response_headers.is_none()
+            && self.chunks.is_empty()
+            && self.first_valid.is_none()
+            && self.first_text.is_none()
+            && self.usage.is_none()
+            && self.finish.is_none()
+    }
+
+    pub(crate) fn has_non_terminal_updates(&self) -> bool {
+        self.request.is_some()
+            || self.response_headers.is_some()
+            || !self.chunks.is_empty()
+            || self.first_valid.is_some()
+            || self.first_text.is_some()
+            || self.usage.is_some()
+    }
+
+    pub(crate) fn has_detail_payloads(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.body_json.is_some())
+            || self.chunks.iter().any(|chunk| chunk.data.is_some())
+    }
+
+    pub(crate) fn without_detail_payloads(&self) -> Self {
+        Self {
+            request: self.request.as_ref().map(|request| LlmRequestWrite {
+                headers_json: None,
+                body_json: None,
+                request_bytes: request.request_bytes,
+            }),
+            response_headers: self.response_headers,
+            first_chunk_at_ms: self.first_chunk_at_ms,
+            chunks: self
+                .chunks
+                .iter()
+                .map(|chunk| {
+                    BufferedLlmChunk::metrics(chunk.seq, chunk.elapsed_ms, chunk.byte_count)
+                })
+                .collect(),
+            chunk_bytes: self.chunk_bytes,
+            first_valid: self.first_valid,
+            first_text: self.first_text,
+            usage: self.usage,
+            finish: self.finish.clone(),
+        }
+    }
 }
 
 impl BufferedLlmChunk {
@@ -42,7 +124,6 @@ impl BufferedLlmChunk {
         Self {
             seq,
             elapsed_ms,
-            received_at_ms: now_ms(),
             data: Some(data.to_vec()),
             byte_count: data.len(),
         }
@@ -52,7 +133,6 @@ impl BufferedLlmChunk {
         Self {
             seq,
             elapsed_ms,
-            received_at_ms: now_ms(),
             data: None,
             byte_count,
         }
@@ -66,7 +146,9 @@ impl Store {
         )
         .fetch_one(&self.pool)
         .await?;
-        Ok(serde_json::from_str(&value)?)
+        let enabled = serde_json::from_str(&value)?;
+        self.detailed_logging.store(enabled, Ordering::Release);
+        Ok(enabled)
     }
 
     pub async fn set_detailed_logging(&self, enabled: bool) -> Result<()> {
@@ -78,12 +160,20 @@ impl Store {
         .bind(now_ms())
         .execute(&self.pool)
         .await?;
+        self.detailed_logging.store(enabled, Ordering::Release);
         Ok(())
     }
 
     pub async fn start_llm_call(&self, call: &NewLlmCall) -> Result<()> {
+        self.start_llm_call_at(call, now_ms()).await
+    }
+
+    pub(crate) async fn start_llm_call_at(
+        &self,
+        call: &NewLlmCall,
+        created_at_ms: i64,
+    ) -> Result<()> {
         let _write = self.writes.lock().await;
-        let now = now_ms();
         sqlx::query(
             r#"INSERT INTO llm_calls(
                 call_id, run_id, conversation_id, provider_call_index, model_hash,
@@ -105,8 +195,8 @@ impl Store {
         .bind(&call.display_name)
         .bind(&call.reasoning_effort)
         .bind(call.fast)
-        .bind(now)
-        .bind(now)
+        .bind(created_at_ms)
+        .bind(created_at_ms)
         .bind(call.message_count as i64)
         .bind(call.tool_count as i64)
         .bind(call.detailed)
@@ -115,89 +205,41 @@ impl Store {
         Ok(())
     }
 
-    pub async fn record_llm_request(
+    pub(crate) async fn apply_llm_call_batch(
         &self,
         call_id: &str,
-        headers: &serde_json::Value,
-        body: &serde_json::Value,
         detailed: bool,
+        batch: &LlmCallBatch,
     ) -> Result<()> {
-        let body_json = serde_json::to_string(body)?;
-        let headers_json = detailed
-            .then(|| serde_json::to_string(headers))
-            .transpose()?;
-        let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if detailed {
-            sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
-                .bind(call_id)
-                .bind(headers_json)
-                .bind(&body_json)
-                .bind(body_json.len() as i64)
-                .bind(call_id)
-                .execute(&mut *transaction)
-                .await?;
-        }
-        sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
-            .bind(body_json.len() as i64)
-            .bind(call_id)
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
-        Ok(())
-    }
-
-    pub async fn record_llm_response_headers(
-        &self,
-        call_id: &str,
-        elapsed_ms: i64,
-        http_status: u16,
-    ) -> Result<()> {
-        let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET response_headers_at_ms = ?, ttfb_ms = ?, http_status = ? WHERE call_id = ?")
-            .bind(now_ms())
-            .bind(elapsed_ms)
-            .bind(http_status as i64)
-            .bind(call_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn record_llm_chunk(
-        &self,
-        call_id: &str,
-        seq: i64,
-        elapsed_ms: i64,
-        data: &[u8],
-        detailed: bool,
-    ) -> Result<()> {
-        let chunk = if detailed {
-            BufferedLlmChunk::new(seq, elapsed_ms, data)
-        } else {
-            BufferedLlmChunk::metrics(seq, elapsed_ms, data.len())
-        };
-        self.record_llm_chunks(call_id, &[chunk], detailed).await
-    }
-
-    pub(crate) async fn record_llm_chunks(
-        &self,
-        call_id: &str,
-        chunks: &[BufferedLlmChunk],
-        detailed: bool,
-    ) -> Result<()> {
-        if chunks.is_empty() {
+        if batch.is_empty() {
             return Ok(());
         }
-        let byte_count = chunks
-            .iter()
-            .map(|chunk| chunk.byte_count as i64)
-            .sum::<i64>();
-        let event_count = chunks.len() as i64;
+        let usage_json = batch
+            .usage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let has_usage = batch.usage.is_some();
+        let chunk_bytes = batch.chunk_bytes.min(i64::MAX as usize) as i64;
+        let chunk_count = batch.chunks.len() as i64;
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if detailed {
-            for chunk in chunks {
+            if let Some(request) = &batch.request {
+                if let (Some(headers_json), Some(body_json)) =
+                    (&request.headers_json, &request.body_json)
+                {
+                    sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
+                        .bind(call_id)
+                        .bind(headers_json)
+                        .bind(body_json)
+                        .bind(request.request_bytes)
+                        .bind(call_id)
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+            }
+            for chunk in &batch.chunks {
                 let data = chunk.data.as_deref().ok_or_else(|| {
                     crate::Error::Store("detailed LLM chunk is missing payload data".into())
                 })?;
@@ -212,59 +254,135 @@ impl Store {
                     .await?;
             }
         }
-        let first_received_at_ms = chunks[0].received_at_ms;
-        sqlx::query("UPDATE llm_calls SET first_event_at_ms = COALESCE(first_event_at_ms, ?), response_bytes = response_bytes + ?, stream_event_count = stream_event_count + ? WHERE call_id = ?")
-            .bind(first_received_at_ms)
-            .bind(byte_count)
-            .bind(event_count)
+        if batch.has_non_terminal_updates() {
+            let usage = batch.usage.unwrap_or_default();
+            sqlx::query(
+                r#"UPDATE llm_calls
+                SET request_bytes = COALESCE(?, request_bytes),
+                    response_headers_at_ms = COALESCE(?, response_headers_at_ms),
+                    ttfb_ms = COALESCE(?, ttfb_ms),
+                    http_status = COALESCE(?, http_status),
+                    first_event_at_ms = COALESCE(first_event_at_ms, ?),
+                    response_bytes = response_bytes + ?,
+                    stream_event_count = stream_event_count + ?,
+                    first_valid_response_at_ms = COALESCE(first_valid_response_at_ms, ?),
+                    ttfr_ms = COALESCE(ttfr_ms, ?),
+                    first_text_at_ms = COALESCE(first_text_at_ms, ?),
+                    ttft_ms = COALESCE(ttft_ms, ?),
+                    input_tokens = CASE WHEN ? THEN ? ELSE input_tokens END,
+                    output_tokens = CASE WHEN ? THEN ? ELSE output_tokens END,
+                    total_tokens = CASE WHEN ? THEN ? ELSE total_tokens END,
+                    cache_read_tokens = CASE WHEN ? THEN ? ELSE cache_read_tokens END,
+                    cache_write_tokens = CASE WHEN ? THEN ? ELSE cache_write_tokens END,
+                    reasoning_tokens = CASE WHEN ? THEN ? ELSE reasoning_tokens END,
+                    usage_json = CASE WHEN ? THEN ? ELSE usage_json END
+                WHERE call_id = ?"#,
+            )
+            .bind(batch.request.as_ref().map(|request| request.request_bytes))
+            .bind(batch.response_headers.map(|(at_ms, _, _)| at_ms))
+            .bind(batch.response_headers.map(|(_, elapsed_ms, _)| elapsed_ms))
+            .bind(
+                batch
+                    .response_headers
+                    .map(|(_, _, status)| i64::from(status)),
+            )
+            .bind(batch.first_chunk_at_ms)
+            .bind(chunk_bytes)
+            .bind(chunk_count)
+            .bind(batch.first_valid.map(|(at_ms, _)| at_ms))
+            .bind(batch.first_valid.map(|(_, elapsed_ms)| elapsed_ms))
+            .bind(batch.first_text.map(|(at_ms, _)| at_ms))
+            .bind(batch.first_text.map(|(_, elapsed_ms)| elapsed_ms))
+            .bind(has_usage)
+            .bind(as_i64(usage.input_tokens))
+            .bind(has_usage)
+            .bind(as_i64(usage.output_tokens))
+            .bind(has_usage)
+            .bind(as_i64(usage.total_tokens))
+            .bind(has_usage)
+            .bind(as_i64(usage.cache_read_tokens))
+            .bind(has_usage)
+            .bind(as_i64(usage.cache_write_tokens))
+            .bind(has_usage)
+            .bind(as_i64(usage.reasoning_tokens))
+            .bind(has_usage)
+            .bind(usage_json)
             .bind(call_id)
             .execute(&mut *transaction)
             .await?;
+        }
+        if let Some(finish) = &batch.finish {
+            sqlx::query("UPDATE llm_calls SET status = ?, finish_reason = ?, finished_at_ms = ?, duration_ms = ?, error_kind = ?, error_message = ? WHERE call_id = ? AND status = 'running'")
+                .bind(&finish.status)
+                .bind(finish.finish_reason.as_deref())
+                .bind(finish.finished_at_ms)
+                .bind(finish.duration_ms)
+                .bind(finish.error_kind.as_deref())
+                .bind(finish.error_message.as_deref())
+                .bind(call_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
 
-    pub async fn record_llm_first_valid_response(
+    #[cfg(test)]
+    pub(crate) async fn record_llm_request(
         &self,
         call_id: &str,
-        elapsed_ms: i64,
+        headers: &serde_json::Value,
+        body: &serde_json::Value,
+        detailed: bool,
     ) -> Result<()> {
-        let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET first_valid_response_at_ms = COALESCE(first_valid_response_at_ms, ?), ttfr_ms = COALESCE(ttfr_ms, ?) WHERE call_id = ?")
-            .bind(now_ms())
-            .bind(elapsed_ms)
-            .bind(call_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let body_json = serde_json::to_string(body)?;
+        let request_bytes = body_json.len() as i64;
+        let (headers_json, body_json) = if detailed {
+            (Some(serde_json::to_string(headers)?), Some(body_json))
+        } else {
+            (None, None)
+        };
+        let batch = LlmCallBatch {
+            request: Some(LlmRequestWrite {
+                headers_json,
+                body_json,
+                request_bytes,
+            }),
+            ..LlmCallBatch::default()
+        };
+        self.apply_llm_call_batch(call_id, detailed, &batch).await
     }
 
-    pub async fn record_llm_first_text(&self, call_id: &str, elapsed_ms: i64) -> Result<()> {
-        let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET first_text_at_ms = COALESCE(first_text_at_ms, ?), ttft_ms = COALESCE(ttft_ms, ?) WHERE call_id = ?")
-            .bind(now_ms())
-            .bind(elapsed_ms)
-            .bind(call_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) async fn record_llm_chunk(
+        &self,
+        call_id: &str,
+        seq: i64,
+        elapsed_ms: i64,
+        data: &[u8],
+        detailed: bool,
+    ) -> Result<()> {
+        let chunk = if detailed {
+            BufferedLlmChunk::new(seq, elapsed_ms, data)
+        } else {
+            BufferedLlmChunk::metrics(seq, elapsed_ms, data.len())
+        };
+        let batch = LlmCallBatch {
+            first_chunk_at_ms: Some(now_ms()),
+            chunk_bytes: chunk.byte_count,
+            chunks: vec![chunk],
+            ..LlmCallBatch::default()
+        };
+        self.apply_llm_call_batch(call_id, detailed, &batch).await
     }
 
-    pub async fn record_llm_usage(&self, call_id: &str, usage: Usage) -> Result<()> {
-        let usage_json = serde_json::to_string(&usage)?;
-        let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET input_tokens = ?, output_tokens = ?, total_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, usage_json = ? WHERE call_id = ?")
-            .bind(as_i64(usage.input_tokens))
-            .bind(as_i64(usage.output_tokens))
-            .bind(as_i64(usage.total_tokens))
-            .bind(as_i64(usage.cache_read_tokens))
-            .bind(as_i64(usage.cache_write_tokens))
-            .bind(as_i64(usage.reasoning_tokens))
-            .bind(usage_json)
-            .bind(call_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) async fn record_llm_usage(&self, call_id: &str, usage: Usage) -> Result<()> {
+        let batch = LlmCallBatch {
+            usage: Some(usage),
+            ..LlmCallBatch::default()
+        };
+        self.apply_llm_call_batch(call_id, false, &batch).await
     }
 
     pub async fn finish_llm_call(
@@ -338,20 +456,24 @@ impl Store {
     }
 
     pub async fn llm_calls(&self, limit: i64) -> Result<Vec<LlmCallSummary>> {
-        let rows = sqlx::query(&format!("SELECT {SUMMARY_COLUMNS} FROM llm_calls c LEFT JOIN runs r ON r.run_id = c.run_id ORDER BY c.created_at_ms DESC LIMIT ?"))
-            .bind(limit.clamp(1, 500))
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT {SUMMARY_COLUMNS} FROM llm_calls ORDER BY created_at_ms DESC LIMIT ?"
+        ))
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(summary_from_row).collect()
     }
 
     pub async fn llm_call(&self, call_id: &str) -> Result<Option<LlmCallSummary>> {
-        sqlx::query(&format!("SELECT {SUMMARY_COLUMNS} FROM llm_calls c LEFT JOIN runs r ON r.run_id = c.run_id WHERE c.call_id = ?"))
-            .bind(call_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(summary_from_row)
-            .transpose()
+        sqlx::query(&format!(
+            "SELECT {SUMMARY_COLUMNS} FROM llm_calls WHERE call_id = ?"
+        ))
+        .bind(call_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(summary_from_row)
+        .transpose()
     }
 
     pub async fn llm_call_request(&self, call_id: &str) -> Result<Option<LlmCallRequest>> {
@@ -399,10 +521,6 @@ fn summary_from_row(row: sqlx::sqlite::SqliteRow) -> Result<LlmCallSummary> {
         call_id: row.try_get("call_id")?,
         run_id: row.try_get("run_id")?,
         conversation_id: row.try_get("conversation_id")?,
-        run_kind: row.try_get("run_kind")?,
-        parent_run_id: row.try_get("parent_run_id")?,
-        parent_tool_call_id: row.try_get("parent_tool_call_id")?,
-        subagent_kind: row.try_get("subagent_kind")?,
         provider_call_index: row.try_get("provider_call_index")?,
         model_hash: row.try_get("model_hash")?,
         provider_type: row.try_get("provider_type")?,
@@ -453,55 +571,6 @@ mod tests {
     use super::*;
     use crate::model::ProviderType;
 
-    #[tokio::test]
-    async fn summaries_expose_subagent_parents_without_detailed_logging() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::connect(&format!(
-            "sqlite://{}",
-            directory.path().join("test.db").display()
-        ))
-        .await
-        .unwrap();
-        let checkpoint = store
-            .ensure_conversation(&crate::model::ConversationId::new("child-conversation"))
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO runs (run_id, conversation_id, base_checkpoint_id, head_checkpoint_id, run_kind, parent_run_id, parent_tool_call_id, subagent_kind, status, created_at_ms, updated_at_ms) VALUES ('child-run', 'child-conversation', ?, ?, 'subagent', 'parent-run', 'parent-task', 'explore', 'completed', 1, 1)")
-            .bind(checkpoint.0).bind(checkpoint.0).execute(store.pool()).await.unwrap();
-        store
-            .start_llm_call(&NewLlmCall {
-                call_id: "child-call".into(),
-                run_id: "child-run".into(),
-                conversation_id: "child-conversation".into(),
-                provider_call_index: 0,
-                model_hash: "plugin:model".into(),
-                provider_type: ProviderType::OpenAiChat,
-                provider_url: "plugin://model".into(),
-                request_type: ProviderType::OpenAiChat,
-                request_url: "plugin://model".into(),
-                model_id: "test".into(),
-                display_name: "Test".into(),
-                reasoning_effort: None,
-                fast: false,
-                message_count: 1,
-                tool_count: 0,
-                detailed: false,
-            })
-            .await
-            .unwrap();
-        let calls = [
-            store.llm_call("child-call").await.unwrap().unwrap(),
-            store.llm_calls(10).await.unwrap().remove(0),
-        ];
-        for call in calls {
-            assert_eq!(call.run_kind.as_deref(), Some("subagent"));
-            assert_eq!(call.parent_run_id.as_deref(), Some("parent-run"));
-            assert_eq!(call.parent_tool_call_id.as_deref(), Some("parent-task"));
-            assert_eq!(call.subagent_kind.as_deref(), Some("explore"));
-            assert!(!call.detailed);
-        }
-    }
-
     /// 插件模型不在 model_configs 中,调用记录必须照常落库并可按其稳定 ID 筛选。
     #[tokio::test]
     async fn plugin_calls_record_without_a_model_config_row() {
@@ -550,8 +619,7 @@ mod tests {
             overview.model_token_usage[0].token_usage,
             overview.metrics.token_usage
         );
-        let call = store.llm_call("plugin-call").await.unwrap().unwrap();
-        assert!(call.run_kind.is_none());
+        assert!(store.llm_call("plugin-call").await.unwrap().is_some());
         assert_eq!(store.llm_calls(10).await.unwrap().len(), 1);
     }
 

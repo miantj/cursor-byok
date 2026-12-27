@@ -22,89 +22,120 @@ struct Inner {
     recording: Mutex<Option<Recording>>,
 }
 
+struct DeferredStart {
+    store: Store,
+    conversation_id: Option<String>,
+    route: String,
+    model_id: Option<String>,
+}
+
+enum RecordingBackend {
+    Active(oneshot::Sender<CursorTraceFinish>),
+    Deferred(Box<DeferredStart>),
+}
+
 struct Recording {
     data: CursorTraceData,
     remaining_bytes: usize,
-    terminal: oneshot::Sender<CursorTraceFinish>,
+    backend: RecordingBackend,
 }
 
 impl CursorTraceRecorder {
-    pub async fn start(
+    pub fn start(
         store: Store,
         request_id: String,
         conversation_id: Option<&str>,
         route: &str,
         model_id: Option<&str>,
     ) -> Self {
-        let received_at_ms = now_ms();
-        let (ready_tx, ready_rx) = oneshot::channel();
+        let detailed = store.detailed_logging_cached();
+        let response_source = response_source_for_route(route);
         let (terminal, terminal_rx) = oneshot::channel();
-        let response_source = if route == "cursor_official" {
-            "cursor_official"
-        } else {
-            "byok_server"
-        };
-        let id = request_id.clone();
-        let conversation_id = conversation_id.map(str::to_owned);
-        let route = route.to_owned();
-        let model_id = model_id.map(str::to_owned);
-
-        // The worker owns both writes. If the caller is cancelled while starting,
-        // dropping the terminal sender still lets it close any inserted row.
-        tokio::spawn(async move {
-            let detailed = match store
-                .start_cursor_trace(
-                    &id,
-                    conversation_id.as_deref(),
-                    &route,
-                    model_id.as_deref(),
-                    received_at_ms,
-                )
-                .await
-            {
-                Ok(detailed) => detailed,
-                Err(error) => {
-                    tracing::warn!(request_id = %id, %error, "failed to start Cursor trace");
-                    return;
-                }
-            };
-            let _ = ready_tx.send(detailed);
-            let mut finish = terminal_rx.await.unwrap_or_else(|_| CursorTraceFinish {
-                status: "cancelled",
-                error: None,
-                finished_at_ms: now_ms(),
-                data: CursorTraceData::default(),
-            });
-            if let Err(error) = store
-                .finish_cursor_trace(&id, received_at_ms, &finish)
-                .await
-            {
-                tracing::warn!(request_id = %id, %error, "failed to finish Cursor trace");
-                // Details are optional. A rejected artifact must not strand the summary
-                // in 'running'; the first transaction has rolled back in its entirety.
-                if !finish.data.artifacts.is_empty() {
-                    finish.data.artifacts.clear();
-                    if let Err(error) = store
-                        .finish_cursor_trace(&id, received_at_ms, &finish)
-                        .await
-                    {
-                        tracing::warn!(request_id = %id, %error, "failed to finish Cursor trace summary");
-                    }
-                }
-            }
-        });
-        let recording = ready_rx.await.ok().map(|detailed| Recording {
-            data: CursorTraceData::default(),
-            remaining_bytes: if detailed { MAX_CAPTURE_BYTES } else { 0 },
-            terminal,
-        });
+        spawn_trace_worker(
+            store,
+            request_id.clone(),
+            conversation_id.map(str::to_owned),
+            route.to_owned(),
+            model_id.map(str::to_owned),
+            now_ms(),
+            terminal_rx,
+        );
         Self {
             inner: Arc::new(Inner {
                 request_id,
                 response_source,
-                recording: Mutex::new(recording),
+                recording: Mutex::new(Some(Recording {
+                    data: CursorTraceData::default(),
+                    remaining_bytes: if detailed { MAX_CAPTURE_BYTES } else { 0 },
+                    backend: RecordingBackend::Active(terminal),
+                })),
             }),
         }
+    }
+
+    /// Creates a trace recorder that accumulates summary counts (and bounded
+    /// detail artifacts when detailed logging is enabled) in memory without
+    /// writing to SQLite until `activate()` is called. If finished or dropped
+    /// without activation, zero database writes occur.
+    pub fn start_deferred(
+        store: Store,
+        request_id: String,
+        conversation_id: Option<&str>,
+        route: &str,
+        model_id: Option<&str>,
+    ) -> Self {
+        let detailed = store.detailed_logging_cached();
+        let response_source = response_source_for_route(route);
+        Self {
+            inner: Arc::new(Inner {
+                request_id,
+                response_source,
+                recording: Mutex::new(Some(Recording {
+                    data: CursorTraceData::default(),
+                    remaining_bytes: if detailed { MAX_CAPTURE_BYTES } else { 0 },
+                    backend: RecordingBackend::Deferred(Box::new(DeferredStart {
+                        store,
+                        conversation_id: conversation_id.map(str::to_owned),
+                        route: route.to_owned(),
+                        model_id: model_id.map(str::to_owned),
+                    })),
+                })),
+            }),
+        }
+    }
+
+    /// Transitions a deferred trace into an active SQLite-backed trace.
+    /// Returns `true` only on the first activation.
+    pub fn activate(&self) -> bool {
+        let mut guard = self.inner.recording.lock();
+        let Some(recording) = guard.as_mut() else {
+            return false;
+        };
+        if !matches!(recording.backend, RecordingBackend::Deferred(_)) {
+            return false;
+        }
+        let received_at_ms = now_ms();
+        // Prewarm frames (such as RunReady) may have arrived before adoption;
+        // clamp first_response_at_ms so persisted timings stay monotonic.
+        if let Some(first) = recording.data.first_response_at_ms.as_mut() {
+            *first = (*first).max(received_at_ms);
+        }
+        let (terminal, rx) = oneshot::channel();
+        let RecordingBackend::Deferred(deferred) =
+            std::mem::replace(&mut recording.backend, RecordingBackend::Active(terminal))
+        else {
+            unreachable!();
+        };
+        spawn_trace_worker(
+            deferred.store,
+            self.inner.request_id.clone(),
+            deferred.conversation_id,
+            deferred.route,
+            deferred.model_id,
+            received_at_ms,
+            rx,
+        );
+        true
     }
 
     pub fn request_id(&self) -> &str {
@@ -159,14 +190,76 @@ impl CursorTraceRecorder {
 impl Inner {
     fn finish(&self, status: &'static str, error: Option<String>) {
         if let Some(recording) = self.recording.lock().take() {
-            let _ = recording.terminal.send(CursorTraceFinish {
-                status,
-                error,
-                finished_at_ms: now_ms(),
-                data: recording.data,
-            });
+            if let RecordingBackend::Active(terminal) = recording.backend {
+                let _ = terminal.send(CursorTraceFinish {
+                    status,
+                    error,
+                    finished_at_ms: now_ms(),
+                    data: recording.data,
+                });
+            }
         }
     }
+}
+
+fn response_source_for_route(route: &str) -> &'static str {
+    if route == "cursor_official" {
+        "cursor_official"
+    } else {
+        "byok_server"
+    }
+}
+
+fn spawn_trace_worker(
+    store: Store,
+    id: String,
+    conversation_id: Option<String>,
+    route: String,
+    model_id: Option<String>,
+    received_at_ms: i64,
+    terminal_rx: oneshot::Receiver<CursorTraceFinish>,
+) {
+    // The worker owns both writes off the request hot path. If the caller
+    // drops or finishes before the initial INSERT commits, the oneshot still
+    // delivers the terminal payload right after start_cursor_trace succeeds.
+    tokio::spawn(async move {
+        if let Err(error) = store
+            .start_cursor_trace(
+                &id,
+                conversation_id.as_deref(),
+                &route,
+                model_id.as_deref(),
+                received_at_ms,
+            )
+            .await
+        {
+            tracing::warn!(request_id = %id, %error, "failed to start Cursor trace");
+            return;
+        }
+        let mut finish = terminal_rx.await.unwrap_or_else(|_| CursorTraceFinish {
+            status: "cancelled",
+            error: None,
+            finished_at_ms: now_ms(),
+            data: CursorTraceData::default(),
+        });
+        if let Err(error) = store
+            .finish_cursor_trace(&id, received_at_ms, &finish)
+            .await
+        {
+            tracing::warn!(request_id = %id, %error, "failed to finish Cursor trace");
+            // Details are optional. A rejected artifact must not strand the summary
+            // in 'running'; the first transaction has rolled back in its entirety.
+            if !finish.data.artifacts.is_empty() {
+                finish.data.artifacts.clear();
+                if let Err(error) = store
+                    .finish_cursor_trace(&id, received_at_ms, &finish)
+                    .await
+                {
+                    tracing::warn!(request_id = %id, %error, "failed to finish Cursor trace summary");
+                }
+            }
+        }
+    });
 }
 
 impl Drop for Inner {

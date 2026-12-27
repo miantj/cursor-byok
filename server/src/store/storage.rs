@@ -132,8 +132,7 @@ impl Store {
     }
 
     /// Removes disposable heavy payloads older than `retention_days` while
-    /// preserving all `llm_calls` summary rows (tokens, cost, latency) and
-    /// active conversation checkpoints.
+    /// preserving all `llm_calls` summary rows (tokens, cost, latency).
     pub async fn prune_expired_details(&self, retention_days: u64) -> Result<PrunedStorageStats> {
         let retention_ms = i64::try_from(retention_days)
             .unwrap_or(7)
@@ -158,26 +157,6 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            sqlx::query(
-                "CREATE TEMP TABLE IF NOT EXISTS prune_expired_blob_ids(
-                    blob_id BLOB PRIMARY KEY
-                 )",
-            )
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM prune_expired_blob_ids")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "INSERT OR IGNORE INTO prune_expired_blob_ids(blob_id)
-                 SELECT a.blob_id
-                 FROM cursor_run_trace_artifacts a
-                 INNER JOIN cursor_run_traces t ON t.request_id = a.request_id
-                 WHERE t.received_at_ms < ?",
-            )
-            .bind(cutoff_ms)
-            .execute(&mut *tx)
-            .await?;
             let deleted_traces =
                 sqlx::query("DELETE FROM cursor_run_traces WHERE received_at_ms < ?")
                     .bind(cutoff_ms)
@@ -186,21 +165,13 @@ impl Store {
                     .rows_affected();
             let deleted_blobs = sqlx::query(
                 "DELETE FROM blobs
-                 WHERE blob_id IN (SELECT blob_id FROM prune_expired_blob_ids)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM cursor_run_trace_artifacts a WHERE a.blob_id = blobs.blob_id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM blob_edges e
-                       WHERE e.parent_blob_id = blobs.blob_id OR e.child_blob_id = blobs.blob_id
-                   )",
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM cursor_run_trace_artifacts a WHERE a.blob_id = blobs.blob_id
+                 )",
             )
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            sqlx::query("DROP TABLE prune_expired_blob_ids")
-                .execute(&mut *tx)
-                .await?;
             tx.commit().await?;
             PrunedStorageStats {
                 deleted_requests,
@@ -228,41 +199,17 @@ impl Store {
     async fn clear_trace_artifacts_tx(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     ) -> Result<()> {
-        sqlx::query(
-            "CREATE TEMP TABLE IF NOT EXISTS clear_statistics_blob_ids(
-                blob_id BLOB PRIMARY KEY
-             )",
-        )
-        .execute(&mut **transaction)
-        .await?;
-        sqlx::query("DELETE FROM clear_statistics_blob_ids")
-            .execute(&mut **transaction)
-            .await?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO clear_statistics_blob_ids(blob_id)
-             SELECT blob_id FROM cursor_run_trace_artifacts",
-        )
-        .execute(&mut **transaction)
-        .await?;
         sqlx::query("DELETE FROM cursor_run_trace_artifacts")
             .execute(&mut **transaction)
             .await?;
         sqlx::query(
             "DELETE FROM blobs
-             WHERE blob_id IN (SELECT blob_id FROM clear_statistics_blob_ids)
-               AND NOT EXISTS (
-                   SELECT 1 FROM cursor_run_trace_artifacts a WHERE a.blob_id = blobs.blob_id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM blob_edges e
-                   WHERE e.parent_blob_id = blobs.blob_id OR e.child_blob_id = blobs.blob_id
-               )",
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM cursor_run_trace_artifacts a WHERE a.blob_id = blobs.blob_id
+             )",
         )
         .execute(&mut **transaction)
         .await?;
-        sqlx::query("DROP TABLE clear_statistics_blob_ids")
-            .execute(&mut **transaction)
-            .await?;
         Ok(())
     }
 }

@@ -1,84 +1,30 @@
 //! Initializes and configures SQLite storage.
 use std::{
-    collections::VecDeque,
     str::FromStr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
-use parking_lot::Mutex;
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     SqlitePool,
 };
 
-use crate::{
-    model::{CanonicalMessage, CheckpointId},
-    Result,
-};
+use crate::Result;
 
 use super::{migrations, writer::WriteCoordinator};
-
-const CHECKPOINT_CACHE_CAPACITY: usize = 32;
-
-/// Messages are shared across checkpoints so consecutive checkpoints of a
-/// conversation keep one copy of their shared prefix instead of duplicating it.
-pub(crate) type SharedMessages = Arc<[Arc<CanonicalMessage>]>;
-type CheckpointCacheEntry = (CheckpointId, SharedMessages);
-
-pub(crate) fn shared_messages(
-    messages: impl IntoIterator<Item = CanonicalMessage>,
-) -> SharedMessages {
-    messages.into_iter().map(Arc::new).collect()
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct CheckpointCache {
-    entries: Arc<Mutex<VecDeque<CheckpointCacheEntry>>>,
-}
-
-impl CheckpointCache {
-    pub(crate) fn get(&self, id: CheckpointId) -> Option<SharedMessages> {
-        let mut entries = self.entries.lock();
-        let position = entries.iter().position(|(key, _)| *key == id)?;
-        let entry = entries.remove(position)?;
-        let messages = entry.1.clone();
-        entries.push_front(entry);
-        Some(messages)
-    }
-
-    pub(crate) fn put(&self, id: CheckpointId, messages: SharedMessages) {
-        let mut entries = self.entries.lock();
-        if let Some(position) = entries.iter().position(|(key, _)| *key == id) {
-            entries.remove(position);
-        }
-        entries.push_front((id, messages));
-        while entries.len() > CHECKPOINT_CACHE_CAPACITY {
-            entries.pop_back();
-        }
-    }
-
-    pub(crate) fn put_extended(
-        &self,
-        id: CheckpointId,
-        base: &SharedMessages,
-        additions: impl IntoIterator<Item = CanonicalMessage>,
-    ) {
-        let messages: SharedMessages = base
-            .iter()
-            .cloned()
-            .chain(additions.into_iter().map(Arc::new))
-            .collect();
-        self.put(id, messages);
-    }
-}
 
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: SqlitePool,
     pub(crate) writes: WriteCoordinator,
-    pub(crate) checkpoint_cache: CheckpointCache,
+    pub(crate) detailed_logging: Arc<AtomicBool>,
 }
+
+const LEGACY_CLEANUP_MIGRATION_VERSION: i64 = 11;
 
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
@@ -87,27 +33,102 @@ impl Store {
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .pragma("cache_size", "-64000")
+            .pragma("cache_size", "-16000")
             .pragma("temp_store", "MEMORY")
-            .pragma("mmap_size", "134217728")
+            .pragma("mmap_size", "33554432")
             .busy_timeout(Duration::from_secs(5));
         let database_path = options.get_filename().to_owned();
         let pool = SqlitePoolOptions::new()
-            .max_connections(8)
+            .max_connections(4)
             .connect_with(options)
             .await?;
-        migrations::run(&pool, &database_path).await?;
+        let newly_applied = migrations::run(&pool, &database_path).await?;
+        if newly_applied.contains(&LEGACY_CLEANUP_MIGRATION_VERSION) && !newly_applied.contains(&1)
+        {
+            reclaim_after_migration(&pool, &database_path).await;
+        }
+        let detailed_logging = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = 'llm_detailed_logging'",
+        )
+        .fetch_optional(&pool)
+        .await?
+        .and_then(|value| serde_json::from_str::<bool>(&value).ok())
+        .unwrap_or(false);
         let store = Self {
             pool,
             writes: WriteCoordinator::default(),
-            checkpoint_cache: CheckpointCache::default(),
+            detailed_logging: Arc::new(AtomicBool::new(detailed_logging)),
         };
-        store.fail_abandoned_runs().await?;
+        store.fail_abandoned_active_records().await?;
         Ok(store)
+    }
+
+    pub fn detailed_logging_cached(&self) -> bool {
+        self.detailed_logging.load(Ordering::Acquire)
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    async fn fail_abandoned_active_records(&self) -> Result<()> {
+        let _write = self.writes.lock().await;
+        let now = now_ms();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE llm_calls SET status = 'error', finished_at_ms = ?,
+             duration_ms = MAX(0, ? - created_at_ms),
+             error_kind = 'process',
+             error_message = 'server stopped while the call was still active'
+             WHERE status = 'running'",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE cursor_run_traces SET status = 'error', finished_at_ms = ?,
+             error_message = 'server stopped while the Cursor request was still active'
+             WHERE status = 'running'",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn reclaim_after_migration(pool: &SqlitePool, database_path: &std::path::Path) {
+    let before_bytes = std::fs::metadata(database_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let result: std::result::Result<(), sqlx::Error> = async {
+        let mut connection = pool.acquire().await?;
+        sqlx::query("VACUUM main").execute(&mut *connection).await?;
+        sqlx::query("PRAGMA main.wal_checkpoint(TRUNCATE)")
+            .execute(&mut *connection)
+            .await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            let after_bytes = std::fs::metadata(database_path)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            tracing::info!(
+                before_bytes,
+                after_bytes,
+                "reclaimed SQLite storage after dropping legacy agent tables"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "failed to reclaim SQLite storage after dropping legacy agent tables"
+            );
+        }
     }
 }
 
@@ -116,4 +137,67 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{NewLlmCall, ProviderType};
+
+    #[tokio::test]
+    async fn connecting_fails_active_calls_and_traces_left_by_a_stopped_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        for (request_id, status) in [("abandoned", "running"), ("done", "completed")] {
+            sqlx::query(
+                "INSERT INTO cursor_run_traces (request_id, route, status, received_at_ms)
+                 VALUES (?, 'cursor_official', ?, 1)",
+            )
+            .bind(request_id)
+            .bind(status)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        store
+            .start_llm_call(&NewLlmCall {
+                call_id: "abandoned-call".into(),
+                run_id: "run".into(),
+                conversation_id: "conv".into(),
+                provider_call_index: 0,
+                model_hash: "m".into(),
+                provider_type: ProviderType::OpenAiChat,
+                provider_url: "https://example.invalid".into(),
+                request_type: ProviderType::OpenAiChat,
+                request_url: "https://example.invalid/chat/completions".into(),
+                model_id: "test".into(),
+                display_name: "Test".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 1,
+                tool_count: 0,
+                detailed: false,
+            })
+            .await
+            .unwrap();
+        store.pool().close().await;
+
+        let store = Store::connect(&url).await.unwrap();
+        let abandoned = store.cursor_trace("abandoned").await.unwrap().unwrap();
+        assert_eq!(abandoned.status, "error");
+        assert_eq!(
+            abandoned.error_message.as_deref(),
+            Some("server stopped while the Cursor request was still active")
+        );
+        assert!(abandoned.finished_at_ms.is_some());
+        assert_eq!(
+            store.cursor_trace("done").await.unwrap().unwrap().status,
+            "completed"
+        );
+        let call = store.llm_call("abandoned-call").await.unwrap().unwrap();
+        assert_eq!(call.status, "error");
+        assert_eq!(call.error_kind.as_deref(), Some("process"));
+        assert!(call.finished_at_ms.is_some());
+    }
 }

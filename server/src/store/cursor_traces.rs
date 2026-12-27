@@ -42,12 +42,8 @@ impl Store {
         route: &str,
         model_id: Option<&str>,
         received_at_ms: i64,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let _write = self.writes.lock().await;
-        let detailed = self.detailed_logging().await.unwrap_or_else(|error| {
-            tracing::warn!(%request_id, %error, "failed to read Cursor trace detail setting");
-            false
-        });
         sqlx::query(
             "INSERT INTO cursor_run_traces(
                 request_id, conversation_id, route, model_id, status, received_at_ms
@@ -60,7 +56,7 @@ impl Store {
         .bind(received_at_ms)
         .execute(&self.pool)
         .await?;
-        Ok(detailed)
+        Ok(())
     }
 
     pub(crate) async fn finish_cursor_trace(
@@ -94,7 +90,7 @@ impl Store {
         if updated.rows_affected() == 1 {
             for (seq, artifact) in data.artifacts.iter().enumerate() {
                 let blob_id = BlobId::digest(&artifact.data);
-                Self::put_blob_tx(&mut tx, &blob_id, &artifact.data, &[]).await?;
+                Self::put_blob_tx(&mut tx, &blob_id, &artifact.data).await?;
                 let metadata = serde_json::json!({
                     "byte_count": artifact.byte_count,
                     "truncated": artifact.byte_count != artifact.data.len(),

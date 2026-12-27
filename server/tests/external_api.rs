@@ -723,14 +723,21 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
                     forwarded.prompt.tools[0].name, "lookup",
                     "{path} -> {group} stream={stream}"
                 );
-                let calls = store.llm_calls(100).await.unwrap();
-                let call = calls
-                    .iter()
-                    .find(|call| {
-                        call.display_name == format!("Bridge {group}")
-                            && !prior_calls.contains(&call.call_id)
-                    })
-                    .unwrap();
+                let call = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let calls = store.llm_calls(100).await.unwrap();
+                        if let Some(call) = calls.into_iter().find(|call| {
+                            call.display_name == format!("Bridge {group}")
+                                && !prior_calls.contains(&call.call_id)
+                                && call.status != "running"
+                        }) {
+                            return call;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("bridge llm_call should finish persisting");
                 assert_eq!(
                     call.cache_read_tokens,
                     Some(800),

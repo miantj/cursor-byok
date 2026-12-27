@@ -853,12 +853,18 @@ mod tests {
     #[tokio::test]
     async fn consecutive_reasoning_items_and_summaries_merge_into_one_thinking_block() {
         let mut payload = String::new();
-        payload.push_str(&sse("response.created", json!({"type": "response.created"})));
+        payload.push_str(&sse(
+            "response.created",
+            json!({"type": "response.created"}),
+        ));
         payload.push_str(&sse(
             "response.output_item.added",
             json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
         ));
-        for (idx, title) in ["**First summary**", "**Second summary**"].iter().enumerate() {
+        for (idx, title) in ["**First summary**", "**Second summary**"]
+            .iter()
+            .enumerate()
+        {
             payload.push_str(&sse(
                 "response.reasoning_summary_text.delta",
                 json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": idx, "delta": title}),
@@ -904,7 +910,10 @@ mod tests {
         let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
         let provider = test_provider(url);
         let events = provider
-            .stream(test_invocation(), tokio_util::sync::CancellationToken::new())
+            .stream(
+                test_invocation(),
+                tokio_util::sync::CancellationToken::new(),
+            )
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1002,8 +1011,10 @@ mod tests {
         ])
         .await;
         let provider = test_provider(url);
-        let mut stream =
-            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new());
+        let mut stream = provider.stream(
+            test_invocation(),
+            tokio_util::sync::CancellationToken::new(),
+        );
         let mut reasoning = String::new();
         let mut thinking_started: Option<std::time::Instant> = None;
         let mut thinking_duration = None;
@@ -1056,8 +1067,10 @@ mod tests {
 
         let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
         let provider = test_provider(url);
-        let mut stream =
-            provider.stream(test_invocation(), tokio_util::sync::CancellationToken::new());
+        let mut stream = provider.stream(
+            test_invocation(),
+            tokio_util::sync::CancellationToken::new(),
+        );
         let mut reasoning = String::new();
         let mut text = String::new();
         let mut replay_state = None;

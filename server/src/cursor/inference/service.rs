@@ -32,7 +32,7 @@ use crate::{
         protocol::connect::{encode_error_end_stream, ConnectCode, ConnectStreamError},
         services::observability::CursorTraceRecorder,
     },
-    local_app::proxy_host_allowed,
+    local_app::{body_data_stream, proxy_host_allowed},
     model::ModelConfig,
     network::NetworkClients,
     provider::{ModelEvent, Provider},
@@ -222,14 +222,12 @@ impl RunInferenceService {
             }
         };
         let Some(model) = matched else {
-            let trace = self
-                .start_trace(
-                    Some(request_id),
-                    Some(&run_request.conversation_id),
-                    "cursor_official",
-                    Some(&requested_model.model_id),
-                )
-                .await;
+            let trace = self.start_trace(
+                Some(request_id),
+                Some(&run_request.conversation_id),
+                "cursor_official",
+                Some(&requested_model.model_id),
+            );
             trace.request(encode_raw_connect_frame(0, payload));
             tracing::debug!(
                 request_id = trace.request_id(),
@@ -273,36 +271,8 @@ impl RunInferenceService {
             return BidiAppendRoute::ForwardUpstream;
         };
 
-        let trace = self
-            .start_trace(
-                Some(request_id),
-                Some(&run_request.conversation_id),
-                "local_byok",
-                Some(&model.model_id),
-            )
-            .await;
+        let trace = self.start_local_trace(Some(request_id), &run_request, &model, "http1_sse");
         trace.request(encode_raw_connect_frame(0, payload));
-        if run_request.prewarm {
-            tracing::debug!(
-                request_id = trace.request_id(),
-                client_request_id = request_id,
-                conversation_id = %run_request.conversation_id,
-                model_id = %model.model_id,
-                model_hash = %model.model_hash,
-                prewarm = true,
-                "prewarming Cursor RunInference (http1_sse) BYOK stream"
-            );
-        } else {
-            tracing::info!(
-                request_id = trace.request_id(),
-                client_request_id = request_id,
-                conversation_id = %run_request.conversation_id,
-                model_id = %model.model_id,
-                model_hash = %model.model_hash,
-                prewarm = false,
-                "routing Cursor RunInference (http1_sse) to BYOK provider"
-            );
-        }
         let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
         let (byte_tx, byte_rx) =
             mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
@@ -421,9 +391,8 @@ impl RunInferenceService {
             .map(str::to_owned);
 
         let Some(ClientMsg::RunRequest(run_request)) = first_message.message.clone() else {
-            let trace = self
-                .start_trace(client_request_id.as_deref(), None, "cursor_official", None)
-                .await;
+            let trace =
+                self.start_trace(client_request_id.as_deref(), None, "cursor_official", None);
             return self
                 .forward_upstream(
                     original_uri,
@@ -452,36 +421,15 @@ impl RunInferenceService {
 
         match matched {
             Some(model) => {
-                let trace = self
-                    .start_trace(
-                        client_request_id.as_deref(),
-                        Some(&run_request.conversation_id),
-                        "local_byok",
-                        Some(&model.model_id),
-                    )
-                    .await;
+                let trace = self.start_local_trace(
+                    client_request_id.as_deref(),
+                    &run_request,
+                    &model,
+                    "local_loop",
+                );
                 trace.request(encode_raw_connect_frame(first_flags, &first_payload));
                 if !decoder.is_empty() {
                     trace.request(decoder.buffered_bytes());
-                }
-                if run_request.prewarm {
-                    tracing::debug!(
-                        request_id = trace.request_id(),
-                        conversation_id = %run_request.conversation_id,
-                        model_id = %model.model_id,
-                        model_hash = %model.model_hash,
-                        prewarm = true,
-                        "prewarming Cursor RunInference (local_loop) BYOK stream"
-                    );
-                } else {
-                    tracing::info!(
-                        request_id = trace.request_id(),
-                        conversation_id = %run_request.conversation_id,
-                        model_id = %model.model_id,
-                        model_hash = %model.model_hash,
-                        prewarm = false,
-                        "routing Cursor RunInference (local_loop) to BYOK provider"
-                    );
                 }
                 self.handle_byok_run(
                     model,
@@ -493,14 +441,12 @@ impl RunInferenceService {
                 )
             }
             None => {
-                let trace = self
-                    .start_trace(
-                        client_request_id.as_deref(),
-                        Some(&run_request.conversation_id),
-                        "cursor_official",
-                        Some(model_id),
-                    )
-                    .await;
+                let trace = self.start_trace(
+                    client_request_id.as_deref(),
+                    Some(&run_request.conversation_id),
+                    "cursor_official",
+                    Some(model_id),
+                );
                 tracing::debug!(
                     request_id = trace.request_id(),
                     conversation_id = %run_request.conversation_id,
@@ -612,17 +558,14 @@ impl RunInferenceService {
     }
 
     /// Cursor's request id becomes the trace id when it is a UUID, so client logs map to traces.
-    async fn start_trace(
+    fn start_trace(
         &self,
         client_request_id: Option<&str>,
         conversation_id: Option<&str>,
         route: &str,
         model_id: Option<&str>,
     ) -> CursorTraceRecorder {
-        let request_id = client_request_id
-            .and_then(|value| uuid::Uuid::parse_str(value).ok())
-            .unwrap_or_else(uuid::Uuid::new_v4)
-            .to_string();
+        let request_id = resolve_trace_request_id(client_request_id);
         CursorTraceRecorder::start(
             self.store.clone(),
             request_id,
@@ -630,7 +573,51 @@ impl RunInferenceService {
             route,
             model_id.filter(|value| !value.is_empty()),
         )
-        .await
+    }
+
+    fn start_local_trace(
+        &self,
+        client_request_id: Option<&str>,
+        run_request: &RunInferenceRunRequest,
+        model: &ModelConfig,
+        transport: &'static str,
+    ) -> CursorTraceRecorder {
+        let conversation_id =
+            Some(run_request.conversation_id.as_str()).filter(|value| !value.is_empty());
+        if run_request.prewarm {
+            let request_id = resolve_trace_request_id(client_request_id);
+            tracing::debug!(
+                request_id = %request_id,
+                conversation_id = %run_request.conversation_id,
+                model_id = %model.model_id,
+                model_hash = %model.model_hash,
+                transport,
+                prewarm = true,
+                "accepted Cursor RunInference prewarm stream"
+            );
+            return CursorTraceRecorder::start_deferred(
+                self.store.clone(),
+                request_id,
+                conversation_id,
+                "local_byok",
+                Some(&model.model_id),
+            );
+        }
+        let trace = self.start_trace(
+            client_request_id,
+            conversation_id,
+            "local_byok",
+            Some(&model.model_id),
+        );
+        tracing::info!(
+            request_id = trace.request_id(),
+            conversation_id = %run_request.conversation_id,
+            model_id = %model.model_id,
+            model_hash = %model.model_hash,
+            transport,
+            "routing Cursor RunInference to BYOK provider"
+        );
+        trace
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -827,6 +814,13 @@ impl ServerOutput {
     fn message(message: ServerMsg) -> Self {
         Self::Message(Box::new(message))
     }
+}
+
+fn resolve_trace_request_id(client_request_id: Option<&str>) -> String {
+    client_request_id
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .unwrap_or_else(uuid::Uuid::new_v4)
+        .to_string()
 }
 
 /// Assigns strictly monotonic `seq` values from a single task so concurrent
@@ -1038,7 +1032,6 @@ async fn run_byok_session(
                     &model,
                     &run_id,
                     &conversation_id,
-                    is_prewarm,
                     prompt_cache_key.as_deref(),
                     &mut call_index,
                     &mut invocation_counts,
@@ -1046,6 +1039,7 @@ async fn run_byok_session(
                     &last_invocation_error,
                     &tx,
                     &last_client_seq,
+                    trace.as_ref(),
                     retry_base_delay,
                 )
                 .await
@@ -1129,7 +1123,6 @@ async fn handle_client_frame(
     model: &ModelConfig,
     run_id: &str,
     conversation_id: &str,
-    is_prewarm: bool,
     prompt_cache_key: Option<&str>,
     call_index: &mut u64,
     invocation_counts: &mut HashMap<String, u32>,
@@ -1137,6 +1130,7 @@ async fn handle_client_frame(
     last_invocation_error: &LastInvocationError,
     tx: &mpsc::Sender<ServerOutput>,
     last_client_seq: &Arc<AtomicU64>,
+    trace: Option<&CursorTraceRecorder>,
     retry_base_delay: Duration,
 ) -> Option<SessionEnd> {
     let message = match decode_client_message(flags, &payload) {
@@ -1151,6 +1145,18 @@ async fn handle_client_frame(
 
     match message.message {
         Some(ClientMsg::InvokeModel(invoke)) => {
+            if let Some(trace) = trace {
+                if trace.activate() {
+                    tracing::info!(
+                        request_id = trace.request_id(),
+                        conversation_id,
+                        model_id = %model.model_id,
+                        model_hash = %model.model_hash,
+                        prewarm = true,
+                        "routing adopted prewarm Cursor RunInference to BYOK provider"
+                    );
+                }
+            }
             let invocation_id = invoke.invocation_id.clone();
             let seen = invocation_counts
                 .entry(invocation_id.clone())
@@ -1171,16 +1177,6 @@ async fn handle_client_frame(
             }
             let current_index = *call_index;
             *call_index += 1;
-            if is_prewarm && current_index == 0 {
-                tracing::info!(
-                    request_id = run_id,
-                    conversation_id = %conversation_id,
-                    model_id = %model.model_id,
-                    model_hash = %model.model_hash,
-                    prewarm = true,
-                    "routing Cursor RunInference (local_loop) to BYOK provider"
-                );
-            }
             let provider = provider.clone();
             let model = model.clone();
             let tx = tx.clone();
@@ -1523,23 +1519,6 @@ async fn read_first_frame(
             None => return Ok(None),
         }
     }
-}
-
-fn body_data_stream(
-    mut body: ProxyBody,
-) -> impl Stream<Item = Result<Bytes, ProxyError>> + Send + 'static {
-    stream::poll_fn(move |cx| loop {
-        match Pin::new(&mut body).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Ok(data) = frame.into_data() {
-                    return Poll::Ready(Some(Ok(data)));
-                }
-            }
-            Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
-            Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Pending => return Poll::Pending,
-        }
-    })
 }
 
 fn connect_stream_response(body: ProxyBody) -> Response<ProxyBody> {
@@ -2415,9 +2394,7 @@ mod tests {
 
         // Non-2xx HTTP response completes with error status.
         let id = "11111111-1111-4111-8111-111111111111";
-        let trace = service
-            .start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"))
-            .await;
+        let trace = service.start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"));
         trace.response_started(502);
         let mut s = TracedUpstreamStream {
             inner: Box::pin(stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
@@ -2435,9 +2412,7 @@ mod tests {
 
         // Early drop cancels immediately even when another recorder clone (outgoing pump) exists.
         let id = "22222222-2222-4222-8222-222222222222";
-        let trace = service
-            .start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"))
-            .await;
+        let trace = service.start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"));
         let outgoing_clone = trace.clone();
         trace.response_started(200);
         let s = TracedUpstreamStream {
@@ -2453,9 +2428,7 @@ mod tests {
 
         // Stream transport error closes trace as error.
         let id = "33333333-3333-4333-8333-333333333333";
-        let trace = service
-            .start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"))
-            .await;
+        let trace = service.start_trace(Some(id), Some("conv"), "cursor_official", Some("gpt-5"));
         trace.response_started(200);
         let mut s = TracedUpstreamStream {
             inner: Box::pin(stream::iter([Err::<Bytes, _>(std::io::Error::other(
@@ -2766,7 +2739,9 @@ mod tests {
                 }
                 let msg = RunInferenceServerMessage::decode(body).unwrap();
                 if let Some(ServerMsg::RunReady(ready)) = msg.message {
-                    limit = ready.prompt_model_metadata.and_then(|m| m.agent_token_limit);
+                    limit = ready
+                        .prompt_model_metadata
+                        .and_then(|m| m.agent_token_limit);
                 }
             }
         }
@@ -2860,70 +2835,137 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unused_prewarm_trace_finishes_as_cancelled_while_adopted_prewarm_completes() {
+    async fn unused_prewarm_stream_writes_no_trace_row() {
         let (_dir, service, mut start) = test_service(Arc::new(MockProvider)).await;
-        if let Some(ClientMsg::RunRequest(req)) = &mut start.message {
+        if let Some(ClientMsg::RunRequest(req)) = start.message.as_mut() {
             req.prewarm = true;
         }
-
-        // Unused prewarm (0 invocations) -> trace recorded as "cancelled".
-        let unused_id = "88888888-8888-4888-8888-888888888888";
+        let request_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(4);
         in_tx
             .send(Ok(encode_connect_frame(&start).unwrap()))
             .await
             .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(true)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(body_data_stream(response.into_body()), None).await;
+        // Give any accidental background task a brief chance to write.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(service
+            .store
+            .cursor_trace(request_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn adopted_prewarm_stream_creates_trace_on_first_invocation_with_full_bytes() {
+        let (_dir, service, mut start) = test_service(Arc::new(MockProvider)).await;
+        service.store.set_detailed_logging(true).await.unwrap();
+        if let Some(ClientMsg::RunRequest(req)) = start.message.as_mut() {
+            req.prewarm = true;
+        }
+        let request_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let start_frame = encode_connect_frame(&start).unwrap();
+        let invoke_frame = encode_connect_frame(&invocation_message()).unwrap();
+        let finish_frame = encode_connect_frame(&finish_message(false)).unwrap();
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx.send(Ok(start_frame.clone())).await.unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+
+        // Before InvokeModel, no trace row should exist yet.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(service
+            .store
+            .cursor_trace(request_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        in_tx.send(Ok(invoke_frame.clone())).await.unwrap();
+        in_tx.send(Ok(finish_frame.clone())).await.unwrap();
+        assert_final_frame(body_data_stream(response.into_body()), None).await;
+
+        let trace = wait_for_trace(&service.store, request_id).await;
+        assert_eq!(trace.status, "completed");
+        assert_eq!(trace.http_status, Some(200));
+        assert_eq!(
+            trace.request_bytes,
+            (start_frame.len() + invoke_frame.len() + finish_frame.len()) as i64
+        );
+        assert!(trace.response_bytes > 0);
+        assert!(trace.response_event_count >= 2);
+        assert!(trace.first_response_at_ms.unwrap() >= trace.received_at_ms);
+    }
+
+    #[tokio::test]
+    async fn run_ready_advertises_accepts_agent_events_and_ignores_agent_event_frames() {
+        let (msg_tx, msg_rx) = mpsc::channel(16);
+        let (tx, mut rx) = mpsc::channel(16);
+        let writer = tokio::spawn(run_server_writer(msg_rx, tx, None));
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        let agent_event = RunInferenceClientMessage {
+            append_seq: 2,
+            message: Some(ClientMsg::AgentEvent(
+                crate::cursor::inference::codec::RunInferenceAgentEvent {
+                    method_name: "telemetry".into(),
+                    options_json: "{}".into(),
+                },
+            )),
+        };
+        in_tx
+            .send(Ok(encode_connect_frame(&agent_event).unwrap()))
+            .await
+            .unwrap();
         in_tx
             .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
             .await
             .unwrap();
-        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
-        request
-            .headers_mut()
-            .insert("x-request-id", HeaderValue::from_static(unused_id));
-        let response = service.handle(request).await;
-        let output = body_data_stream(response.into_body());
-        assert_final_frame(output, None).await;
-        let unused_trace = wait_for_trace(&service.store, unused_id).await;
-        assert_eq!(unused_trace.status, "cancelled");
-        assert!(unused_trace.error_message.is_none());
+        let session = tokio::spawn(run_byok_session(
+            Arc::new(MockProvider),
+            test_model(),
+            RunInferenceRunRequest {
+                conversation_id: "conv-agent-events".into(),
+                ..Default::default()
+            },
+            1,
+            ProxyBody::from_stream(ReceiverStream::new(in_rx)),
+            ConnectFrameDecoder::default(),
+            msg_tx,
+            None,
+            Duration::from_millis(1),
+        ));
 
-        // Adopted prewarm (1 invocation) -> trace recorded as "completed".
-        let adopted_id = "99999999-9999-4999-8999-999999999999";
-        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
-        in_tx
-            .send(Ok(encode_connect_frame(&start).unwrap()))
-            .await
-            .unwrap();
-        in_tx
-            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
-            .await
-            .unwrap();
-        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
-        request
-            .headers_mut()
-            .insert("x-request-id", HeaderValue::from_static(adopted_id));
-        let response = service.handle(request).await;
-        let mut output = body_data_stream(response.into_body());
         let mut decoder = ConnectFrameDecoder::default();
-        let mut saw_end = false;
-        while !saw_end {
-            decoder.push(&next_output(&mut output).await);
-            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
-                assert_eq!(flags, 0);
-                let msg = RunInferenceServerMessage::decode(payload).unwrap();
-                if matches!(msg.message, Some(ServerMsg::InvocationEnd(_))) {
-                    saw_end = true;
+        let mut accepts_agent_events = None;
+        while let Some(chunk) = rx.recv().await {
+            decoder.push(&chunk.unwrap());
+            while let Some((flags, body)) = decoder.next_frame().unwrap() {
+                if (flags & END_STREAM_FLAG) != 0 {
+                    continue;
+                }
+                let msg = RunInferenceServerMessage::decode(body).unwrap();
+                if let Some(ServerMsg::RunReady(ready)) = msg.message {
+                    accepts_agent_events = Some(ready.accepts_agent_events);
                 }
             }
         }
-        in_tx
-            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
-            .await
-            .unwrap();
-        assert_final_frame(output, None).await;
-        let adopted_trace = wait_for_trace(&service.store, adopted_id).await;
-        assert_eq!(adopted_trace.status, "completed");
-        assert!(adopted_trace.error_message.is_none());
+        let (end, err, _) = session.await.unwrap();
+        assert!(matches!(end, SessionEnd::FinishRun { aborted: false, .. }));
+        assert!(err.is_none());
+        assert!(writer.await.unwrap());
+        assert_eq!(accepts_agent_events, Some(true));
     }
 }

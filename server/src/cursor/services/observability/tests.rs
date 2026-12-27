@@ -4,6 +4,19 @@ use crate::{model::CursorRunTraceSummary, store::BlobId};
 
 use super::*;
 
+async fn wait_for_running(store: &Store, request_id: &str) -> CursorRunTraceSummary {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(trace) = store.cursor_trace(request_id).await.unwrap() {
+                return trace;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("trace must be inserted")
+}
+
 async fn wait_for_terminal(store: &Store, request_id: &str) -> CursorRunTraceSummary {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -41,10 +54,9 @@ async fn records_summary_with_or_without_detailed_logging() {
             Some("conversation"),
             route,
             Some("model"),
-        )
-        .await;
+        );
         assert_eq!(recorder.request_id(), request_id);
-        let running = store.cursor_trace(request_id).await.unwrap().unwrap();
+        let running = wait_for_running(&store, request_id).await;
         assert_eq!(running.status, "running");
         assert_eq!(running.conversation_id.as_deref(), Some("conversation"));
         assert_eq!(running.model_id.as_deref(), Some("model"));
@@ -114,18 +126,12 @@ async fn dropping_last_clone_cancels_and_explicit_error_is_preserved() {
     .unwrap();
     store.set_detailed_logging(true).await.unwrap();
     let recorder =
-        CursorTraceRecorder::start(store.clone(), "cancelled".into(), None, "local_byok", None)
-            .await;
+        CursorTraceRecorder::start(store.clone(), "cancelled".into(), None, "local_byok", None);
     let clone = recorder.clone();
     recorder.request(Bytes::from_static(b"partial request"));
     drop(recorder);
     assert_eq!(
-        store
-            .cursor_trace("cancelled")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        wait_for_running(&store, "cancelled").await.status,
         "running"
     );
     clone.response(Bytes::from_static(b"partial response"));
@@ -150,8 +156,7 @@ async fn dropping_last_clone_cancels_and_explicit_error_is_preserved() {
         None,
         "cursor_official",
         None,
-    )
-    .await;
+    );
     recorder.response_started(502);
     recorder.finish("error", Some("upstream unavailable".into()));
     let trace = wait_for_terminal(&store, "failed").await;
@@ -163,7 +168,7 @@ async fn dropping_last_clone_cancels_and_explicit_error_is_preserved() {
 }
 
 #[tokio::test]
-async fn cancellation_during_start_still_closes_inserted_row() {
+async fn start_does_not_block_on_sqlite_writes_and_cancellation_still_closes_row() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&format!(
         "sqlite://{}",
@@ -172,20 +177,15 @@ async fn cancellation_during_start_still_closes_inserted_row() {
     .await
     .unwrap();
     let write = store.writes.lock().await;
-    let mut start = Box::pin(CursorTraceRecorder::start(
+    // Must return synchronously without waiting for the SQLite write lock.
+    let recorder = CursorTraceRecorder::start(
         store.clone(),
         "cancelled-start".into(),
         None,
         "cursor_official",
         None,
-    ));
-    // Poll once to launch the worker, then cancel before it can insert the row.
-    tokio::select! {
-        biased;
-        _ = &mut start => panic!("start must wait for the write coordinator"),
-        _ = std::future::ready(()) => {}
-    }
-    drop(start);
+    );
+    drop(recorder);
     drop(write);
     let trace = wait_for_terminal(&store, "cancelled-start").await;
     assert_eq!(trace.status, "cancelled");
@@ -207,11 +207,10 @@ async fn duplicate_start_failure_does_not_modify_existing_trace() {
         None,
         "cursor_official",
         None,
-    )
-    .await;
+    );
+    wait_for_running(&store, "duplicate").await;
     let second =
-        CursorTraceRecorder::start(store.clone(), "duplicate".into(), None, "local_byok", None)
-            .await;
+        CursorTraceRecorder::start(store.clone(), "duplicate".into(), None, "local_byok", None);
     second.request(Bytes::from_static(b"wrong request"));
     second.finish("error", Some("wrong error".into()));
     first.request(Bytes::from_static(b"right request"));
@@ -239,8 +238,7 @@ async fn capture_limits_never_truncate_summary_counts() {
         None,
         "cursor_official",
         None,
-    )
-    .await;
+    );
     recorder.request(Bytes::from(vec![b'x'; MAX_CAPTURE_BYTES + 1]));
     recorder.response(Bytes::from_static(b"omitted"));
     recorder.finish("completed", None);
@@ -259,8 +257,7 @@ async fn capture_limits_never_truncate_summary_counts() {
         None,
         "cursor_official",
         None,
-    )
-    .await;
+    );
     for _ in 0..MAX_CAPTURE_ARTIFACTS + 1 {
         recorder.response(Bytes::from_static(b"x"));
     }
@@ -306,13 +303,8 @@ async fn terminal_write_does_not_recreate_removed_rows_or_blobs() {
     .unwrap();
     store.set_detailed_logging(true).await.unwrap();
     let recorder =
-        CursorTraceRecorder::start(store.clone(), "cleared".into(), None, "local_byok", None).await;
-    let received_at_ms = store
-        .cursor_trace("cleared")
-        .await
-        .unwrap()
-        .unwrap()
-        .received_at_ms;
+        CursorTraceRecorder::start(store.clone(), "cleared".into(), None, "local_byok", None);
+    let received_at_ms = wait_for_running(&store, "cleared").await.received_at_ms;
     recorder.request(Bytes::from_static(b"deleted body"));
     store.clear_all_statistics_storage().await.unwrap();
     recorder.finish("completed", None);
@@ -369,8 +361,7 @@ async fn detail_failure_does_not_lose_summary_or_leave_partial_artifacts() {
         None,
         "local_byok",
         None,
-    )
-    .await;
+    );
     recorder.request(Bytes::from_static(b"first"));
     recorder.response(Bytes::from_static(b"second"));
     recorder.finish("completed", None);
@@ -388,4 +379,59 @@ async fn detail_failure_does_not_lose_summary_or_leave_partial_artifacts() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn deferred_trace_skips_db_when_unused_and_preserves_monotonic_counts_when_activated() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("trace.db").display()
+    ))
+    .await
+    .unwrap();
+
+    // Unused deferred trace writes nothing on finish or drop.
+    let unused = CursorTraceRecorder::start_deferred(
+        store.clone(),
+        "deferred-unused".into(),
+        Some("conv"),
+        "local_byok",
+        Some("model"),
+    );
+    unused.request(Bytes::from_static(b"prewarm"));
+    unused.response_started(200);
+    unused.response(Bytes::from_static(b"ready"));
+    unused.finish("cancelled", None);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(store
+        .cursor_trace("deferred-unused")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Activated deferred trace keeps summary bytes even beyond capture cap and
+    // clamps first_response_at_ms >= received_at_ms after idle prewarm delay.
+    let adopted = CursorTraceRecorder::start_deferred(
+        store.clone(),
+        "deferred-adopted".into(),
+        Some("conv"),
+        "local_byok",
+        Some("model"),
+    );
+    adopted.request(Bytes::from(vec![b'x'; MAX_CAPTURE_BYTES + 10]));
+    adopted.response_started(200);
+    adopted.response(Bytes::from_static(b"ready"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(adopted.activate());
+    assert!(!adopted.activate());
+    adopted.finish("completed", None);
+
+    let trace = wait_for_terminal(&store, "deferred-adopted").await;
+    assert_eq!(trace.status, "completed");
+    assert_eq!(trace.request_bytes, (MAX_CAPTURE_BYTES + 10) as i64);
+    assert_eq!(trace.response_bytes, 5);
+    assert_eq!(trace.response_event_count, 1);
+    assert!(trace.first_response_at_ms.unwrap() >= trace.received_at_ms);
+    assert!(trace.finished_at_ms.unwrap() >= trace.first_response_at_ms.unwrap());
 }

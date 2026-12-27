@@ -1,17 +1,17 @@
-//! Records provider requests, responses, usage, and timing.
+//! Records provider requests, responses, usage, and timing asynchronously off the hot path.
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc,
     },
     time::Instant,
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     model::{NewLlmCall, Usage},
-    store::{BufferedLlmChunk, Store},
+    store::{now_ms, BufferedLlmChunk, LlmCallBatch, LlmCallFinishWrite, LlmRequestWrite, Store},
     Result,
 };
 
@@ -47,63 +47,44 @@ pub(crate) struct CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if self.recorder.is_finished() {
-            return;
-        }
-        let recorder = self.recorder.clone();
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(
-                call_id = recorder.call_id(),
-                "unfinished LLM call dropped outside Tokio runtime"
-            );
-            return;
-        };
-        runtime.spawn(async move {
-            if let Err(error) = recorder.cancelled().await {
-                tracing::warn!(call_id = recorder.call_id(), %error, "failed to mark dropped LLM call cancelled");
-            }
-        });
+        self.recorder.enqueue_finish("cancelled", None, None, None);
     }
 }
 
 struct Inner {
-    store: Store,
-    base_call: NewLlmCall,
     detailed: bool,
     record_context_usage: bool,
-    attempt: Mutex<AttemptState>,
-    next_generation: AtomicU64,
-    finished: AtomicBool,
-}
-
-struct AttemptState {
-    call_id: String,
     started: Instant,
     next_chunk: AtomicI64,
-    chunks: ChunkBuffer,
-    first_text_recorded: AtomicBool,
     first_valid_response_recorded: AtomicBool,
+    first_text_recorded: AtomicBool,
+    finished: AtomicBool,
+    tx: mpsc::UnboundedSender<RecorderCmd>,
 }
 
-impl AttemptState {
-    fn new(call_id: String) -> Self {
-        Self {
-            call_id,
-            started: Instant::now(),
-            next_chunk: AtomicI64::new(0),
-            chunks: ChunkBuffer::default(),
-            first_text_recorded: AtomicBool::new(false),
-            first_valid_response_recorded: AtomicBool::new(false),
-        }
-    }
-}
-
-#[derive(Default)]
-struct ChunkBuffer {
-    chunks: Vec<BufferedLlmChunk>,
-    bytes: usize,
-    first_chunk_at: Option<Instant>,
-    generation: u64,
+enum RecorderCmd {
+    Start {
+        call: NewLlmCall,
+        created_at_ms: i64,
+    },
+    Request(LlmRequestWrite),
+    ResponseHeaders {
+        at_ms: i64,
+        elapsed_ms: i64,
+        status: u16,
+    },
+    Chunk {
+        at_ms: i64,
+        chunk: BufferedLlmChunk,
+    },
+    FirstMilestones {
+        first_valid: Option<(i64, i64)>,
+        first_text: Option<(i64, i64)>,
+    },
+    Usage(Usage),
+    Finish(LlmCallFinishWrite),
+    #[cfg(test)]
+    Flush(oneshot::Sender<()>),
 }
 
 const MAX_BUFFERED_CHUNKS: usize = 128;
@@ -120,23 +101,29 @@ impl CallRecorder {
         mut call: NewLlmCall,
         record_context_usage: bool,
     ) -> Result<Self> {
-        call.detailed = store.detailed_logging().await?;
-        store.start_llm_call(&call).await?;
+        let detailed = store.detailed_logging_cached();
+        call.detailed = detailed;
+        let created_at_ms = now_ms();
+        let started = Instant::now();
+        let call_id = call.call_id.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(RecorderCmd::Start {
+            call,
+            created_at_ms,
+        });
+        tokio::spawn(run_recorder_worker(store, call_id, detailed, rx));
         Ok(Self {
             inner: Arc::new(Inner {
-                store,
-                base_call: call.clone(),
-                detailed: call.detailed,
+                detailed,
                 record_context_usage,
-                attempt: Mutex::new(AttemptState::new(call.call_id.clone())),
-                next_generation: AtomicU64::new(0),
+                started,
+                next_chunk: AtomicI64::new(0),
+                first_valid_response_recorded: AtomicBool::new(false),
+                first_text_recorded: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
+                tx,
             }),
         })
-    }
-
-    pub fn detailed(&self) -> bool {
-        self.inner.detailed
     }
 
     pub fn is_finished(&self) -> bool {
@@ -154,110 +141,79 @@ impl CallRecorder {
         headers: serde_json::Value,
         body: &serde_json::Value,
     ) -> Result<()> {
-        let attempt = self.inner.attempt.lock().await;
-        self.inner
-            .store
-            .record_llm_request(&attempt.call_id, &headers, body, self.inner.detailed)
-            .await?;
+        let body_json = serde_json::to_string(body)?;
+        let request_bytes = body_json.len() as i64;
+        let (headers_json, body_json) = if self.inner.detailed {
+            (Some(serde_json::to_string(&headers)?), Some(body_json))
+        } else {
+            (None, None)
+        };
+        let _ = self.inner.tx.send(RecorderCmd::Request(LlmRequestWrite {
+            headers_json,
+            body_json,
+            request_bytes,
+        }));
         Ok(())
     }
 
     pub async fn response_headers(&self, status: u16) -> Result<()> {
-        let attempt = self.inner.attempt.lock().await;
-        self.inner
-            .store
-            .record_llm_response_headers(&attempt.call_id, elapsed_ms(attempt.started), status)
-            .await
+        let _ = self.inner.tx.send(RecorderCmd::ResponseHeaders {
+            at_ms: now_ms(),
+            elapsed_ms: elapsed_ms(self.inner.started),
+            status,
+        });
+        Ok(())
     }
 
     pub async fn response_chunk(&self, data: &[u8]) -> Result<()> {
-        let mut attempt = self.inner.attempt.lock().await;
         if self.is_finished() {
             return Ok(());
         }
-        let seq = attempt.next_chunk.fetch_add(1, Ordering::Relaxed);
-        let schedule_flush = if attempt.chunks.chunks.is_empty() {
-            attempt.chunks.generation = self
-                .inner
-                .next_generation
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1);
-            attempt.chunks.first_chunk_at = Some(Instant::now());
-            Some(attempt.chunks.generation)
-        } else {
-            None
-        };
-        attempt.chunks.bytes += data.len();
-        let elapsed = elapsed_ms(attempt.started);
-        attempt.chunks.chunks.push(if self.inner.detailed {
+        let at_ms = now_ms();
+        let elapsed = elapsed_ms(self.inner.started);
+        let seq = self.inner.next_chunk.fetch_add(1, Ordering::Relaxed);
+        let chunk = if self.inner.detailed {
             BufferedLlmChunk::new(seq, elapsed, data)
         } else {
             BufferedLlmChunk::metrics(seq, elapsed, data.len())
-        });
-        let expired = attempt
-            .chunks
-            .first_chunk_at
-            .is_some_and(|started| started.elapsed() >= MAX_BUFFER_AGE);
-        if attempt.chunks.chunks.len() >= MAX_BUFFERED_CHUNKS
-            || attempt.chunks.bytes >= MAX_BUFFERED_BYTES
-            || expired
-        {
-            self.flush_locked(&mut attempt).await?;
-        }
-        drop(attempt);
-        if let Some(generation) = schedule_flush {
-            let recorder = self.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(MAX_BUFFER_AGE).await;
-                if let Err(error) = recorder.flush_generation(generation).await {
-                    tracing::warn!(call_id = recorder.call_id(), %error, "failed to flush LLM response chunks");
-                }
-            });
-        }
+        };
+        let _ = self.inner.tx.send(RecorderCmd::Chunk { at_ms, chunk });
         Ok(())
     }
 
     pub async fn event(&self, event: &ModelEvent) -> Result<()> {
-        let attempt = self.inner.attempt.lock().await;
-        if is_valid_response_event(event)
-            && attempt
+        let at_ms = now_ms();
+        let elapsed = elapsed_ms(self.inner.started);
+        let first_valid = if is_valid_response_event(event)
+            && self
+                .inner
                 .first_valid_response_recorded
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            if let Err(error) = self
+            Some((at_ms, elapsed))
+        } else {
+            None
+        };
+        let first_text = if matches!(event, ModelEvent::TextDelta(delta) if !delta.trim().is_empty())
+            && self
                 .inner
-                .store
-                .record_llm_first_valid_response(&attempt.call_id, elapsed_ms(attempt.started))
-                .await
-            {
-                attempt
-                    .first_valid_response_recorded
-                    .store(false, Ordering::Release);
-                return Err(error);
-            }
+                .first_text_recorded
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            Some((at_ms, elapsed))
+        } else {
+            None
+        };
+        if first_valid.is_some() || first_text.is_some() {
+            let _ = self.inner.tx.send(RecorderCmd::FirstMilestones {
+                first_valid,
+                first_text,
+            });
         }
-        drop(attempt);
 
         match event {
-            ModelEvent::TextDelta(delta) if !delta.trim().is_empty() => {
-                let attempt = self.inner.attempt.lock().await;
-                if attempt
-                    .first_text_recorded
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    if let Err(error) = self
-                        .inner
-                        .store
-                        .record_llm_first_text(&attempt.call_id, elapsed_ms(attempt.started))
-                        .await
-                    {
-                        attempt.first_text_recorded.store(false, Ordering::Release);
-                        return Err(error);
-                    }
-                }
-            }
             ModelEvent::Usage(usage) => self.usage(*usage).await?,
             ModelEvent::Done(reason) => self.completed(*reason).await?,
             _ => {}
@@ -269,98 +225,224 @@ impl CallRecorder {
         if !self.inner.record_context_usage {
             usage.context_input_tokens = None;
         }
-        let attempt = self.inner.attempt.lock().await;
-        self.inner
-            .store
-            .record_llm_usage(&attempt.call_id, usage)
-            .await
+        let _ = self.inner.tx.send(RecorderCmd::Usage(usage));
+        Ok(())
     }
 
     pub async fn completed(&self, reason: FinishReason) -> Result<()> {
-        self.finish("completed", Some(finish_reason(reason)), None, None)
-            .await
+        self.enqueue_finish("completed", Some(finish_reason(reason)), None, None);
+        Ok(())
     }
 
     pub async fn failed(&self, error: &crate::Error) -> Result<()> {
-        self.finish(
+        self.enqueue_finish(
             "error",
             None,
             Some(error_kind(error)),
             Some(&error.to_string()),
-        )
-        .await
+        );
+        Ok(())
     }
 
     pub async fn cancelled(&self) -> Result<()> {
-        self.finish("cancelled", None, None, None).await
+        self.enqueue_finish("cancelled", None, None, None);
+        Ok(())
     }
 
-    async fn finish(
+    fn enqueue_finish(
         &self,
         status: &str,
         reason: Option<&str>,
         error_kind: Option<&str>,
         error_message: Option<&str>,
-    ) -> Result<()> {
-        if self.is_finished() {
-            return Ok(());
-        }
-        let mut attempt = self.inner.attempt.lock().await;
-        if self.is_finished() {
-            return Ok(());
-        }
-        self.flush_locked(&mut attempt).await?;
-        self.inner
-            .store
-            .finish_llm_call(
-                &attempt.call_id,
-                status,
-                reason,
-                elapsed_ms(attempt.started),
-                error_kind,
-                error_message,
-            )
-            .await?;
-        self.inner.finished.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    async fn flush_generation(&self, generation: u64) -> Result<()> {
-        let mut attempt = self.inner.attempt.lock().await;
-        if attempt.chunks.generation != generation {
-            return Ok(());
-        }
-        self.flush_locked(&mut attempt).await
-    }
-
-    async fn flush_locked(&self, attempt: &mut AttemptState) -> Result<()> {
-        let buffer = &mut attempt.chunks;
-        if buffer.chunks.is_empty() {
-            return Ok(());
-        }
-        let chunks = std::mem::take(&mut buffer.chunks);
-        buffer.bytes = 0;
-        buffer.first_chunk_at = None;
-        if let Err(error) = self
+    ) {
+        if self
             .inner
-            .store
-            .record_llm_chunks(&attempt.call_id, &chunks, self.inner.detailed)
+            .finished
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let finished_at_ms = now_ms();
+        let duration_ms = elapsed_ms(self.inner.started);
+        let _ = self.inner.tx.send(RecorderCmd::Finish(LlmCallFinishWrite {
+            status: status.to_owned(),
+            finish_reason: reason.map(str::to_owned),
+            finished_at_ms,
+            duration_ms,
+            error_kind: error_kind.map(str::to_owned),
+            error_message: error_message.map(str::to_owned),
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.inner.tx.send(RecorderCmd::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+async fn run_recorder_worker(
+    store: Store,
+    call_id: String,
+    detailed: bool,
+    mut rx: mpsc::UnboundedReceiver<RecorderCmd>,
+) {
+    let Some(RecorderCmd::Start {
+        call,
+        created_at_ms,
+    }) = rx.recv().await
+    else {
+        return;
+    };
+    if let Err(error) = store.start_llm_call_at(&call, created_at_ms).await {
+        tracing::warn!(call_id = %call_id, %error, "failed to start LLM call record");
+        return;
+    }
+
+    let mut batch = LlmCallBatch::default();
+    let mut flush_waiters: Vec<oneshot::Sender<()>> = Vec::new();
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let cmd = match flush_deadline {
+            Some(deadline) => tokio::select! {
+                biased;
+                cmd = rx.recv() => cmd,
+                _ = tokio::time::sleep_until(deadline) => {
+                    flush_batch(&store, &call_id, detailed, &mut batch, &mut flush_waiters).await;
+                    flush_deadline = None;
+                    continue;
+                }
+            },
+            None => rx.recv().await,
+        };
+
+        let Some(cmd) = cmd else {
+            if !batch.is_empty() || !flush_waiters.is_empty() {
+                flush_batch(&store, &call_id, detailed, &mut batch, &mut flush_waiters).await;
+            }
+            break;
+        };
+
+        let (mut immediate_flush, waiter) = apply_cmd(cmd, &mut batch);
+        if let Some(tx) = waiter {
+            flush_waiters.push(tx);
+        }
+        while let Ok(next) = rx.try_recv() {
+            let (flush_now, waiter) = apply_cmd(next, &mut batch);
+            immediate_flush |= flush_now;
+            if let Some(tx) = waiter {
+                flush_waiters.push(tx);
+            }
+        }
+
+        let finished = batch.finish.is_some();
+        if immediate_flush
+            || finished
+            || batch.chunks.len() >= MAX_BUFFERED_CHUNKS
+            || batch.chunk_bytes >= MAX_BUFFERED_BYTES
+        {
+            flush_batch(&store, &call_id, detailed, &mut batch, &mut flush_waiters).await;
+            flush_deadline = None;
+            if finished {
+                break;
+            }
+        } else if !batch.is_empty() && flush_deadline.is_none() {
+            flush_deadline = Some(tokio::time::Instant::now() + MAX_BUFFER_AGE);
+        }
+    }
+
+    #[cfg(test)]
+    while let Ok(cmd) = rx.try_recv() {
+        if let RecorderCmd::Flush(tx) = cmd {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn apply_cmd(cmd: RecorderCmd, batch: &mut LlmCallBatch) -> (bool, Option<oneshot::Sender<()>>) {
+    match cmd {
+        RecorderCmd::Start { .. } => (false, None),
+        RecorderCmd::Request(request) => {
+            batch.request = Some(request);
+            (false, None)
+        }
+        RecorderCmd::ResponseHeaders {
+            at_ms,
+            elapsed_ms,
+            status,
+        } => {
+            batch.response_headers = Some((at_ms, elapsed_ms, status));
+            (false, None)
+        }
+        RecorderCmd::Chunk { at_ms, chunk } => {
+            batch.first_chunk_at_ms.get_or_insert(at_ms);
+            batch.chunk_bytes += chunk.byte_count;
+            batch.chunks.push(chunk);
+            (false, None)
+        }
+        RecorderCmd::FirstMilestones {
+            first_valid,
+            first_text,
+        } => {
+            if let Some(value) = first_valid {
+                batch.first_valid.get_or_insert(value);
+            }
+            if let Some(value) = first_text {
+                batch.first_text.get_or_insert(value);
+            }
+            (false, None)
+        }
+        RecorderCmd::Usage(usage) => {
+            batch.usage = Some(usage);
+            (false, None)
+        }
+        RecorderCmd::Finish(finish) => {
+            if batch.finish.is_none() {
+                batch.finish = Some(finish);
+            }
+            (true, None)
+        }
+        #[cfg(test)]
+        RecorderCmd::Flush(tx) => (true, Some(tx)),
+    }
+}
+
+async fn flush_batch(
+    store: &Store,
+    call_id: &str,
+    detailed: bool,
+    batch: &mut LlmCallBatch,
+    flush_waiters: &mut Vec<oneshot::Sender<()>>,
+) {
+    let snapshot = std::mem::take(batch);
+    if !snapshot.is_empty() {
+        if let Err(error) = store
+            .apply_llm_call_batch(call_id, detailed, &snapshot)
             .await
         {
-            buffer.bytes = chunks.iter().map(|chunk| chunk.byte_count).sum();
-            buffer.first_chunk_at = Some(Instant::now());
-            buffer.chunks = chunks;
-            return Err(error);
+            tracing::warn!(call_id = %call_id, %error, "failed to persist LLM call batch");
+            if detailed && snapshot.has_detail_payloads() {
+                let summary_only = snapshot.without_detail_payloads();
+                if let Err(error) = store
+                    .apply_llm_call_batch(call_id, false, &summary_only)
+                    .await
+                {
+                    tracing::warn!(
+                        call_id = %call_id,
+                        %error,
+                        "failed to persist LLM call summary batch"
+                    );
+                }
+            }
         }
-        Ok(())
     }
-
-    fn call_id(&self) -> String {
-        self.inner
-            .attempt
-            .try_lock()
-            .map(|attempt| attempt.call_id.clone())
-            .unwrap_or_else(|_| self.inner.base_call.call_id.clone())
+    for tx in flush_waiters.drain(..) {
+        let _ = tx.send(());
     }
 }
 
@@ -457,22 +539,22 @@ mod tests {
 
         drop(recorder.cancel_on_drop());
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            let status: String =
+            let status: Option<String> =
                 sqlx::query_scalar("SELECT status FROM llm_calls WHERE call_id = ?")
                     .bind("cancel-on-drop")
-                    .fetch_one(store.pool())
+                    .fetch_optional(store.pool())
                     .await
                     .unwrap();
-            if status == "cancelled" {
+            if status.as_deref() == Some("cancelled") {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "unfinished recorder stayed running after its stream was dropped"
             );
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
 
@@ -546,6 +628,7 @@ mod tests {
             .await
             .unwrap();
         normal.completed(FinishReason::Stop).await.unwrap();
+        normal.flush().await;
 
         let compact = CallRecorder::start_with_context_usage(
             store.clone(),
@@ -582,6 +665,7 @@ mod tests {
             .await
             .unwrap();
         compact.completed(FinishReason::Stop).await.unwrap();
+        compact.flush().await;
 
         assert_eq!(
             store.latest_context_usage("conversation").await.unwrap(),
@@ -668,6 +752,7 @@ mod tests {
         // Wait for the 200ms background flush so the chunk flushes well after the valid response.
         tokio::time::sleep(MAX_BUFFER_AGE + std::time::Duration::from_millis(40)).await;
         recorder.completed(FinishReason::Stop).await.unwrap();
+        recorder.flush().await;
 
         let (first_event, first_valid, first_text): (i64, i64, i64) = sqlx::query_as(
             "SELECT first_event_at_ms, first_valid_response_at_ms, first_text_at_ms FROM llm_calls WHERE call_id = ?",
@@ -683,6 +768,126 @@ mod tests {
         assert!(
             first_event <= first_text,
             "first_event_at_ms ({first_event}) must not trail first_text_at_ms ({first_text})"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_path_never_blocks_on_sqlite_writes_and_preserves_monotonic_timings() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let model = store
+            .create_model(&ModelConfigInput {
+                sort_order: 0,
+                display_name: "Test Model".into(),
+                group_name: None,
+                model_type: ModelType::OpenAi,
+                base_url: "https://example.com/v1/chat/completions".into(),
+                use_full_url: true,
+                api_key: "test-key".into(),
+                tooltip_data: "Test Model".into(),
+                model_id: "test-model".into(),
+                reasoning_effort: None,
+                openai_endpoint: OPENAI_CHAT_ENDPOINT.into(),
+                openai_extra_params_enabled: false,
+                openai_extra_params: serde_json::json!({}),
+                custom_headers_enabled: false,
+                custom_headers: serde_json::json!({}),
+                anthropic_extra_params_enabled: false,
+                anthropic_extra_params: serde_json::json!({}),
+                context_window_tokens: None,
+                max_completion_tokens: None,
+                anthropic_max_tokens: None,
+                anthropic_thinking_effort: None,
+                thinking_budget_tokens: None,
+            })
+            .await
+            .unwrap();
+
+        // Hold the SQLite write coordinator for the entire hot path to prove
+        // zero SQLite waits occur during start/request/headers/chunk/event/finish.
+        let write_guard = store.writes.lock().await;
+        let recorder = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            CallRecorder::start(
+                store.clone(),
+                NewLlmCall {
+                    call_id: "timing-call".into(),
+                    run_id: "run-timing".into(),
+                    conversation_id: "conv-timing".into(),
+                    provider_call_index: 0,
+                    model_hash: model.model_hash,
+                    provider_type: ProviderType::OpenAiChat,
+                    provider_url: "https://example.com".into(),
+                    request_type: ProviderType::OpenAiChat,
+                    request_url: "https://example.com/v1/chat/completions".into(),
+                    model_id: "test-model".into(),
+                    display_name: "Test Model".into(),
+                    reasoning_effort: None,
+                    fast: false,
+                    message_count: 1,
+                    tool_count: 0,
+                    detailed: false,
+                },
+            ),
+        )
+        .await
+        .expect("CallRecorder::start must not block on SQLite write lock")
+        .unwrap();
+
+        recorder
+            .request(serde_json::json!({}), &serde_json::json!({"hi": true}))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        recorder.response_headers(200).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        recorder.response_chunk(b"data: hello\n\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        recorder
+            .event(&ModelEvent::TextDelta("hello".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        recorder.completed(FinishReason::Stop).await.unwrap();
+
+        // Hold the write lock another 80ms after completion: persisted duration_ms
+        // and finished_at_ms must reflect call completion, not DB write latency.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        drop(write_guard);
+        recorder.flush().await;
+
+        let call = store.llm_call("timing-call").await.unwrap().unwrap();
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(call.http_status, Some(200));
+        assert_eq!(call.response_bytes, 13);
+        assert_eq!(call.stream_event_count, 1);
+
+        // First chunk arrival precedes first valid response and first text,
+        // never delayed to a later flush timestamp.
+        assert!(call.response_headers_at_ms.unwrap() >= call.created_at_ms);
+        assert!(call.first_event_at_ms.unwrap() >= call.response_headers_at_ms.unwrap());
+        assert!(call.first_valid_response_at_ms.unwrap() >= call.first_event_at_ms.unwrap());
+
+        // Same TextDelta stamps identical valid-response and first-text timestamps.
+        assert_eq!(call.first_valid_response_at_ms, call.first_text_at_ms);
+        assert_eq!(call.ttfr_ms, call.ttft_ms);
+
+        // Wall-clock duration matches monotonic duration and excludes the 80ms DB stall.
+        let wall_duration = call.finished_at_ms.unwrap() - call.created_at_ms;
+        let monotonic_duration = call.duration_ms.unwrap();
+        assert!(
+            (wall_duration - monotonic_duration).abs() <= 5,
+            "wall_duration={wall_duration} diverged from duration_ms={monotonic_duration}"
+        );
+        assert!(
+            monotonic_duration < 80,
+            "duration_ms={monotonic_duration} unexpectedly included SQLite lock wait"
         );
     }
 }

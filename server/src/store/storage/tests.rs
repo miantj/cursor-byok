@@ -6,11 +6,8 @@ use sqlx::{Connection, SqliteConnection};
 
 use super::*;
 use crate::{
-    model::{
-        CanonicalMessage, ConversationId, NewLlmCall, Origin, ProviderType, Role,
-        OPENAI_CHAT_ENDPOINT,
-    },
-    store::{BlobEdge, BlobId, CursorTraceArtifactWrite, CursorTraceData, CursorTraceFinish},
+    model::{NewLlmCall, ProviderType, OPENAI_CHAT_ENDPOINT},
+    store::{BlobId, CursorTraceArtifactWrite, CursorTraceData, CursorTraceFinish},
 };
 
 const LARGE_BYTES: usize = 4 * 1024 * 1024;
@@ -26,7 +23,7 @@ async fn fixture(path: &Path) -> Store {
                 "display_name": "Preserved model", "type": "openai",
                 "base_url": "https://example.invalid/v1", "api_key": "synthetic-test-key",
                 "tooltip_data": "test", "model_id": "synthetic-model",
-            "openai_endpoint": OPENAI_CHAT_ENDPOINT
+                "openai_endpoint": OPENAI_CHAT_ENDPOINT
             }))
             .unwrap(),
         )
@@ -144,49 +141,10 @@ async fn assert_reclaimed(store: &Store, path: &Path, before: u64) {
 }
 
 #[tokio::test]
-async fn clear_details_reclaims_files_and_preserves_history_and_shared_blobs() {
+async fn clear_details_reclaims_files_and_preserves_summaries_and_models() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("storage.db");
     let store = fixture(&path).await;
-    let conversation = ConversationId::new("conversation");
-    let history = vec![CanonicalMessage::text(
-        "user-1",
-        Role::User,
-        Origin::User,
-        "Keep this conversation.",
-    )];
-    let checkpoint = store
-        .import_checkpoint(&conversation, &history)
-        .await
-        .unwrap();
-    let presentation = store.put_blob(b"cursor presentation", &[]).await.unwrap();
-    let shared = store.put_blob(b"shared child", &[]).await.unwrap();
-    let parent = store
-        .put_blob(
-            b"parent",
-            &[
-                BlobEdge {
-                    child: shared.clone(),
-                    field_name: "child".into(),
-                },
-                BlobEdge {
-                    child: presentation.clone(),
-                    field_name: "presentation".into(),
-                },
-            ],
-        )
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO cursor_run_trace_artifacts (
-            request_id, seq, artifact_type, source, blob_id, created_at_ms
-         ) VALUES ('trace', 1, 'shared', 'byok_server', ?, ?)",
-    )
-    .bind(shared.as_bytes().as_slice())
-    .bind(now_ms())
-    .execute(store.pool())
-    .await
-    .unwrap();
     let call_before = serde_json::to_value(store.llm_call("call").await.unwrap()).unwrap();
     let trace_before = serde_json::to_value(store.cursor_trace("trace").await.unwrap()).unwrap();
     let models_before = serde_json::to_value(store.models().await.unwrap()).unwrap();
@@ -210,19 +168,6 @@ async fn clear_details_reclaims_files_and_preserves_history_and_shared_blobs() {
         serde_json::to_value(store.cursor_trace("trace").await.unwrap()).unwrap(),
         trace_before
     );
-    assert_eq!(
-        store.load_checkpoint_messages(checkpoint).await.unwrap(),
-        history
-    );
-    assert_eq!(
-        store.get_blob(&presentation).await.unwrap().unwrap(),
-        b"cursor presentation"
-    );
-    assert_eq!(
-        store.get_blob(&shared).await.unwrap().unwrap(),
-        b"shared child"
-    );
-    assert_eq!(store.blob_closure(&[parent]).await.unwrap().len(), 3);
     assert!(store
         .get_blob(&BlobId::digest(&vec![b't'; LARGE_BYTES]))
         .await
@@ -239,39 +184,106 @@ async fn clear_details_reclaims_files_and_preserves_history_and_shared_blobs() {
     let reopened = Store::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    assert_eq!(
-        reopened.load_checkpoint_messages(checkpoint).await.unwrap(),
-        history
-    );
-    assert_eq!(
-        reopened.get_blob(&presentation).await.unwrap().unwrap(),
-        b"cursor presentation"
-    );
     assert!(reopened.detailed_logging().await.unwrap());
     assert_eq!(
         serde_json::to_value(reopened.models().await.unwrap()).unwrap(),
         models_before
     );
-    let mut continued = history.clone();
-    continued.push(CanonicalMessage::text(
-        "user-2",
-        Role::User,
-        Origin::User,
-        "Continue after cleanup.",
-    ));
-    let next = reopened
-        .import_checkpoint(&conversation, &continued)
+    reopened.pool.close().await;
+}
+
+#[tokio::test]
+async fn prune_expired_details_preserves_blobs_shared_with_recent_traces() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("prune.db");
+    let store = Store::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
+    let old_ts = now_ms() - 10 * MILLIS_PER_DAY;
+    let fresh_ts = now_ms();
+    let shared_payload = b"shared-artifact".to_vec();
+    let expired_payload = b"expired-only-artifact".to_vec();
+
+    store
+        .start_cursor_trace("old-trace", None, "local_byok", None, old_ts)
+        .await
+        .unwrap();
+    store
+        .finish_cursor_trace(
+            "old-trace",
+            old_ts,
+            &CursorTraceFinish {
+                status: "completed",
+                error: None,
+                finished_at_ms: old_ts + 10,
+                data: CursorTraceData {
+                    artifacts: vec![
+                        CursorTraceArtifactWrite {
+                            artifact_type: "run_inference_request",
+                            source: "cursor_client",
+                            data: shared_payload.clone(),
+                            byte_count: shared_payload.len(),
+                            created_at_ms: old_ts,
+                        },
+                        CursorTraceArtifactWrite {
+                            artifact_type: "run_inference_response",
+                            source: "byok_server",
+                            data: expired_payload.clone(),
+                            byte_count: expired_payload.len(),
+                            created_at_ms: old_ts,
+                        },
+                    ],
+                    ..CursorTraceData::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .start_cursor_trace("fresh-trace", None, "local_byok", None, fresh_ts)
+        .await
+        .unwrap();
+    store
+        .finish_cursor_trace(
+            "fresh-trace",
+            fresh_ts,
+            &CursorTraceFinish {
+                status: "completed",
+                error: None,
+                finished_at_ms: fresh_ts + 10,
+                data: CursorTraceData {
+                    artifacts: vec![CursorTraceArtifactWrite {
+                        artifact_type: "run_inference_request",
+                        source: "cursor_client",
+                        data: shared_payload.clone(),
+                        byte_count: shared_payload.len(),
+                        created_at_ms: fresh_ts,
+                    }],
+                    ..CursorTraceData::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let stats = store.prune_expired_details(7).await.unwrap();
+    assert_eq!(stats.deleted_traces, 1);
+    assert_eq!(stats.deleted_blobs, 1);
+    assert!(store.cursor_trace("old-trace").await.unwrap().is_none());
+    assert!(store.cursor_trace("fresh-trace").await.unwrap().is_some());
+    assert!(store
+        .get_blob(&BlobId::digest(&expired_payload))
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(
-        reopened.load_checkpoint_messages(checkpoint).await.unwrap(),
-        history
+        store
+            .get_blob(&BlobId::digest(&shared_payload))
+            .await
+            .unwrap()
+            .unwrap(),
+        shared_payload
     );
-    assert_eq!(
-        reopened.load_checkpoint_messages(next).await.unwrap(),
-        continued
-    );
-    reopened.pool.close().await;
 }
 
 #[tokio::test]
@@ -280,26 +292,11 @@ async fn clear_all_statistics_reclaims_files_and_can_be_repeated() {
     let path = directory.path().join("storage.db");
     let store = fixture(&path).await;
     let before = file_bytes(&path);
-    let conversation = ConversationId::new("preserved");
     let models_before = serde_json::to_value(store.models().await.unwrap()).unwrap();
-    let history = vec![CanonicalMessage::text(
-        "user-1",
-        Role::User,
-        Origin::User,
-        "Keep me.",
-    )];
-    let checkpoint = store
-        .import_checkpoint(&conversation, &history)
-        .await
-        .unwrap();
 
     for _ in 0..2 {
         let result = store.clear_all_statistics_storage().await.unwrap();
         assert_eq!((result.call_count, result.trace_count), (0, 0));
-        assert_eq!(
-            store.load_checkpoint_messages(checkpoint).await.unwrap(),
-            history
-        );
         assert!(store.detailed_logging().await.unwrap());
         assert_eq!(
             serde_json::to_value(store.models().await.unwrap()).unwrap(),
@@ -337,7 +334,7 @@ async fn wait_for_deletion(store: &Store) {
 }
 
 #[tokio::test]
-async fn active_reader_survives_and_queued_conversation_write_resumes() {
+async fn active_reader_survives_and_queued_write_resumes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("storage.db");
     let store = fixture(&path).await;
@@ -350,11 +347,7 @@ async fn active_reader_survives_and_queued_conversation_write_resumes() {
     wait_for_deletion(&store).await;
     let mut writer = tokio::spawn({
         let store = store.clone();
-        async move {
-            store
-                .ensure_conversation(&ConversationId::new("queued-conversation"))
-                .await
-        }
+        async move { store.set_detailed_logging(false).await }
     });
     assert!(tokio::time::timeout(Duration::from_millis(50), &mut writer)
         .await
@@ -371,16 +364,12 @@ async fn active_reader_survives_and_queued_conversation_write_resumes() {
     );
     sqlx::query("COMMIT").execute(&mut reader).await.unwrap();
     cleanup.await.unwrap().unwrap();
-    let checkpoint = tokio::time::timeout(Duration::from_secs(3), writer)
+    tokio::time::timeout(Duration::from_secs(3), writer)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(store
-        .load_checkpoint_messages(checkpoint)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(!store.detailed_logging().await.unwrap());
     assert!(file_bytes(&path) < before / 4);
     reader.close().await.unwrap();
     store.pool.close().await;
@@ -408,13 +397,10 @@ async fn busy_reader_reports_partial_cleanup_and_retry_reclaims_space() {
     assert_eq!(store.statistics_storage().await.unwrap().call_count, 0);
     // A busy checkpoint must release the application write coordinator and must
     // not poison the connection pool, even while that external reader remains.
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        store.ensure_conversation(&ConversationId::new("after-busy")),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), store.set_detailed_logging(false))
+        .await
+        .unwrap()
+        .unwrap();
     reader.close().await.unwrap();
     store.clear_all_statistics_storage().await.unwrap();
     assert_reclaimed(&store, &path, before).await;
@@ -469,10 +455,7 @@ async fn failed_deletion_rolls_back_both_payload_types_and_keeps_store_usable() 
         store.cursor_trace_artifacts("trace").await.unwrap().len(),
         1
     );
-    store
-        .ensure_conversation(&ConversationId::new("after-rollback"))
-        .await
-        .unwrap();
+    store.set_detailed_logging(false).await.unwrap();
     sqlx::query("DROP TRIGGER reject_trace_cleanup")
         .execute(store.pool())
         .await

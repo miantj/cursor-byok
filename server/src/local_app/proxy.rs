@@ -1,21 +1,37 @@
 //! Configures the local application proxy.
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::{Duration, Instant},
+};
 
+use bytes::Bytes;
+use futures_util::{stream, Stream, StreamExt};
 use hudsucker::{
     certificate_authority::RcgenAuthority,
-    hyper::{Request, Uri},
+    hyper::{body::Body as HyperBody, header, Method, Request, Response, StatusCode, Uri},
+    hyper_util::rt::TokioIo,
     rustls::crypto::aws_lc_rs,
-    Body, HttpContext, HttpHandler, Proxy, RequestOrResponse,
+    Body, Error as ProxyError, HttpContext, HttpHandler, Proxy, RequestOrResponse,
 };
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
-
 use parking_lot::RwLock;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
 
 use crate::{
-    api::cursor::proxy::UPSTREAM_URL_HEADER,
+    api::cursor::proxy::{remove_hop_by_hop_headers, UPSTREAM_URL_HEADER},
     cursor::{
         inference::{is_run_inference_path, RunInferenceService},
         services::tab::is_tab_path,
+    },
+    network::{
+        is_loopback_host, NetworkClients, UpstreamProxy, UpstreamProxyAuth, UpstreamProxyScheme,
     },
     store::TabMode,
     Error, Result,
@@ -26,6 +42,18 @@ use super::{
     proxy_release::{self, ProxyRelease},
     settings,
 };
+
+const UPSTREAM_TUNNEL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
+const SLOW_PASSTHROUGH_THRESHOLD_MS: u128 = 10_000;
+
+trait AsyncTunnelStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncTunnelStream for T {}
+
+struct UpstreamTunnel {
+    stream: Box<dyn AsyncTunnelStream>,
+    leading_bytes: Vec<u8>,
+}
 
 #[derive(Default)]
 pub struct ProxyRuntime {
@@ -57,6 +85,7 @@ impl ProxyRuntime {
         ca: LoadedCa,
         requested_port: u16,
         tab_mode: Arc<RwLock<TabMode>>,
+        clients: NetworkClients,
         run_inference: Option<RunInferenceService>,
     ) -> Result<(String, u16)> {
         if let Some(url) = self.url() {
@@ -74,7 +103,9 @@ impl ProxyRuntime {
             .with_rustls_connector(aws_lc_rs::default_provider())
             .with_http_handler(CursorRelay {
                 backend,
+                local_proxy_port: address.port(),
                 tab_mode,
+                clients,
                 run_inference,
             })
             .with_graceful_shutdown(async move {
@@ -135,17 +166,28 @@ async fn bind_proxy_listener(requested_port: u16) -> Result<TcpListener> {
 #[derive(Clone)]
 struct CursorRelay {
     backend: SocketAddr,
+    local_proxy_port: u16,
     tab_mode: Arc<RwLock<TabMode>>,
+    clients: NetworkClients,
     run_inference: Option<RunInferenceService>,
 }
 
-impl HttpHandler for CursorRelay {
-    async fn handle_request(
-        &mut self,
-        _ctx: &HttpContext,
-        mut request: Request<Body>,
-    ) -> RequestOrResponse {
+impl CursorRelay {
+    async fn route_request(&mut self, mut request: Request<Body>) -> RequestOrResponse {
         let original = request.uri().clone();
+        if request.method() == Method::CONNECT {
+            if let Some(authority) = original.authority() {
+                if !is_cursor_host(authority.host()) {
+                    let authority = authority.as_str().to_owned();
+                    return match self.tunnel_connect_via_proxy(request, &authority).await {
+                        Ok(response) => RequestOrResponse::Response(response),
+                        Err(request) => request.into(),
+                    };
+                }
+            }
+            return request.into();
+        }
+
         let host = original.host().unwrap_or_default();
         if is_cursor_host(host) && is_run_inference_path(original.path()) {
             if let Some(service) = &self.run_inference {
@@ -164,8 +206,173 @@ impl HttpHandler for CursorRelay {
             if let Ok(uri) = format!("http://{}{}", self.backend, path).parse::<Uri>() {
                 *request.uri_mut() = uri;
             }
+            return request.into();
+        }
+        if !is_websocket_upgrade(&request)
+            && matches!(original.scheme_str(), Some("http" | "https"))
+            && original.authority().is_some()
+            && (is_cursor_host(host) || !is_loopback_host(host))
+        {
+            return RequestOrResponse::Response(self.forward_passthrough(request).await);
         }
         request.into()
+    }
+
+    async fn tunnel_connect_via_proxy(
+        &self,
+        request: Request<Body>,
+        authority: &str,
+    ) -> std::result::Result<Response<Body>, Request<Body>> {
+        let upstream_proxy = match self
+            .clients
+            .connect_proxy_for(authority, self.local_proxy_port)
+            .await
+        {
+            Ok(Some(proxy)) => proxy,
+            Ok(None) => return Err(request),
+            Err(error) => {
+                tracing::warn!(
+                    %authority,
+                    error = %crate::error::error_detail(&error),
+                    "failed resolving upstream proxy for CONNECT tunnel"
+                );
+                return Ok(bad_gateway("upstream proxy configuration unavailable"));
+            }
+        };
+
+        let tunnel = match open_upstream_tunnel(&upstream_proxy, authority).await {
+            Ok(tunnel) => tunnel,
+            Err(error) => {
+                tracing::warn!(
+                    %authority,
+                    proxy = %upstream_proxy.display_addr(),
+                    error = %error,
+                    "upstream proxy CONNECT tunnel failed"
+                );
+                return Ok(bad_gateway("upstream proxy tunnel failed"));
+            }
+        };
+
+        let authority = authority.to_owned();
+        let on_upgrade = hudsucker::hyper::upgrade::on(request);
+        tokio::spawn(async move {
+            match on_upgrade.await {
+                Ok(upgraded) => {
+                    let mut client = TokioIo::new(upgraded);
+                    let mut upstream = tunnel.stream;
+                    if !tunnel.leading_bytes.is_empty() {
+                        if let Err(error) = client.write_all(&tunnel.leading_bytes).await {
+                            tracing::debug!(
+                                %authority,
+                                %error,
+                                "failed forwarding leading upstream tunnel bytes"
+                            );
+                            return;
+                        }
+                    }
+                    if let Err(error) =
+                        tokio::io::copy_bidirectional(&mut client, &mut upstream).await
+                    {
+                        tracing::debug!(
+                            %authority,
+                            %error,
+                            "upstream proxy tunnel closed with error"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%authority, %error, "CONNECT client upgrade failed");
+                }
+            }
+        });
+        Ok(Response::new(Body::empty()))
+    }
+
+    async fn forward_passthrough(&self, request: Request<Body>) -> Response<Body> {
+        let started = Instant::now();
+        let (parts, body) = request.into_parts();
+        let method = parts.method;
+        let url = parts.uri.to_string();
+        let mut headers = parts.headers;
+        headers.remove(header::HOST);
+        headers.remove("proxy-connection");
+        remove_hop_by_hop_headers(&mut headers);
+
+        let client = match self.clients.passthrough_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                let detail = crate::error::error_detail(&error);
+                tracing::warn!(
+                    %method,
+                    %url,
+                    error = %detail,
+                    "failed building passthrough HTTP client"
+                );
+                return bad_gateway("upstream client unavailable");
+            }
+        };
+
+        let mut builder = client.request(method.clone(), &url).headers(headers);
+        if !body.is_end_stream() && body.size_hint().exact() != Some(0) {
+            let stream = body_data_stream(body)
+                .map(|chunk| chunk.map_err(|error| std::io::Error::other(error.to_string())));
+            builder = builder.body(reqwest::Body::wrap_stream(stream));
+        }
+
+        let upstream = match builder.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let detail = crate::error::error_detail(&Error::from(error));
+                tracing::warn!(
+                    %method,
+                    %url,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    error = %detail,
+                    "Cursor proxy passthrough request failed"
+                );
+                return bad_gateway("upstream passthrough request failed");
+            }
+        };
+
+        let status = upstream.status();
+        let mut response_headers = upstream.headers().clone();
+        remove_hop_by_hop_headers(&mut response_headers);
+        let elapsed_ms = started.elapsed().as_millis();
+        if !status.is_success() || elapsed_ms >= SLOW_PASSTHROUGH_THRESHOLD_MS {
+            tracing::warn!(
+                %method,
+                %url,
+                %status,
+                elapsed_ms,
+                "forwarded Cursor proxy passthrough request"
+            );
+        } else {
+            tracing::debug!(
+                %method,
+                %url,
+                %status,
+                elapsed_ms,
+                "forwarded Cursor proxy passthrough request"
+            );
+        }
+
+        let stream = upstream
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(|error| ProxyError::from(std::io::Error::other(error))));
+        let mut response = Response::new(Body::from_stream(stream));
+        *response.status_mut() = status;
+        *response.headers_mut() = response_headers;
+        response
+    }
+}
+
+impl HttpHandler for CursorRelay {
+    async fn handle_request(
+        &mut self,
+        _ctx: &HttpContext,
+        request: Request<Body>,
+    ) -> RequestOrResponse {
+        self.route_request(request).await
     }
 
     async fn should_intercept_connect(
@@ -185,6 +392,296 @@ impl HttpHandler for CursorRelay {
         hello: hudsucker::rustls::server::ClientHello<'_>,
     ) -> bool {
         hello.server_name().is_some_and(is_cursor_host)
+    }
+}
+
+fn is_websocket_upgrade(request: &Request<Body>) -> bool {
+    request
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn bad_gateway(message: &str) -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(message.to_owned()))
+        .expect("static 502 response always builds")
+}
+
+pub(crate) fn body_data_stream(
+    mut body: Body,
+) -> impl Stream<Item = std::result::Result<Bytes, ProxyError>> + Send + 'static {
+    stream::poll_fn(move |cx| loop {
+        match Pin::new(&mut body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    return Poll::Ready(Some(Ok(data)));
+                }
+            }
+            Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Pending => return Poll::Pending,
+        }
+    })
+}
+
+async fn open_upstream_tunnel(
+    proxy: &UpstreamProxy,
+    authority: &str,
+) -> std::result::Result<UpstreamTunnel, String> {
+    tokio::time::timeout(
+        UPSTREAM_TUNNEL_TIMEOUT,
+        open_upstream_tunnel_inner(proxy, authority),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "timed out after {}s establishing tunnel via {}",
+            UPSTREAM_TUNNEL_TIMEOUT.as_secs(),
+            proxy.display_addr()
+        )
+    })?
+}
+
+async fn open_upstream_tunnel_inner(
+    proxy: &UpstreamProxy,
+    authority: &str,
+) -> std::result::Result<UpstreamTunnel, String> {
+    let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(|error| format!("connect upstream proxy {}: {error}", proxy.display_addr()))?;
+    let _ = tcp.set_nodelay(true);
+    match proxy.scheme {
+        UpstreamProxyScheme::Http => http_connect_handshake(tcp, authority, &proxy.auth).await,
+        UpstreamProxyScheme::Https => {
+            let connector = native_tls::TlsConnector::new()
+                .map_err(|error| format!("initialize TLS connector for HTTPS proxy: {error}"))?;
+            let tls = tokio_native_tls::TlsConnector::from(connector)
+                .connect(&proxy.host, tcp)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "TLS handshake with HTTPS proxy {}: {error}",
+                        proxy.display_addr()
+                    )
+                })?;
+            http_connect_handshake(tls, authority, &proxy.auth).await
+        }
+        UpstreamProxyScheme::Socks5 | UpstreamProxyScheme::Socks5h => {
+            socks5_connect_handshake(tcp, authority, &proxy.auth).await
+        }
+    }
+}
+
+async fn http_connect_handshake<S>(
+    mut stream: S,
+    authority: &str,
+    auth: &UpstreamProxyAuth,
+) -> std::result::Result<UpstreamTunnel, String>
+where
+    S: AsyncTunnelStream + 'static,
+{
+    let (host, port) = split_authority(authority)?;
+    let target = format_authority(&host, port);
+    let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if let UpstreamProxyAuth::Basic(header_value) = auth {
+        request.push_str("Proxy-Authorization: ");
+        request.push_str(header_value);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| format!("write CONNECT request: {error}"))?;
+
+    let mut buffer = Vec::with_capacity(256);
+    let mut chunk = [0_u8; 512];
+    let header_end = loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|error| format!("read CONNECT response: {error}"))?;
+        if read == 0 {
+            return Err("upstream proxy closed connection before CONNECT response".into());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buffer.len() > MAX_CONNECT_RESPONSE_BYTES {
+            return Err("upstream proxy CONNECT response header exceeded limit".into());
+        }
+    };
+
+    let status_line = std::str::from_utf8(&buffer[..header_end])
+        .ok()
+        .and_then(|head| head.lines().next())
+        .unwrap_or_default();
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let status_code = parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_default();
+    if !version.starts_with("HTTP/") || !(200..300).contains(&status_code) {
+        return Err(format!(
+            "upstream proxy rejected CONNECT {target}: {status_line}"
+        ));
+    }
+
+    let leading_bytes = buffer[header_end..].to_vec();
+    Ok(UpstreamTunnel {
+        stream: Box::new(stream),
+        leading_bytes,
+    })
+}
+
+async fn socks5_connect_handshake(
+    mut stream: TcpStream,
+    authority: &str,
+    auth: &UpstreamProxyAuth,
+) -> std::result::Result<UpstreamTunnel, String> {
+    let (host, port) = split_authority(authority)?;
+    let greeting: &[u8] = match auth {
+        UpstreamProxyAuth::UserPass { .. } => &[0x05, 0x02, 0x00, 0x02],
+        _ => &[0x05, 0x01, 0x00],
+    };
+    stream
+        .write_all(greeting)
+        .await
+        .map_err(|error| format!("write SOCKS5 greeting: {error}"))?;
+
+    let mut method_reply = [0_u8; 2];
+    stream
+        .read_exact(&mut method_reply)
+        .await
+        .map_err(|error| format!("read SOCKS5 greeting reply: {error}"))?;
+    if method_reply[0] != 0x05 {
+        return Err(format!("invalid SOCKS5 version {}", method_reply[0]));
+    }
+    match method_reply[1] {
+        0x00 => {}
+        0x02 => {
+            let UpstreamProxyAuth::UserPass { username, password } = auth else {
+                return Err("SOCKS5 proxy requested username/password authentication".into());
+            };
+            let user_bytes = username.as_bytes();
+            let pass_bytes = password.as_bytes();
+            if user_bytes.len() > u8::MAX as usize || pass_bytes.len() > u8::MAX as usize {
+                return Err("SOCKS5 credentials exceed 255 bytes".into());
+            }
+            let mut auth_req = Vec::with_capacity(3 + user_bytes.len() + pass_bytes.len());
+            auth_req.push(0x01);
+            auth_req.push(user_bytes.len() as u8);
+            auth_req.extend_from_slice(user_bytes);
+            auth_req.push(pass_bytes.len() as u8);
+            auth_req.extend_from_slice(pass_bytes);
+            stream
+                .write_all(&auth_req)
+                .await
+                .map_err(|error| format!("write SOCKS5 credentials: {error}"))?;
+            let mut auth_reply = [0_u8; 2];
+            stream
+                .read_exact(&mut auth_reply)
+                .await
+                .map_err(|error| format!("read SOCKS5 auth reply: {error}"))?;
+            if auth_reply[1] != 0x00 {
+                return Err("SOCKS5 proxy rejected credentials".into());
+            }
+        }
+        other => {
+            return Err(format!(
+                "SOCKS5 proxy rejected authentication method (0x{other:02x})"
+            ));
+        }
+    }
+
+    let mut connect_req = Vec::with_capacity(32 + host.len());
+    connect_req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ipv4)) => {
+            connect_req.push(0x01);
+            connect_req.extend_from_slice(&ipv4.octets());
+        }
+        Ok(IpAddr::V6(ipv6)) => {
+            connect_req.push(0x04);
+            connect_req.extend_from_slice(&ipv6.octets());
+        }
+        Err(_) => {
+            let host_bytes = host.as_bytes();
+            if host_bytes.len() > u8::MAX as usize {
+                return Err(format!("SOCKS5 target host exceeds 255 bytes: {host}"));
+            }
+            connect_req.push(0x03);
+            connect_req.push(host_bytes.len() as u8);
+            connect_req.extend_from_slice(host_bytes);
+        }
+    }
+    connect_req.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&connect_req)
+        .await
+        .map_err(|error| format!("write SOCKS5 CONNECT request: {error}"))?;
+
+    let mut reply_head = [0_u8; 4];
+    stream
+        .read_exact(&mut reply_head)
+        .await
+        .map_err(|error| format!("read SOCKS5 CONNECT reply: {error}"))?;
+    if reply_head[0] != 0x05 || reply_head[1] != 0x00 {
+        return Err(format!(
+            "SOCKS5 proxy rejected CONNECT {authority} (rep=0x{:02x})",
+            reply_head[1]
+        ));
+    }
+    let drain_len = match reply_head[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut len = [0_u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|error| format!("read SOCKS5 domain length: {error}"))?;
+            usize::from(len[0]) + 2
+        }
+        atyp => return Err(format!("unknown SOCKS5 address type 0x{atyp:02x}")),
+    };
+    let mut discard = vec![0_u8; drain_len];
+    stream
+        .read_exact(&mut discard)
+        .await
+        .map_err(|error| format!("read SOCKS5 bind address: {error}"))?;
+
+    Ok(UpstreamTunnel {
+        stream: Box::new(stream),
+        leading_bytes: Vec::new(),
+    })
+}
+
+fn split_authority(authority: &str) -> std::result::Result<(String, u16), String> {
+    let uri = format!("https://{authority}/")
+        .parse::<Uri>()
+        .map_err(|error| format!("invalid CONNECT authority {authority}: {error}"))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| format!("missing host in CONNECT authority {authority}"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(443);
+    Ok((host, port))
+}
+
+fn format_authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -233,5 +730,212 @@ mod tests {
                 "{path} must pass through to preserve Cursor local_loop and server config"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cursor_passthrough_forwards_via_configured_upstream_proxy() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = oneshot::channel::<String>();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = seen_tx.send(req);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nraw!",
+                )
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite://{}", dir.path().join("test.db").display());
+        let store = crate::store::Store::connect(&db_url).await.unwrap();
+        store
+            .set_proxy_settings(crate::store::ProxySettingsInput {
+                mode: crate::store::ProxyMode::Custom,
+                address: format!("http://{upstream_addr}"),
+                auth_enabled: false,
+                username: String::new(),
+                password: None,
+            })
+            .await
+            .unwrap();
+        let clients = NetworkClients::new(store);
+        let mut relay = CursorRelay {
+            backend: SocketAddr::from(([127, 0, 0, 1], 1)),
+            local_proxy_port: 53944,
+            tab_mode: Arc::new(RwLock::new(TabMode::Direct)),
+            clients,
+            run_inference: None,
+        };
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://api2.cursor.sh/aiserver.v1.AiService/GetServerConfig")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+
+        let response = match relay.route_request(request).await {
+            RequestOrResponse::Response(response) => response,
+            RequestOrResponse::Request(_) => panic!("expected passthrough response"),
+        };
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip",
+            "transparent passthrough must preserve Content-Encoding without decompressing"
+        );
+        let mut body = Vec::new();
+        let mut stream = body_data_stream(response.into_body());
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(body, b"raw!");
+
+        let seen = seen_rx.await.unwrap();
+        assert!(
+            seen.starts_with("POST http://api2.cursor.sh/aiserver.v1.AiService/GetServerConfig "),
+            "unexpected upstream proxy request: {seen}"
+        );
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_cursor_connect_tunnels_through_http_upstream_proxy() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = oneshot::channel::<String>();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = seen_tx.send(req);
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut payload = [0_u8; 4];
+            socket.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            socket.write_all(b"pong").await.unwrap();
+        });
+
+        let proxy = UpstreamProxy {
+            scheme: UpstreamProxyScheme::Http,
+            host: upstream_addr.ip().to_string(),
+            port: upstream_addr.port(),
+            auth: UpstreamProxyAuth::Basic("Basic dXNlcjpwYXNz".into()),
+        };
+        let mut tunnel = open_upstream_tunnel(&proxy, "metrics.cursor.com:443")
+            .await
+            .unwrap();
+        assert!(tunnel.leading_bytes.is_empty());
+        tunnel.stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0_u8; 4];
+        tunnel.stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        let seen = seen_rx.await.unwrap();
+        assert!(seen.starts_with("CONNECT metrics.cursor.com:443 HTTP/1.1\r\n"));
+        assert!(seen.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_handshake_defaults_port_and_rejects_non_http_replies() {
+        assert_eq!(format_authority("example.com", 443), "example.com:443");
+        assert_eq!(format_authority("::1", 443), "[::1]:443");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 512];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
+            socket.write_all(b"GARBAGE 200 OK\r\n\r\n").await.unwrap();
+        });
+        let proxy = UpstreamProxy {
+            scheme: UpstreamProxyScheme::Http,
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            auth: UpstreamProxyAuth::None,
+        };
+        let err = open_upstream_tunnel(&proxy, "example.com")
+            .await
+            .err()
+            .expect("non-HTTP status line must be rejected");
+        assert!(err.contains("rejected CONNECT example.com:443"), "{err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_cursor_connect_tunnels_through_socks5_upstream_proxy() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = upstream_listener.accept().await.unwrap();
+            let mut greeting = [0_u8; 4];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x02, 0x00, 0x02]);
+            socket.write_all(&[0x05, 0x02]).await.unwrap();
+
+            let mut auth_head = [0_u8; 2];
+            socket.read_exact(&mut auth_head).await.unwrap();
+            assert_eq!(auth_head[0], 0x01);
+            let mut user = vec![0_u8; usize::from(auth_head[1])];
+            socket.read_exact(&mut user).await.unwrap();
+            let mut plen = [0_u8; 1];
+            socket.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0_u8; usize::from(plen[0])];
+            socket.read_exact(&mut pass).await.unwrap();
+            assert_eq!(user, b"alice");
+            assert_eq!(pass, b"secret");
+            socket.write_all(&[0x01, 0x00]).await.unwrap();
+
+            let mut req_head = [0_u8; 5];
+            socket.read_exact(&mut req_head).await.unwrap();
+            assert_eq!(&req_head[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut domain = vec![0_u8; usize::from(req_head[4])];
+            socket.read_exact(&mut domain).await.unwrap();
+            assert_eq!(domain, b"metrics.cursor.com");
+            let mut port = [0_u8; 2];
+            socket.read_exact(&mut port).await.unwrap();
+            assert_eq!(u16::from_be_bytes(port), 443);
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1f, 0x90])
+                .await
+                .unwrap();
+
+            let mut payload = [0_u8; 5];
+            socket.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"hello");
+            socket.write_all(b"world").await.unwrap();
+        });
+
+        let proxy = UpstreamProxy {
+            scheme: UpstreamProxyScheme::Socks5h,
+            host: upstream_addr.ip().to_string(),
+            port: upstream_addr.port(),
+            auth: UpstreamProxyAuth::UserPass {
+                username: "alice".into(),
+                password: "secret".into(),
+            },
+        };
+        let mut tunnel = open_upstream_tunnel(&proxy, "metrics.cursor.com:443")
+            .await
+            .unwrap();
+        tunnel.stream.write_all(b"hello").await.unwrap();
+        let mut reply = [0_u8; 5];
+        tunnel.stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"world");
+        upstream_task.await.unwrap();
     }
 }

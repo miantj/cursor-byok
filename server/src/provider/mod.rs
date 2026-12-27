@@ -506,11 +506,17 @@ mod tests {
             ProviderErrorKind::InputTokenLimit
         );
         assert_eq!(
-            classify_provider_error(Some(reqwest::StatusCode::UNAUTHORIZED), &serde_json::Value::Null),
+            classify_provider_error(
+                Some(reqwest::StatusCode::UNAUTHORIZED),
+                &serde_json::Value::Null
+            ),
             ProviderErrorKind::Authentication
         );
         assert_eq!(
-            classify_provider_error(Some(reqwest::StatusCode::FORBIDDEN), &serde_json::Value::Null),
+            classify_provider_error(
+                Some(reqwest::StatusCode::FORBIDDEN),
+                &serde_json::Value::Null
+            ),
             ProviderErrorKind::Permission
         );
         assert_eq!(
@@ -542,7 +548,36 @@ mod tests {
             .unwrap();
         assert_eq!(body["prompt_cache_key"], "explicit-key");
 
+        let mut a1 = serde_json::json!({});
+        let mut a2 = serde_json::json!({});
+        let mut b = serde_json::json!({});
+        apply_openai_prompt_cache_key(
+            &mut a1,
+            "gpt-5.4",
+            None,
+            "03f672bc-2075-4919-a081-e90f0a0c471e",
+        )
+        .unwrap();
+        apply_openai_prompt_cache_key(
+            &mut a2,
+            "gpt-5.4",
+            None,
+            "03f672bc-2075-4919-a081-e90f0a0c471e",
+        )
+        .unwrap();
+        apply_openai_prompt_cache_key(
+            &mut b,
+            "gpt-5.4",
+            None,
+            "d2911ef9-5399-4119-97a5-a29f4be0e9be",
+        )
+        .unwrap();
+        assert_eq!(a1["prompt_cache_key"], a2["prompt_cache_key"]);
+        assert_ne!(a1["prompt_cache_key"], b["prompt_cache_key"]);
+
         apply_openai_prompt_cache_key(&mut body, "gpt-6.3-astra", None, "").unwrap();
+        assert_eq!(body["prompt_cache_key"], "cursor-byok");
+        apply_openai_prompt_cache_key(&mut body, "gpt-6.3-astra", None, "   ").unwrap();
         assert_eq!(body["prompt_cache_key"], "cursor-byok");
 
         let long_id = "x".repeat(120);
