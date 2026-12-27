@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use prost::Message as _;
 use serde_json::Value as JsonValue;
 
 use crate::{
@@ -15,12 +16,14 @@ use crate::{
 
 use super::codec::{
     inference_content_part::Part as WirePart, inference_core_message::Content as WireContent,
-    inference_stream_response::Response as WireResponse, InferenceAgentTool, InferenceCoreMessage,
+    inference_stream_response::Response as WireResponse, proto_struct_to_json, proto_value_to_json,
+    CursorCustomErrorDetails, CursorErrorDetails, InferenceAgentTool, InferenceCoreMessage,
     InferenceExtendedUsageInfo, InferenceInvocationIdInfo, InferenceMessageRole,
     InferenceStreamError, InferenceStreamErrorType, InferenceStreamRequest,
     InferenceStreamResponse, InferenceTextStreamPart, InferenceThinkingStreamPart,
-    InferenceToolCallStreamPart, InferenceUsageInfo, RunInferenceInvocationError,
-    proto_struct_to_json, proto_value_to_json,
+    InferenceToolCallStreamPart, InferenceUsageInfo, RunInferenceErrorDetail,
+    RunInferenceInvocationError, CURSOR_ERROR_CUSTOM_MESSAGE, CURSOR_ERROR_DETAILS_TYPE_NAME,
+    INVOCATION_PURPOSE_CONTEXT_SUMMARIZATION,
 };
 
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: i32 = 200_000;
@@ -32,11 +35,14 @@ pub fn resolved_context_window_tokens(configured: Option<u64>) -> i32 {
         .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn to_model_invocation(
     run_id: &str,
     conversation_id: &str,
     invocation_id: &str,
     provider_call_index: u64,
+    purpose: i32,
+    prompt_cache_key: Option<&str>,
     model: &ModelConfig,
     request: &InferenceStreamRequest,
 ) -> ModelInvocation {
@@ -124,7 +130,11 @@ pub fn to_model_invocation(
         run_id: run_id.to_owned(),
         conversation_id: conversation_id.to_owned(),
         provider_call_index,
-        compaction: false,
+        compaction: purpose == INVOCATION_PURPOSE_CONTEXT_SUMMARIZATION,
+        prompt_cache_key: prompt_cache_key
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
         request: ModelRequest {
             prompt: PromptSpec {
                 instructions: instructions.join("\n\n"),
@@ -258,91 +268,158 @@ impl ResponseTranslator {
         out
     }
 
+    /// Translates a provider failure into the in-stream `InferenceStreamError` and an
+    /// optional `RunInferenceInvocationError` for `InvocationEnd`.
+    ///
+    /// Cursor's `createFullStream` stores `protoStreamErrorToError(InferenceStreamError)` into
+    /// `streamError`, then overwrites `streamError` if `InvocationEnd.error` throws a
+    /// `ConnectError`. Leaving `InvocationEnd.error = None` for token-limit errors preserves
+    /// `InputTokenLimitError` / `OutputTokensLimitExceededError` so blocking summarization and
+    /// output-token recovery run. Non-retryable provider errors attach `aiserver.v1.ErrorDetails`
+    /// (`CUSTOM_MESSAGE`, `is_retryable: false`) so Cursor stops retrying immediately and never
+    /// misroutes BYOK key failures to its Cursor login modal (`Code.Unauthenticated`).
     pub fn classify_error(
         error: &crate::Error,
-    ) -> (InferenceStreamResponse, RunInferenceInvocationError) {
+    ) -> (InferenceStreamResponse, Option<RunInferenceInvocationError>) {
         use crate::error::ProviderErrorKind;
 
         let message = error.to_string();
-        let (code, error_type, is_input_token_limit_error, is_output_token_limit_error, connect_code) =
+        let (code, error_type, is_input_token_limit_error, is_output_token_limit_error, invocation_error) =
             match error.provider_error_kind() {
                 ProviderErrorKind::RateLimit => (
                     "rate_limit",
                     InferenceStreamErrorType::RateLimit,
                     false,
                     false,
-                    8, // Connect Code.ResourceExhausted
+                    Some(RunInferenceInvocationError {
+                        code: 8, // Connect Code.ResourceExhausted
+                        message: message.clone(),
+                        details: Vec::new(),
+                    }),
                 ),
                 ProviderErrorKind::Overloaded => (
                     "overloaded",
                     InferenceStreamErrorType::Overloaded,
                     false,
                     false,
-                    14, // Connect Code.Unavailable
+                    Some(RunInferenceInvocationError {
+                        code: 14, // Connect Code.Unavailable
+                        message: message.clone(),
+                        details: Vec::new(),
+                    }),
                 ),
                 ProviderErrorKind::Transient => (
                     "unavailable",
                     InferenceStreamErrorType::Unknown,
                     false,
                     false,
-                    14, // Connect Code.Unavailable
+                    Some(RunInferenceInvocationError {
+                        code: 14, // Connect Code.Unavailable
+                        message: message.clone(),
+                        details: Vec::new(),
+                    }),
                 ),
                 ProviderErrorKind::InputTokenLimit => (
                     "input_token_limit",
                     InferenceStreamErrorType::InputTokenLimit,
                     true,
                     false,
-                    3, // Connect Code.InvalidArgument
+                    None,
                 ),
                 ProviderErrorKind::OutputTokenLimit => (
                     "output_token_limit",
                     InferenceStreamErrorType::OutputTokenLimit,
                     false,
                     true,
-                    3, // Connect Code.InvalidArgument
+                    None,
                 ),
                 ProviderErrorKind::Authentication => (
                     "authentication",
                     InferenceStreamErrorType::Authentication,
                     false,
                     false,
-                    16, // Connect Code.Unauthenticated
+                    Some(RunInferenceInvocationError {
+                        // Do not use Code.Unauthenticated (16), which triggers Cursor's own login modal.
+                        code: 7, // Connect Code.PermissionDenied
+                        message: message.clone(),
+                        details: vec![non_retryable_error_detail(
+                            "Provider authentication failed",
+                            &message,
+                        )],
+                    }),
                 ),
                 ProviderErrorKind::Permission => (
                     "permission",
                     InferenceStreamErrorType::Permission,
                     false,
                     false,
-                    7, // Connect Code.PermissionDenied
+                    Some(RunInferenceInvocationError {
+                        code: 7, // Connect Code.PermissionDenied
+                        message: message.clone(),
+                        details: vec![non_retryable_error_detail(
+                            "Provider permission denied",
+                            &message,
+                        )],
+                    }),
                 ),
                 ProviderErrorKind::ContentFilter => (
                     "content_filter",
                     InferenceStreamErrorType::ContentFilter,
                     false,
                     false,
-                    3, // Connect Code.InvalidArgument
+                    Some(RunInferenceInvocationError {
+                        code: 3, // Connect Code.InvalidArgument
+                        message: message.clone(),
+                        details: vec![non_retryable_error_detail(
+                            "Content filtered by provider",
+                            &message,
+                        )],
+                    }),
                 ),
                 ProviderErrorKind::Unknown => (
                     "provider_error",
                     InferenceStreamErrorType::Unknown,
                     false,
                     false,
-                    13, // Connect Code.Internal
+                    Some(RunInferenceInvocationError {
+                        code: 13, // Connect Code.Internal
+                        message: message.clone(),
+                        details: if error.is_retryable() {
+                            Vec::new()
+                        } else {
+                            vec![non_retryable_error_detail(
+                                "Provider request failed",
+                                &message,
+                            )]
+                        },
+                    }),
                 ),
             };
         (
             wrap(WireResponse::Error(InferenceStreamError {
-                message: message.clone(),
+                message,
                 code: code.into(),
                 is_input_token_limit_error,
                 is_output_token_limit_error,
                 error_type: error_type as i32,
             })),
-            RunInferenceInvocationError {
-                code: connect_code,
-                message,
-            },
+            invocation_error,
         )
+    }
+}
+
+fn non_retryable_error_detail(title: &str, detail: &str) -> RunInferenceErrorDetail {
+    let payload = CursorErrorDetails {
+        error: CURSOR_ERROR_CUSTOM_MESSAGE,
+        details: Some(CursorCustomErrorDetails {
+            title: title.into(),
+            detail: detail.into(),
+            is_retryable: Some(false),
+        }),
+    };
+    RunInferenceErrorDetail {
+        r#type: CURSOR_ERROR_DETAILS_TYPE_NAME.into(),
+        value: payload.encode_to_vec(),
     }
 }
 
@@ -616,7 +693,18 @@ mod tests {
             conversation_id: Some("conv-1".into()),
         };
 
-        let invocation = to_model_invocation("run-1", "conv-1", "inv-1", 0, &model, &req);
+        let invocation = to_model_invocation(
+            "run-1",
+            "conv-1",
+            "inv-1",
+            0,
+            0,
+            Some("cache-key-1"),
+            &model,
+            &req,
+        );
+        assert_eq!(invocation.prompt_cache_key.as_deref(), Some("cache-key-1"));
+        assert!(!invocation.compaction);
         assert_eq!(invocation.request.prompt.instructions, "be concise");
         assert_eq!(invocation.request.prompt.tools.len(), 1);
         assert_eq!(invocation.request.history.len(), 2);
@@ -706,57 +794,128 @@ mod tests {
     fn classifies_provider_errors_into_typed_stream_and_connect_errors() {
         use crate::error::ProviderErrorKind;
 
-        for (kind, expected_stream_type, expected_connect_code, expected_input_limit) in [
+        for (
+            kind,
+            expected_stream_type,
+            expected_connect_code,
+            expected_input_limit,
+            expected_output_limit,
+            expect_terminal_detail,
+        ) in [
             (
                 ProviderErrorKind::RateLimit,
                 InferenceStreamErrorType::RateLimit,
-                8,
+                Some(8),
+                false,
+                false,
                 false,
             ),
             (
                 ProviderErrorKind::Overloaded,
                 InferenceStreamErrorType::Overloaded,
-                14,
+                Some(14),
+                false,
+                false,
                 false,
             ),
             (
                 ProviderErrorKind::Transient,
                 InferenceStreamErrorType::Unknown,
-                14,
+                Some(14),
+                false,
+                false,
                 false,
             ),
             (
                 ProviderErrorKind::InputTokenLimit,
                 InferenceStreamErrorType::InputTokenLimit,
-                3,
+                None,
                 true,
+                false,
+                false,
+            ),
+            (
+                ProviderErrorKind::OutputTokenLimit,
+                InferenceStreamErrorType::OutputTokenLimit,
+                None,
+                false,
+                true,
+                false,
             ),
             (
                 ProviderErrorKind::Authentication,
                 InferenceStreamErrorType::Authentication,
-                16,
+                Some(7),
                 false,
+                false,
+                true,
+            ),
+            (
+                ProviderErrorKind::Permission,
+                InferenceStreamErrorType::Permission,
+                Some(7),
+                false,
+                false,
+                true,
+            ),
+            (
+                ProviderErrorKind::ContentFilter,
+                InferenceStreamErrorType::ContentFilter,
+                Some(3),
+                false,
+                false,
+                true,
             ),
             (
                 ProviderErrorKind::Unknown,
                 InferenceStreamErrorType::Unknown,
-                13,
+                Some(13),
                 false,
+                false,
+                true,
             ),
         ] {
             let error = crate::Error::ProviderResponse {
                 message: "boom".into(),
                 kind,
-                retryable: false,
+                retryable: matches!(
+                    kind,
+                    ProviderErrorKind::RateLimit
+                        | ProviderErrorKind::Overloaded
+                        | ProviderErrorKind::Transient
+                ),
                 retry_after: None,
             };
             let (stream_resp, inv_err) = ResponseTranslator::classify_error(&error);
-            assert_eq!(inv_err.code, expected_connect_code, "{kind:?}");
+            assert_eq!(
+                inv_err.as_ref().map(|err| err.code),
+                expected_connect_code,
+                "{kind:?}"
+            );
+            if expect_terminal_detail {
+                let details = &inv_err.as_ref().unwrap().details;
+                assert_eq!(details.len(), 1, "{kind:?}");
+                assert_eq!(details[0].r#type, CURSOR_ERROR_DETAILS_TYPE_NAME);
+                let decoded = CursorErrorDetails::decode(details[0].value.as_slice()).unwrap();
+                assert_eq!(decoded.error, CURSOR_ERROR_CUSTOM_MESSAGE);
+                let custom = decoded.details.expect("custom error details");
+                assert_eq!(custom.is_retryable, Some(false));
+                assert!(!custom.title.is_empty());
+            } else if let Some(inv_err) = inv_err {
+                assert!(inv_err.details.is_empty(), "{kind:?}");
+            }
             let Some(WireResponse::Error(err)) = stream_resp.response else {
                 panic!("expected InferenceStreamError");
             };
             assert_eq!(err.error_type, expected_stream_type as i32, "{kind:?}");
-            assert_eq!(err.is_input_token_limit_error, expected_input_limit, "{kind:?}");
+            assert_eq!(
+                err.is_input_token_limit_error, expected_input_limit,
+                "{kind:?}"
+            );
+            assert_eq!(
+                err.is_output_token_limit_error, expected_output_limit,
+                "{kind:?}"
+            );
         }
         assert_eq!(
             resolved_context_window_tokens(None),

@@ -126,6 +126,7 @@ fn build_invocation(
         conversation_id: call_id,
         provider_call_index: 0,
         compaction: false,
+        prompt_cache_key: None,
         request: ModelRequest {
             prompt: PromptSpec {
                 instructions: settings.effective_prompt().to_owned(),

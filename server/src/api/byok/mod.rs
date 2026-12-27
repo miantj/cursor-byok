@@ -181,6 +181,7 @@ async fn generate(
         conversation_id: id.clone(),
         provider_call_index: 0,
         compaction: false,
+        prompt_cache_key: None,
         request,
     };
     let cancellation = CancellationToken::new();

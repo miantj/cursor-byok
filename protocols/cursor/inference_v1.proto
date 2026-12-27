@@ -225,6 +225,12 @@ message RunInferenceInvocationEnd {
 message RunInferenceInvocationError {
   int32 code = 1;
   string message = 2;
+  repeated RunInferenceErrorDetail details = 3;
+}
+
+message RunInferenceErrorDetail {
+  string type = 1;
+  bytes value = 2;
 }
 
 message RunInferenceSubagentModelsResolved {

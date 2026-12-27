@@ -26,6 +26,8 @@ pub struct ModelInvocation {
     pub provider_call_index: u64,
     #[serde(default)]
     pub compaction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
     pub request: ModelRequest,
 }
 

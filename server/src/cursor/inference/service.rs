@@ -282,14 +282,27 @@ impl RunInferenceService {
             )
             .await;
         trace.request(encode_raw_connect_frame(0, payload));
-        tracing::info!(
-            request_id = trace.request_id(),
-            client_request_id = request_id,
-            conversation_id = %run_request.conversation_id,
-            model_id = %model.model_id,
-            model_hash = %model.model_hash,
-            "routing Cursor RunInference (http1_sse) to BYOK provider"
-        );
+        if run_request.prewarm {
+            tracing::debug!(
+                request_id = trace.request_id(),
+                client_request_id = request_id,
+                conversation_id = %run_request.conversation_id,
+                model_id = %model.model_id,
+                model_hash = %model.model_hash,
+                prewarm = true,
+                "prewarming Cursor RunInference (http1_sse) BYOK stream"
+            );
+        } else {
+            tracing::info!(
+                request_id = trace.request_id(),
+                client_request_id = request_id,
+                conversation_id = %run_request.conversation_id,
+                model_id = %model.model_id,
+                model_hash = %model.model_hash,
+                prewarm = false,
+                "routing Cursor RunInference (http1_sse) to BYOK provider"
+            );
+        }
         let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
         let (byte_tx, byte_rx) =
             mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
@@ -451,13 +464,25 @@ impl RunInferenceService {
                 if !decoder.is_empty() {
                     trace.request(decoder.buffered_bytes());
                 }
-                tracing::info!(
-                    request_id = trace.request_id(),
-                    conversation_id = %run_request.conversation_id,
-                    model_id = %model.model_id,
-                    model_hash = %model.model_hash,
-                    "routing Cursor RunInference (local_loop) to BYOK provider"
-                );
+                if run_request.prewarm {
+                    tracing::debug!(
+                        request_id = trace.request_id(),
+                        conversation_id = %run_request.conversation_id,
+                        model_id = %model.model_id,
+                        model_hash = %model.model_hash,
+                        prewarm = true,
+                        "prewarming Cursor RunInference (local_loop) BYOK stream"
+                    );
+                } else {
+                    tracing::info!(
+                        request_id = trace.request_id(),
+                        conversation_id = %run_request.conversation_id,
+                        model_id = %model.model_id,
+                        model_hash = %model.model_hash,
+                        prewarm = false,
+                        "routing Cursor RunInference (local_loop) to BYOK provider"
+                    );
+                }
                 self.handle_byok_run(
                     model,
                     run_request,
@@ -551,7 +576,7 @@ impl RunInferenceService {
         let retry_base_delay = self.retry_base_delay;
         let sessions = sse_cleanup.as_ref().map(|_| self.sse_sessions.clone());
         tokio::spawn(async move {
-            let (end, last_invocation_error) = run_byok_session(
+            let (end, last_invocation_error, unused_prewarm) = run_byok_session(
                 provider,
                 model,
                 run_request,
@@ -567,6 +592,7 @@ impl RunInferenceService {
                 &trace,
                 end,
                 last_invocation_error,
+                unused_prewarm,
                 writer.await.unwrap_or(false),
             );
             if let (Some(sessions), Some((key, session_in_tx))) = (sessions, sse_cleanup) {
@@ -872,11 +898,13 @@ fn finish_local_trace(
     trace: &CursorTraceRecorder,
     end: SessionEnd,
     last_invocation_error: Option<String>,
+    unused_prewarm: bool,
     terminal_sent: bool,
 ) {
     match end {
         SessionEnd::ProtocolError(error) => trace.finish("error", Some(error.to_string())),
         _ if last_invocation_error.is_some() => trace.finish("error", last_invocation_error),
+        _ if unused_prewarm => trace.finish("cancelled", None),
         SessionEnd::FinishRun { aborted: true, .. } | SessionEnd::ResponseClosed => {
             trace.finish("cancelled", None)
         }
@@ -929,7 +957,7 @@ async fn run_byok_session(
     tx: mpsc::Sender<ServerOutput>,
     trace: Option<CursorTraceRecorder>,
     retry_base_delay: Duration,
-) -> (SessionEnd, Option<String>) {
+) -> (SessionEnd, Option<String>, bool) {
     let last_client_seq = Arc::new(AtomicU64::new(initial_client_seq));
     let last_invocation_error: LastInvocationError = Arc::new(Mutex::new(None));
     let run_id = trace
@@ -937,6 +965,8 @@ async fn run_byok_session(
         .map(|trace| trace.request_id().to_owned())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let conversation_id = run_request.conversation_id.clone();
+    let is_prewarm = run_request.prewarm;
+    let prompt_cache_key = run_request.prompt_cache_key.clone();
 
     let resolved_model =
         run_request
@@ -951,7 +981,7 @@ async fn run_byok_session(
 
     let ready = RunInferenceRunReady {
         resolved_model: Some(resolved_model),
-        supports_self_summary: false,
+        supports_self_summary: true,
         routed_model_display_name: Some(model.display_name.clone()),
         prompt_model_metadata: Some(RunInferencePromptModelMetadata {
             vendor: model.model_type.as_str().into(),
@@ -965,7 +995,7 @@ async fn run_byok_session(
             ..super::metadata::local_loop_defaults()
         }),
         accepts_client_heartbeat: true,
-        accepts_agent_events: false,
+        accepts_agent_events: true,
         kv_blob_telemetry_enabled: false,
         agent_run_request_log_requested: false,
         accepts_aborted_finish: true,
@@ -984,7 +1014,7 @@ async fn run_byok_session(
         .await
         .is_err()
     {
-        return (SessionEnd::ResponseClosed, None);
+        return (SessionEnd::ResponseClosed, None, is_prewarm);
     }
 
     let active_invocations: ActiveInvocations = Arc::new(Mutex::new(HashMap::new()));
@@ -1008,6 +1038,8 @@ async fn run_byok_session(
                     &model,
                     &run_id,
                     &conversation_id,
+                    is_prewarm,
+                    prompt_cache_key.as_deref(),
                     &mut call_index,
                     &mut invocation_counts,
                     &active_invocations,
@@ -1052,6 +1084,7 @@ async fn run_byok_session(
     };
 
     cancel_all(&active_invocations);
+    let unused_prewarm = is_prewarm && call_index == 0;
     let error = match &end {
         SessionEnd::ResponseClosed => {
             return (
@@ -1060,6 +1093,7 @@ async fn run_byok_session(
                     .lock()
                     .expect("last invocation error lock poisoned")
                     .clone(),
+                unused_prewarm,
             );
         }
         SessionEnd::ProtocolError(error) => {
@@ -1084,7 +1118,7 @@ async fn run_byok_session(
         .lock()
         .expect("last invocation error lock poisoned")
         .clone();
-    (end, recorded_error)
+    (end, recorded_error, unused_prewarm)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1095,6 +1129,8 @@ async fn handle_client_frame(
     model: &ModelConfig,
     run_id: &str,
     conversation_id: &str,
+    is_prewarm: bool,
+    prompt_cache_key: Option<&str>,
     call_index: &mut u64,
     invocation_counts: &mut HashMap<String, u32>,
     active_invocations: &ActiveInvocations,
@@ -1135,6 +1171,16 @@ async fn handle_client_frame(
             }
             let current_index = *call_index;
             *call_index += 1;
+            if is_prewarm && current_index == 0 {
+                tracing::info!(
+                    request_id = run_id,
+                    conversation_id = %conversation_id,
+                    model_id = %model.model_id,
+                    model_hash = %model.model_hash,
+                    prewarm = true,
+                    "routing Cursor RunInference (local_loop) to BYOK provider"
+                );
+            }
             let provider = provider.clone();
             let model = model.clone();
             let tx = tx.clone();
@@ -1142,6 +1188,7 @@ async fn handle_client_frame(
             let last_error = last_invocation_error.clone();
             let run_id = run_id.to_owned();
             let conversation_id = conversation_id.to_owned();
+            let prompt_cache_key = prompt_cache_key.map(str::to_owned);
             tokio::spawn(async move {
                 execute_invocation(
                     provider,
@@ -1149,6 +1196,7 @@ async fn handle_client_frame(
                     run_id,
                     conversation_id,
                     base_call_id,
+                    prompt_cache_key,
                     invoke,
                     current_index,
                     cancel,
@@ -1197,6 +1245,7 @@ async fn execute_invocation(
     run_id: String,
     conversation_id: String,
     base_call_id: String,
+    prompt_cache_key: Option<String>,
     invoke: RunInferenceInvokeModel,
     provider_call_index: u64,
     cancel: Arc<CancellationToken>,
@@ -1206,6 +1255,7 @@ async fn execute_invocation(
     retry_base_delay: Duration,
 ) {
     let invocation_id = invoke.invocation_id;
+    let purpose = invoke.purpose;
     let Some(request) = invoke.request else {
         remove_active_if_current(&active_invocations, &invocation_id, &cancel);
         let message = "delta/compressed RunInference invocations are disabled".to_owned();
@@ -1216,7 +1266,11 @@ async fn execute_invocation(
             .send(ServerOutput::message(ServerMsg::InvocationEnd(
                 RunInferenceInvocationEnd {
                     invocation_id,
-                    error: Some(RunInferenceInvocationError { code: 3, message }),
+                    error: Some(RunInferenceInvocationError {
+                        code: 3,
+                        message,
+                        details: Vec::new(),
+                    }),
                 },
             )))
             .await;
@@ -1253,6 +1307,8 @@ async fn execute_invocation(
             &conversation_id,
             &call_id,
             provider_call_index,
+            purpose,
+            prompt_cache_key.as_deref(),
             &model,
             &request,
         );
@@ -1267,6 +1323,7 @@ async fn execute_invocation(
                     error_out = Some(RunInferenceInvocationError {
                         code: 1, // Connect Code.Canceled
                         message: "Invocation canceled".into(),
+                        details: Vec::new(),
                     });
                     break 'retry;
                 },
@@ -1277,6 +1334,7 @@ async fn execute_invocation(
                             error_out = Some(RunInferenceInvocationError {
                                 code: 1, // Connect Code.Canceled
                                 message: "Invocation canceled".into(),
+                                details: Vec::new(),
                             });
                         } else {
                             *last_invocation_error
@@ -1338,6 +1396,7 @@ async fn execute_invocation(
                                 error_out = Some(RunInferenceInvocationError {
                                     code: 1, // Connect Code.Canceled
                                     message: "Invocation canceled".into(),
+                                    details: Vec::new(),
                                 });
                                 break 'retry;
                             }
@@ -1352,20 +1411,20 @@ async fn execute_invocation(
                     }
                     let (stream_error, invocation_error) =
                         ResponseTranslator::classify_error(&error);
+                    let error_message = error.to_string();
                     tracing::error!(
                         run_id = %run_id,
                         conversation_id = %conversation_id,
                         invocation_id = %invocation_id,
                         attempts = attempt + 1,
                         output_sent,
-                        connect_code = invocation_error.code,
+                        connect_code = invocation_error.as_ref().map(|err| err.code),
                         %error,
                         "RunInference invocation failed"
                     );
                     *last_invocation_error
                         .lock()
-                        .expect("last invocation error lock poisoned") =
-                        Some(invocation_error.message.clone());
+                        .expect("last invocation error lock poisoned") = Some(error_message);
                     let _ = tx
                         .send(ServerOutput::message(ServerMsg::InvocationResponse(
                             RunInferenceInvocationResponse {
@@ -1374,7 +1433,7 @@ async fn execute_invocation(
                             },
                         )))
                         .await;
-                    error_out = Some(invocation_error);
+                    error_out = invocation_error;
                     break 'retry;
                 }
             }
@@ -2107,6 +2166,8 @@ mod tests {
                 last_seq = msg.seq;
                 match msg.message {
                     Some(ServerMsg::RunReady(ready)) => {
+                        assert!(ready.supports_self_summary);
+                        assert!(ready.accepts_agent_events);
                         assert!(!ready.accepts_delta_invocations);
                         assert!(!ready.accepts_delta_base_seeds);
                         assert!(ready.accepts_client_heartbeat);
@@ -2715,5 +2776,154 @@ mod tests {
             limit,
             Some(crate::cursor::inference::translate::DEFAULT_CONTEXT_WINDOW_TOKENS)
         );
+    }
+
+    #[tokio::test]
+    async fn token_limit_error_omits_invocation_end_error_so_client_preserves_input_limit() {
+        struct InputLimitProvider;
+        impl Provider for InputLimitProvider {
+            fn stream(&self, _: ModelInvocation, _: CancellationToken) -> ProviderStream {
+                Box::pin(stream::iter(vec![Err(crate::Error::ProviderResponse {
+                    message: "context_length_exceeded".into(),
+                    kind: crate::error::ProviderErrorKind::InputTokenLimit,
+                    retryable: false,
+                    retry_after: None,
+                })]))
+            }
+        }
+
+        let (_dir, service, start) = test_service(Arc::new(InputLimitProvider)).await;
+        let request_id = "77777777-7777-4777-8777-777777777777";
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx
+            .send(Ok(encode_connect_frame(&start).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+            .await
+            .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut saw_input_limit_stream_err = false;
+        let mut saw_end = false;
+        while !saw_end {
+            decoder.push(&next_output(&mut output).await);
+            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                assert_eq!(flags, 0);
+                let msg = RunInferenceServerMessage::decode(payload).unwrap();
+                match msg.message {
+                    Some(ServerMsg::InvocationResponse(resp)) => {
+                        if let Some(
+                            crate::cursor::inference::codec::inference_stream_response::Response::Error(
+                                err,
+                            ),
+                        ) = resp.response.and_then(|r| r.response)
+                        {
+                            assert!(err.is_input_token_limit_error);
+                            assert_eq!(
+                                err.error_type,
+                                crate::cursor::inference::codec::InferenceStreamErrorType::InputTokenLimit
+                                    as i32
+                            );
+                            saw_input_limit_stream_err = true;
+                        }
+                    }
+                    Some(ServerMsg::InvocationEnd(end)) => {
+                        assert!(
+                            end.error.is_none(),
+                            "InvocationEnd.error would overwrite InputTokenLimitError in Cursor"
+                        );
+                        saw_end = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(output, None).await;
+        assert!(saw_input_limit_stream_err);
+        let trace = wait_for_trace(&service.store, request_id).await;
+        assert_eq!(trace.status, "error");
+        assert!(trace
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("context_length_exceeded")));
+    }
+
+    #[tokio::test]
+    async fn unused_prewarm_trace_finishes_as_cancelled_while_adopted_prewarm_completes() {
+        let (_dir, service, mut start) = test_service(Arc::new(MockProvider)).await;
+        if let Some(ClientMsg::RunRequest(req)) = &mut start.message {
+            req.prewarm = true;
+        }
+
+        // Unused prewarm (0 invocations) -> trace recorded as "cancelled".
+        let unused_id = "88888888-8888-4888-8888-888888888888";
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(4);
+        in_tx
+            .send(Ok(encode_connect_frame(&start).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(unused_id));
+        let response = service.handle(request).await;
+        let output = body_data_stream(response.into_body());
+        assert_final_frame(output, None).await;
+        let unused_trace = wait_for_trace(&service.store, unused_id).await;
+        assert_eq!(unused_trace.status, "cancelled");
+        assert!(unused_trace.error_message.is_none());
+
+        // Adopted prewarm (1 invocation) -> trace recorded as "completed".
+        let adopted_id = "99999999-9999-4999-8999-999999999999";
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx
+            .send(Ok(encode_connect_frame(&start).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+            .await
+            .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(adopted_id));
+        let response = service.handle(request).await;
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut saw_end = false;
+        while !saw_end {
+            decoder.push(&next_output(&mut output).await);
+            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                assert_eq!(flags, 0);
+                let msg = RunInferenceServerMessage::decode(payload).unwrap();
+                if matches!(msg.message, Some(ServerMsg::InvocationEnd(_))) {
+                    saw_end = true;
+                }
+            }
+        }
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(output, None).await;
+        let adopted_trace = wait_for_trace(&service.store, adopted_id).await;
+        assert_eq!(adopted_trace.status, "completed");
+        assert!(adopted_trace.error_message.is_none());
     }
 }

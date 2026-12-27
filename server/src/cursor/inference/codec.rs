@@ -16,6 +16,9 @@ pub use crate::cursor::protocol::connect::{
 };
 
 pub const RUN_INFERENCE_PATH: &str = "/aiserver.v1.InferenceService/RunInference";
+pub const INVOCATION_PURPOSE_CONTEXT_SUMMARIZATION: i32 = 1;
+pub const CURSOR_ERROR_DETAILS_TYPE_NAME: &str = "aiserver.v1.ErrorDetails";
+pub const CURSOR_ERROR_CUSTOM_MESSAGE: i32 = 29;
 const COMPRESSED_FLAG: u8 = 0x01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
@@ -124,6 +127,8 @@ pub struct RunInferenceRunRequest {
     pub turn_agent_mode: Option<String>,
     #[prost(bool, tag = "22")]
     pub prewarm: bool,
+    #[prost(string, optional, tag = "28")]
+    pub prompt_cache_key: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -342,6 +347,36 @@ pub struct RunInferenceInvocationError {
     pub code: i32,
     #[prost(string, tag = "2")]
     pub message: String,
+    #[prost(message, repeated, tag = "3")]
+    pub details: Vec<RunInferenceErrorDetail>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RunInferenceErrorDetail {
+    #[prost(string, tag = "1")]
+    pub r#type: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+/// Wire-compatible subset of `aiserver.v1.ErrorDetails` used by Cursor's
+/// `classifyConnectError` (`details.details.isRetryable === false` / `CUSTOM_MESSAGE`).
+#[derive(Clone, PartialEq, Message)]
+pub struct CursorErrorDetails {
+    #[prost(int32, tag = "1")]
+    pub error: i32,
+    #[prost(message, optional, tag = "2")]
+    pub details: Option<CursorCustomErrorDetails>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct CursorCustomErrorDetails {
+    #[prost(string, tag = "1")]
+    pub title: String,
+    #[prost(string, tag = "2")]
+    pub detail: String,
+    #[prost(bool, optional, tag = "4")]
+    pub is_retryable: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Message)]

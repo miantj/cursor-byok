@@ -598,4 +598,91 @@ mod tests {
                 .unwrap();
         assert_eq!((input_tokens, output_tokens), (5_000, 100));
     }
+
+    #[tokio::test]
+    async fn first_event_timestamp_uses_chunk_arrival_instead_of_flush_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let model = store
+            .create_model(&ModelConfigInput {
+                sort_order: 0,
+                display_name: "Test Model".into(),
+                group_name: None,
+                model_type: ModelType::OpenAi,
+                base_url: "https://example.com/v1/chat/completions".into(),
+                use_full_url: true,
+                api_key: "test-key".into(),
+                tooltip_data: "Test Model".into(),
+                model_id: "test-model".into(),
+                reasoning_effort: None,
+                openai_endpoint: OPENAI_CHAT_ENDPOINT.into(),
+                openai_extra_params_enabled: false,
+                openai_extra_params: serde_json::json!({}),
+                custom_headers_enabled: false,
+                custom_headers: serde_json::json!({}),
+                anthropic_extra_params_enabled: false,
+                anthropic_extra_params: serde_json::json!({}),
+                context_window_tokens: None,
+                max_completion_tokens: None,
+                anthropic_max_tokens: None,
+                anthropic_thinking_effort: None,
+                thinking_budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        let recorder = CallRecorder::start(
+            store.clone(),
+            NewLlmCall {
+                call_id: "chunk-arrival-order".into(),
+                run_id: "run".into(),
+                conversation_id: "conversation".into(),
+                provider_call_index: 0,
+                model_hash: model.model_hash,
+                provider_type: ProviderType::OpenAiChat,
+                provider_url: "https://example.com".into(),
+                request_type: ProviderType::OpenAiChat,
+                request_url: "https://example.com/v1/chat/completions".into(),
+                model_id: "test-model".into(),
+                display_name: "Test Model".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 1,
+                tool_count: 0,
+                detailed: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        recorder.response_chunk(b"data: {}\n\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        recorder
+            .event(&ModelEvent::TextDelta("hi".into()))
+            .await
+            .unwrap();
+        // Wait for the 200ms background flush so the chunk flushes well after the valid response.
+        tokio::time::sleep(MAX_BUFFER_AGE + std::time::Duration::from_millis(40)).await;
+        recorder.completed(FinishReason::Stop).await.unwrap();
+
+        let (first_event, first_valid, first_text): (i64, i64, i64) = sqlx::query_as(
+            "SELECT first_event_at_ms, first_valid_response_at_ms, first_text_at_ms FROM llm_calls WHERE call_id = ?",
+        )
+        .bind("chunk-arrival-order")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            first_event <= first_valid,
+            "first_event_at_ms ({first_event}) must not trail first_valid_response_at_ms ({first_valid})"
+        );
+        assert!(
+            first_event <= first_text,
+            "first_event_at_ms ({first_event}) must not trail first_text_at_ms ({first_text})"
+        );
+    }
 }

@@ -249,7 +249,38 @@ fn merge_extra_params(body: &mut serde_json::Value, extra: &serde_json::Value) -
     Ok(())
 }
 
-fn apply_openai_prompt_cache_key(body: &mut serde_json::Value, model_id: &str) -> Result<()> {
+const OPENAI_PROMPT_CACHE_KEY_MAX_LEN: usize = 64;
+
+fn resolve_openai_prompt_cache_key(cache_key: Option<&str>, conversation_id: &str) -> String {
+    let raw = cache_key
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let id = conversation_id.trim();
+            (!id.is_empty()).then(|| format!("cursor-byok:{id}"))
+        })
+        .unwrap_or_else(|| "cursor-byok".into());
+    if raw.len() <= OPENAI_PROMPT_CACHE_KEY_MAX_LEN {
+        return raw;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hashed = String::with_capacity(OPENAI_PROMPT_CACHE_KEY_MAX_LEN);
+    hashed.push_str("cursor-byok:");
+    for byte in &digest[..26] {
+        use std::fmt::Write as _;
+        let _ = write!(hashed, "{byte:02x}");
+    }
+    hashed
+}
+
+fn apply_openai_prompt_cache_key(
+    body: &mut serde_json::Value,
+    model_id: &str,
+    cache_key: Option<&str>,
+    conversation_id: &str,
+) -> Result<()> {
     if !model_id.to_ascii_lowercase().contains("gpt") {
         return Ok(());
     }
@@ -257,7 +288,7 @@ fn apply_openai_prompt_cache_key(body: &mut serde_json::Value, model_id: &str) -
         .ok_or_else(|| crate::Error::Provider("provider request body must be an object".into()))?
         .insert(
             "prompt_cache_key".into(),
-            serde_json::Value::String("cursor-byok".into()),
+            serde_json::Value::String(resolve_openai_prompt_cache_key(cache_key, conversation_id)),
         );
     Ok(())
 }
@@ -499,5 +530,29 @@ mod tests {
         };
         assert!(message.starts_with(label));
         assert!(message.contains(expected), "{message}");
+    }
+
+    #[test]
+    fn openai_prompt_cache_key_isolates_conversations_and_bounds_length() {
+        let mut body = serde_json::json!({});
+        apply_openai_prompt_cache_key(&mut body, "gpt-6.3-astra", None, "conv-a").unwrap();
+        assert_eq!(body["prompt_cache_key"], "cursor-byok:conv-a");
+
+        apply_openai_prompt_cache_key(&mut body, "gpt-6.3-astra", Some("explicit-key"), "conv-a")
+            .unwrap();
+        assert_eq!(body["prompt_cache_key"], "explicit-key");
+
+        apply_openai_prompt_cache_key(&mut body, "gpt-6.3-astra", None, "").unwrap();
+        assert_eq!(body["prompt_cache_key"], "cursor-byok");
+
+        let long_id = "x".repeat(120);
+        apply_openai_prompt_cache_key(&mut body, "gpt-6.3-astra", None, &long_id).unwrap();
+        let bounded = body["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(bounded.len(), OPENAI_PROMPT_CACHE_KEY_MAX_LEN);
+        assert!(bounded.starts_with("cursor-byok:"));
+
+        let mut non_gpt = serde_json::json!({});
+        apply_openai_prompt_cache_key(&mut non_gpt, "claude-opus", None, "conv-a").unwrap();
+        assert!(non_gpt.get("prompt_cache_key").is_none());
     }
 }

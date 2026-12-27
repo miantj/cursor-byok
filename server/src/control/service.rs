@@ -263,6 +263,7 @@ impl ControlService {
             conversation_id: call_id.clone(),
             provider_call_index: 0,
             compaction: false,
+            prompt_cache_key: None,
             request: ModelRequest {
                 prompt: PromptSpec {
                     instructions: String::new(),

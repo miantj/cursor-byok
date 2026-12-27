@@ -120,7 +120,13 @@ impl Provider for OpenAiResponsesProvider {
         let config = self.config.clone();
         let recorder = self.recorder.clone();
         Box::pin(try_stream! {
-            let ModelInvocation { call_id, request, .. } = invocation;
+            let ModelInvocation {
+                call_id,
+                conversation_id,
+                prompt_cache_key,
+                request,
+                ..
+            } = invocation;
             let input = responses_input(&request.history)?;
             let mut body = json!({
                 "model": request.model.model_id, "input": input, "stream": true,
@@ -134,7 +140,12 @@ impl Provider for OpenAiResponsesProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
-            apply_openai_prompt_cache_key(&mut body, &request.model.model_id)?;
+            apply_openai_prompt_cache_key(
+                &mut body,
+                &request.model.model_id,
+                prompt_cache_key.as_deref(),
+                &conversation_id,
+            )?;
             let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
             if let Some(recorder) = &recorder {
                 recorder.request(request_headers.clone(), &body).await?;
@@ -705,6 +716,7 @@ mod tests {
             conversation_id: "conv-1".into(),
             provider_call_index: 0,
             compaction: false,
+            prompt_cache_key: None,
             request: ModelRequest {
                 model,
                 prompt: PromptSpec {
@@ -1111,5 +1123,6 @@ mod tests {
             body.get("include").is_none(),
             "should not request discarded reasoning.encrypted_content: {body}"
         );
+        assert_eq!(body["prompt_cache_key"], "cursor-byok:conv-1");
     }
 }

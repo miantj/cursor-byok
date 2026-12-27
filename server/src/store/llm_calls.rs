@@ -32,6 +32,7 @@ pub(crate) struct ContextUsageAnchor {
 pub(crate) struct BufferedLlmChunk {
     pub(crate) seq: i64,
     pub(crate) elapsed_ms: i64,
+    pub(crate) received_at_ms: i64,
     pub(crate) data: Option<Vec<u8>>,
     pub(crate) byte_count: usize,
 }
@@ -41,6 +42,7 @@ impl BufferedLlmChunk {
         Self {
             seq,
             elapsed_ms,
+            received_at_ms: now_ms(),
             data: Some(data.to_vec()),
             byte_count: data.len(),
         }
@@ -50,6 +52,7 @@ impl BufferedLlmChunk {
         Self {
             seq,
             elapsed_ms,
+            received_at_ms: now_ms(),
             data: None,
             byte_count,
         }
@@ -209,8 +212,9 @@ impl Store {
                     .await?;
             }
         }
+        let first_received_at_ms = chunks[0].received_at_ms;
         sqlx::query("UPDATE llm_calls SET first_event_at_ms = COALESCE(first_event_at_ms, ?), response_bytes = response_bytes + ?, stream_event_count = stream_event_count + ? WHERE call_id = ?")
-            .bind(now_ms())
+            .bind(first_received_at_ms)
             .bind(byte_count)
             .bind(event_count)
             .bind(call_id)
