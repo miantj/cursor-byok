@@ -16,8 +16,8 @@ use cursor_server::{
     api::byok,
     control,
     model::{
-        ModelConfigInput, ModelType, ProjectedContent, Usage, OPENAI_CHAT_ENDPOINT,
-        OPENAI_RESPONSES_ENDPOINT,
+        ModelConfigInput, ModelType, ProjectedContent, ProviderReplayState, Usage,
+        OPENAI_CHAT_ENDPOINT, OPENAI_RESPONSES_ENDPOINT,
     },
     network::NetworkClients,
     provider::{FinishReason, ModelEvent, ProviderRouter},
@@ -496,6 +496,219 @@ async fn messages_stream_closes_each_content_block_before_stopping() {
 }
 
 #[tokio::test]
+async fn cross_protocol_visible_reasoning_is_adapted_to_the_target_provider() {
+    let (router, provider, store, _directory) = setup().await;
+    store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            api_key: "secret".into(),
+        })
+        .await
+        .unwrap();
+
+    for (path, body) in [
+        (
+            "/byok/v1/chat/completions",
+            json!({"model":"work/qwen/model","messages":[
+                {"role":"user","content":"first"},
+                {"role":"assistant","content":"answer","reasoning_content":"chat plan"},
+                {"role":"user","content":"next"}
+            ]}),
+        ),
+        (
+            "/byok/v1/messages",
+            json!({"model":"work/qwen/model","messages":[
+                {"role":"user","content":"first"},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"anthropic plan","signature":"sig"},{"type":"text","text":"answer"}]},
+                {"role":"user","content":"next"}
+            ]}),
+        ),
+        (
+            "/byok/v1/responses",
+            json!({"model":"work/qwen/model","input":[
+                {"type":"reasoning","summary":[{"type":"summary_text","text":"responses plan"}]},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"next"}
+            ]}),
+        ),
+    ] {
+        provider.push(vec![
+            ModelEvent::TextDelta("ok".into()),
+            ModelEvent::Done(FinishReason::Stop),
+        ]);
+        let (status, response) = send(router.clone(), "POST", path, Some("secret"), body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+
+    let requests = provider.requests();
+    let expected = ["chat plan", "anthropic plan", "responses plan"];
+    for (request, expected) in requests.iter().zip(expected) {
+        let replay = request
+            .history
+            .iter()
+            .find_map(|message| match &message.content {
+                ProjectedContent::Assistant {
+                    replay_state: Some(state),
+                    ..
+                } => Some(state),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing replay for {expected}: {:?}", request.history));
+        assert_eq!(replay.provider_kind, "openai_chat");
+        assert_eq!(replay.value["reasoning_content"], expected);
+    }
+}
+
+#[tokio::test]
+async fn responses_stream_indexes_reasoning_before_message_and_tools() {
+    let (router, provider, store, _directory) = setup().await;
+    store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            api_key: "secret".into(),
+        })
+        .await
+        .unwrap();
+    provider.push(vec![
+        ModelEvent::ThinkingStart,
+        ModelEvent::ThinkingDelta("plan".into()),
+        ModelEvent::ThinkingEnd,
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("answer".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::ToolCallStart {
+            index: 4,
+            call_id: "call_1".into(),
+            name: "lookup".into(),
+        },
+        ModelEvent::ToolCallArgumentsDelta {
+            index: 4,
+            delta: "{}".into(),
+        },
+        ModelEvent::ToolCallEnd { index: 4 },
+        ModelEvent::ProviderReplayState(ProviderReplayState {
+            provider_kind: "openai_chat".into(),
+            value: json!({"reasoning_content":"plan"}),
+        }),
+        ModelEvent::Done(FinishReason::ToolUse),
+    ]);
+    let (status, body) = send(
+        router,
+        "POST",
+        "/byok/v1/responses",
+        Some("secret"),
+        json!({"model":"work/qwen/model","input":"hello","stream":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = sse_json_events(&body);
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "response.completed")
+        .expect("response.completed");
+    let output = completed["response"]["output"].as_array().unwrap();
+    let mut next = 0;
+    for event in &events {
+        match event["type"].as_str().unwrap() {
+            "response.output_item.added" => {
+                assert_eq!(event["output_index"], next);
+                assert_eq!(event["item"]["id"], output[next]["id"]);
+            }
+            "response.output_item.done" => {
+                assert_eq!(event["output_index"], next);
+                assert_eq!(event["item"], output[next]);
+                next += 1;
+            }
+            _ if event.get("output_index").is_some() => assert_eq!(event["output_index"], next),
+            _ => {}
+        }
+    }
+    assert_eq!(next, 3);
+    assert_eq!(output[0]["type"], "reasoning");
+    assert_eq!(output[1]["type"], "message");
+    assert_eq!(output[2]["type"], "function_call");
+}
+
+#[tokio::test]
+async fn messages_stream_replays_each_thinking_block_at_its_own_index() {
+    let (router, provider, store, _directory) = setup().await;
+    store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            api_key: "secret".into(),
+        })
+        .await
+        .unwrap();
+    provider.push(vec![
+        ModelEvent::ThinkingDelta("first".into()),
+        ModelEvent::ThinkingEnd,
+        ModelEvent::ProviderReplayState(ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: json!({"blocks":[{"type":"thinking","thinking":"first","signature":"sig-1"}]}),
+        }),
+        ModelEvent::ThinkingDelta("second".into()),
+        ModelEvent::ThinkingEnd,
+        ModelEvent::ProviderReplayState(ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: json!({"blocks":[{"type":"thinking","thinking":"second","signature":"sig-2"}]}),
+        }),
+        ModelEvent::TextStart,
+        ModelEvent::TextDelta("answer".into()),
+        ModelEvent::TextEnd,
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let (status, body) = send(
+        router,
+        "POST",
+        "/byok/v1/messages",
+        Some("secret"),
+        json!({"model":"work/qwen/model","max_tokens":100,"messages":[{"role":"user","content":"hello"}],"stream":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = sse_json_events(&body);
+    let boundaries = events
+        .iter()
+        .filter_map(|event| match event["type"].as_str()? {
+            "content_block_start" => Some(("start", event["index"].as_u64()?)),
+            "content_block_stop" => Some(("stop", event["index"].as_u64()?)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        boundaries,
+        [
+            ("start", 0),
+            ("stop", 0),
+            ("start", 1),
+            ("stop", 1),
+            ("start", 2),
+            ("stop", 2)
+        ]
+    );
+    let signatures = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "content_block_delta" && event["delta"]["type"] == "signature_delta"
+        })
+        .map(|event| {
+            (
+                event["index"].as_u64().unwrap(),
+                event["delta"]["signature"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(signatures, [(0, "sig-1"), (1, "sig-2")]);
+}
+
+fn sse_json_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+#[tokio::test]
 async fn all_protocols_preserve_cached_usage_in_streaming_and_complete_responses() {
     let (router, provider, store, _directory) = setup().await;
     store
@@ -747,6 +960,49 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
         }
     }
     assert_eq!(fake.requests().len(), 18);
+    // Reuse the actual Messages JSON as assistant history, then inspect
+    // what arrived at the Chat server across the second HTTP hop.
+    let messages_path = "/byok/v1/messages";
+    let mut request = json!({"model":"bridge-chat/work/qwen/model","max_tokens":100,"messages":[{"role":"user","content":"hello"}]});
+    fake.push(vec![
+        ModelEvent::ThinkingDelta("plan".into()),
+        ModelEvent::ThinkingEnd,
+        ModelEvent::TextDelta("answer".into()),
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let (status, body) = send(
+        outer.clone(),
+        "POST",
+        messages_path,
+        Some("secret"),
+        request.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["content"][0]["thinking"], "plan");
+    request["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([reply, json!({"role":"user","content":"next"})]);
+    fake.push(vec![
+        ModelEvent::TextDelta("ok".into()),
+        ModelEvent::Done(FinishReason::Stop),
+    ]);
+    let (status, body) = send(outer, "POST", messages_path, Some("secret"), request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let captured = fake.requests();
+    let ProjectedContent::Assistant {
+        text,
+        replay_state: Some(state),
+        ..
+    } = &captured.last().unwrap().history[1].content
+    else {
+        panic!("missing assistant reasoning")
+    };
+    assert_eq!(text, "answer");
+    assert_eq!(state.provider_kind, "openai_chat");
+    assert_eq!(state.value["reasoning_content"], "plan");
     server.abort();
 }
 

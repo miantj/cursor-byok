@@ -7,9 +7,9 @@ use serde_json::Value as JsonValue;
 
 use crate::{
     model::{
-        ContentPart, ModelConfig, ModelInvocation, ModelRequest, ModelSpec, ProjectedContent,
-        ProjectedMessage, PromptSpec, Role, ToolCallContent, ToolDefinition, ToolResultContent,
-        Usage,
+        parse_token_count, ContentPart, ModelConfig, ModelInvocation, ModelLatency, ModelRequest,
+        ModelSpec, ProjectedContent, ProjectedMessage, PromptSpec, ProviderReplayState,
+        ProviderType, Role, ToolCallContent, ToolDefinition, ToolResultContent, Usage,
     },
     provider::{FinishReason, ModelEvent},
 };
@@ -19,11 +19,11 @@ use super::codec::{
     inference_stream_response::Response as WireResponse, proto_struct_to_json, proto_value_to_json,
     CursorCustomErrorDetails, CursorErrorDetails, InferenceAgentTool, InferenceCoreMessage,
     InferenceExtendedUsageInfo, InferenceInvocationIdInfo, InferenceMessageRole,
-    InferenceStreamError, InferenceStreamErrorType, InferenceStreamRequest,
-    InferenceStreamResponse, InferenceTextStreamPart, InferenceThinkingStreamPart,
-    InferenceToolCallStreamPart, InferenceUsageInfo, RunInferenceErrorDetail,
-    RunInferenceInvocationError, CURSOR_ERROR_CUSTOM_MESSAGE, CURSOR_ERROR_DETAILS_TYPE_NAME,
-    INVOCATION_PURPOSE_CONTEXT_SUMMARIZATION,
+    InferenceRequestedModel, InferenceStreamError, InferenceStreamErrorType,
+    InferenceStreamRequest, InferenceStreamResponse, InferenceTextStreamPart,
+    InferenceThinkingStreamPart, InferenceToolCallStreamPart, InferenceUsageInfo,
+    RunInferenceErrorDetail, RunInferenceInvocationError, CURSOR_ERROR_CUSTOM_MESSAGE,
+    CURSOR_ERROR_DETAILS_TYPE_NAME, INVOCATION_PURPOSE_CONTEXT_SUMMARIZATION,
 };
 
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: i32 = 200_000;
@@ -45,6 +45,7 @@ pub fn to_model_invocation(
     prompt_cache_key: Option<&str>,
     model: &ModelConfig,
     request: &InferenceStreamRequest,
+    run_requested_model: Option<&InferenceRequestedModel>,
 ) -> ModelInvocation {
     let mut instructions = Vec::new();
     let mut history = Vec::new();
@@ -73,13 +74,8 @@ pub fn to_model_invocation(
             }
             InferenceMessageRole::Assistant => {
                 let text = extract_assistant_text(message);
-                let thinking = message
-                    .reasoning_parts
-                    .iter()
-                    .filter(|part| !part.is_redacted)
-                    .map(|part| part.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("");
+                let (thinking, replay_state) =
+                    assistant_thinking_and_replay(message, model.provider_type());
                 let calls = message
                     .tool_calls
                     .iter()
@@ -97,7 +93,7 @@ pub fn to_model_invocation(
                     content: ProjectedContent::Assistant {
                         text,
                         thinking,
-                        replay_state: None,
+                        replay_state,
                         calls,
                     },
                 });
@@ -123,6 +119,11 @@ pub fn to_model_invocation(
         spec.max_output_tokens = model.max_output_tokens();
     }
     spec.extra_params = model.extra_params().clone();
+    if let Some(config) = request.model_config.as_ref() {
+        apply_model_config_parameters(&mut spec, config, model.provider_type());
+    }
+    apply_requested_parameters(&mut spec, run_requested_model);
+    apply_requested_parameters(&mut spec, request.requested_model.as_ref());
     model.configure(&mut spec);
 
     ModelInvocation {
@@ -258,12 +259,14 @@ impl ResponseTranslator {
                     })));
                 }
             }
+            ModelEvent::ProviderReplayState(state) => {
+                out.extend(replay_thinking_parts(&state));
+            }
             ModelEvent::Start { .. }
             | ModelEvent::TextStart
             | ModelEvent::TextEnd
             | ModelEvent::ThinkingStart
-            | ModelEvent::ThinkingEnd
-            | ModelEvent::ProviderReplayState(_) => {}
+            | ModelEvent::ThinkingEnd => {}
         }
         out
     }
@@ -284,117 +287,122 @@ impl ResponseTranslator {
         use crate::error::ProviderErrorKind;
 
         let message = error.to_string();
-        let (code, error_type, is_input_token_limit_error, is_output_token_limit_error, invocation_error) =
-            match error.provider_error_kind() {
-                ProviderErrorKind::RateLimit => (
-                    "rate_limit",
-                    InferenceStreamErrorType::RateLimit,
-                    false,
-                    false,
-                    Some(RunInferenceInvocationError {
-                        code: 8, // Connect Code.ResourceExhausted
-                        message: message.clone(),
-                        details: Vec::new(),
-                    }),
-                ),
-                ProviderErrorKind::Overloaded => (
-                    "overloaded",
-                    InferenceStreamErrorType::Overloaded,
-                    false,
-                    false,
-                    Some(RunInferenceInvocationError {
-                        code: 14, // Connect Code.Unavailable
-                        message: message.clone(),
-                        details: Vec::new(),
-                    }),
-                ),
-                ProviderErrorKind::Transient => (
-                    "unavailable",
-                    InferenceStreamErrorType::Unknown,
-                    false,
-                    false,
-                    Some(RunInferenceInvocationError {
-                        code: 14, // Connect Code.Unavailable
-                        message: message.clone(),
-                        details: Vec::new(),
-                    }),
-                ),
-                ProviderErrorKind::InputTokenLimit => (
-                    "input_token_limit",
-                    InferenceStreamErrorType::InputTokenLimit,
-                    true,
-                    false,
-                    None,
-                ),
-                ProviderErrorKind::OutputTokenLimit => (
-                    "output_token_limit",
-                    InferenceStreamErrorType::OutputTokenLimit,
-                    false,
-                    true,
-                    None,
-                ),
-                ProviderErrorKind::Authentication => (
-                    "authentication",
-                    InferenceStreamErrorType::Authentication,
-                    false,
-                    false,
-                    Some(RunInferenceInvocationError {
-                        // Do not use Code.Unauthenticated (16), which triggers Cursor's own login modal.
-                        code: 7, // Connect Code.PermissionDenied
-                        message: message.clone(),
-                        details: vec![non_retryable_error_detail(
-                            "Provider authentication failed",
+        let (
+            code,
+            error_type,
+            is_input_token_limit_error,
+            is_output_token_limit_error,
+            invocation_error,
+        ) = match error.provider_error_kind() {
+            ProviderErrorKind::RateLimit => (
+                "rate_limit",
+                InferenceStreamErrorType::RateLimit,
+                false,
+                false,
+                Some(RunInferenceInvocationError {
+                    code: 8, // Connect Code.ResourceExhausted
+                    message: message.clone(),
+                    details: Vec::new(),
+                }),
+            ),
+            ProviderErrorKind::Overloaded => (
+                "overloaded",
+                InferenceStreamErrorType::Overloaded,
+                false,
+                false,
+                Some(RunInferenceInvocationError {
+                    code: 14, // Connect Code.Unavailable
+                    message: message.clone(),
+                    details: Vec::new(),
+                }),
+            ),
+            ProviderErrorKind::Transient => (
+                "unavailable",
+                InferenceStreamErrorType::Unknown,
+                false,
+                false,
+                Some(RunInferenceInvocationError {
+                    code: 14, // Connect Code.Unavailable
+                    message: message.clone(),
+                    details: Vec::new(),
+                }),
+            ),
+            ProviderErrorKind::InputTokenLimit => (
+                "input_token_limit",
+                InferenceStreamErrorType::InputTokenLimit,
+                true,
+                false,
+                None,
+            ),
+            ProviderErrorKind::OutputTokenLimit => (
+                "output_token_limit",
+                InferenceStreamErrorType::OutputTokenLimit,
+                false,
+                true,
+                None,
+            ),
+            ProviderErrorKind::Authentication => (
+                "authentication",
+                InferenceStreamErrorType::Authentication,
+                false,
+                false,
+                Some(RunInferenceInvocationError {
+                    // Do not use Code.Unauthenticated (16), which triggers Cursor's own login modal.
+                    code: 7, // Connect Code.PermissionDenied
+                    message: message.clone(),
+                    details: vec![non_retryable_error_detail(
+                        "Provider authentication failed",
+                        &message,
+                    )],
+                }),
+            ),
+            ProviderErrorKind::Permission => (
+                "permission",
+                InferenceStreamErrorType::Permission,
+                false,
+                false,
+                Some(RunInferenceInvocationError {
+                    code: 7, // Connect Code.PermissionDenied
+                    message: message.clone(),
+                    details: vec![non_retryable_error_detail(
+                        "Provider permission denied",
+                        &message,
+                    )],
+                }),
+            ),
+            ProviderErrorKind::ContentFilter => (
+                "content_filter",
+                InferenceStreamErrorType::ContentFilter,
+                false,
+                false,
+                Some(RunInferenceInvocationError {
+                    code: 3, // Connect Code.InvalidArgument
+                    message: message.clone(),
+                    details: vec![non_retryable_error_detail(
+                        "Content filtered by provider",
+                        &message,
+                    )],
+                }),
+            ),
+            ProviderErrorKind::Unknown => (
+                "provider_error",
+                InferenceStreamErrorType::Unknown,
+                false,
+                false,
+                Some(RunInferenceInvocationError {
+                    code: 13, // Connect Code.Internal
+                    message: message.clone(),
+                    details: if error.is_retryable() {
+                        Vec::new()
+                    } else {
+                        vec![non_retryable_error_detail(
+                            "Provider request failed",
                             &message,
-                        )],
-                    }),
-                ),
-                ProviderErrorKind::Permission => (
-                    "permission",
-                    InferenceStreamErrorType::Permission,
-                    false,
-                    false,
-                    Some(RunInferenceInvocationError {
-                        code: 7, // Connect Code.PermissionDenied
-                        message: message.clone(),
-                        details: vec![non_retryable_error_detail(
-                            "Provider permission denied",
-                            &message,
-                        )],
-                    }),
-                ),
-                ProviderErrorKind::ContentFilter => (
-                    "content_filter",
-                    InferenceStreamErrorType::ContentFilter,
-                    false,
-                    false,
-                    Some(RunInferenceInvocationError {
-                        code: 3, // Connect Code.InvalidArgument
-                        message: message.clone(),
-                        details: vec![non_retryable_error_detail(
-                            "Content filtered by provider",
-                            &message,
-                        )],
-                    }),
-                ),
-                ProviderErrorKind::Unknown => (
-                    "provider_error",
-                    InferenceStreamErrorType::Unknown,
-                    false,
-                    false,
-                    Some(RunInferenceInvocationError {
-                        code: 13, // Connect Code.Internal
-                        message: message.clone(),
-                        details: if error.is_retryable() {
-                            Vec::new()
-                        } else {
-                            vec![non_retryable_error_detail(
-                                "Provider request failed",
-                                &message,
-                            )]
-                        },
-                    }),
-                ),
-            };
+                        )]
+                    },
+                }),
+            ),
+        };
         (
             wrap(WireResponse::Error(InferenceStreamError {
                 message,
@@ -604,6 +612,249 @@ fn convert_tool(tool: &InferenceAgentTool) -> ToolDefinition {
     }
 }
 
+fn apply_model_config_parameters(
+    spec: &mut ModelSpec,
+    config: &super::codec::InferenceModelConfig,
+    provider_type: ProviderType,
+) {
+    let Some(object) = spec.extra_params.as_object_mut() else {
+        return;
+    };
+    if let Some(value) = config.temperature.filter(|value| value.is_finite()) {
+        object.insert("temperature".into(), JsonValue::from(value));
+    }
+    if let Some(value) = config.top_p.filter(|value| value.is_finite()) {
+        object.insert("top_p".into(), JsonValue::from(value));
+    }
+    if provider_type == ProviderType::Anthropic {
+        if let Some(value) = config.top_k.filter(|value| *value > 0) {
+            object.insert("top_k".into(), JsonValue::from(value));
+        }
+    }
+    let supports_stop = matches!(
+        provider_type,
+        ProviderType::Anthropic | ProviderType::OpenAiChat
+    );
+    if supports_stop && !config.stop_sequences.is_empty() {
+        let value = config
+            .stop_sequences
+            .iter()
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .map(JsonValue::String)
+            .collect::<Vec<_>>();
+        if !value.is_empty() {
+            object.insert(
+                if provider_type == ProviderType::Anthropic {
+                    "stop_sequences"
+                } else {
+                    "stop"
+                }
+                .into(),
+                JsonValue::Array(value),
+            );
+        }
+    }
+}
+
+fn apply_requested_parameters(spec: &mut ModelSpec, requested: Option<&InferenceRequestedModel>) {
+    let Some(requested) = requested else {
+        return;
+    };
+    for parameter in &requested.parameters {
+        match parameter.id.as_str() {
+            "context" => {
+                if let Some(tokens) = parse_token_count(&parameter.value) {
+                    spec.context_window_tokens = Some(tokens);
+                }
+            }
+            "reasoning" if !parameter.value.is_empty() => {
+                spec.reasoning.effort = Some(parameter.value.clone());
+                spec.reasoning.enabled = true;
+            }
+            "fast" => {
+                spec.latency = if parameter.value == "true" {
+                    ModelLatency::Fast
+                } else {
+                    ModelLatency::Standard
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+fn assistant_thinking_and_replay(
+    message: &InferenceCoreMessage,
+    provider: ProviderType,
+) -> (String, Option<ProviderReplayState>) {
+    let thinking = message
+        .reasoning_parts
+        .iter()
+        .filter(|part| !part.is_redacted)
+        .map(|part| part.text.as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    let replay_state = match provider {
+        ProviderType::OpenAiChat if !thinking.is_empty() => Some(ProviderReplayState {
+            provider_kind: "openai_chat".into(),
+            value: serde_json::json!({"reasoning_content": thinking}),
+        }),
+        ProviderType::Anthropic => anthropic_replay_state(message),
+        ProviderType::OpenAiResponses => responses_replay_state(message),
+        _ => None,
+    };
+    (thinking, replay_state)
+}
+
+fn anthropic_replay_state(message: &InferenceCoreMessage) -> Option<ProviderReplayState> {
+    let mut blocks = Vec::new();
+    let mut pending = String::new();
+    for part in &message.reasoning_parts {
+        if part.is_redacted {
+            if let Some(data) = part
+                .redacted_data
+                .as_deref()
+                .filter(|data| !data.is_empty())
+            {
+                let Some(framed) = parse_json_sequence(data) else {
+                    continue;
+                };
+                for block in framed {
+                    if block.get("type").and_then(JsonValue::as_str) == Some("redacted_thinking")
+                        && block
+                            .get("data")
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|data| !data.is_empty())
+                    {
+                        blocks.push(block);
+                    }
+                }
+            }
+            pending.clear();
+            continue;
+        }
+        pending.push_str(&part.text);
+        if let Some(signature) = part.signature.as_deref().filter(|value| !value.is_empty()) {
+            blocks.push(serde_json::json!({
+                "type": "thinking",
+                "thinking": pending,
+                "signature": signature,
+            }));
+            pending.clear();
+        }
+    }
+    (!blocks.is_empty()).then_some(ProviderReplayState {
+        provider_kind: "anthropic".into(),
+        value: serde_json::json!({"blocks": blocks}),
+    })
+}
+
+fn responses_replay_state(message: &InferenceCoreMessage) -> Option<ProviderReplayState> {
+    let mut items = Vec::<JsonValue>::new();
+    for part in &message.reasoning_parts {
+        let Some(data) = part
+            .redacted_data
+            .as_deref()
+            .filter(|data| !data.is_empty())
+        else {
+            continue;
+        };
+        let Some(framed) = parse_json_sequence(data) else {
+            continue;
+        };
+        for item in framed {
+            if item.get("type").and_then(JsonValue::as_str) == Some("reasoning") {
+                // A terminal snapshot can enrich an earlier output_item.done.
+                if let Some(id) = item["id"].as_str() {
+                    if let Some(previous) = items.iter_mut().find(|v| v["id"] == id) {
+                        *previous = item;
+                        continue;
+                    }
+                }
+                items.push(item);
+            }
+        }
+    }
+    (!items.is_empty()).then_some(ProviderReplayState {
+        provider_kind: "openai_responses".into(),
+        value: serde_json::json!({"items": items}),
+    })
+}
+
+fn parse_json_sequence(data: &str) -> Option<Vec<JsonValue>> {
+    serde_json::Deserializer::from_str(data)
+        .into_iter::<JsonValue>()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()
+}
+
+fn replay_thinking_parts(state: &ProviderReplayState) -> Vec<InferenceStreamResponse> {
+    match state.provider_kind.as_str() {
+        "anthropic" => state
+            .value
+            .get("blocks")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .map(|block| {
+                let redacted =
+                    block.get("type").and_then(JsonValue::as_str) == Some("redacted_thinking");
+                thinking_part(
+                    String::new(),
+                    block
+                        .get("signature")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                    if redacted {
+                        block.get("data").and_then(JsonValue::as_str).map(|data| {
+                            serde_json::json!({
+                                "type": "redacted_thinking",
+                                "data": data,
+                            })
+                            .to_string()
+                        })
+                    } else {
+                        None
+                    },
+                )
+            })
+            .collect(),
+        "openai_responses" => state
+            .value
+            .get("items")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                thinking_part(
+                    String::new(),
+                    item.get("id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned),
+                    Some(item.to_string()),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn thinking_part(
+    text: String,
+    signature: Option<String>,
+    redacted_data: Option<String>,
+) -> InferenceStreamResponse {
+    wrap(WireResponse::ThinkingPart(InferenceThinkingStreamPart {
+        text,
+        signature,
+        is_final: true,
+        is_already_summarized: None,
+        model_name: None,
+        redacted_data,
+    }))
+}
+
 fn decode_data_or_base64(input: &str) -> Option<Vec<u8>> {
     let raw = input
         .strip_prefix("data:")
@@ -616,9 +867,11 @@ fn decode_data_or_base64(input: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::cursor::inference::codec::{
-        InferenceContentPart, InferenceContentParts, InferenceTextPart, InferenceToolResultContent,
-        InferenceToolResultPart,
+        InferenceContentPart, InferenceContentParts, InferenceModelParameterValue,
+        InferenceReasoningPart, InferenceRequestedModel, InferenceTextPart,
+        InferenceToolResultContent, InferenceToolResultPart,
     };
+    use crate::model::ProjectedContent;
 
     #[test]
     fn translates_messages_tools_and_streaming_events() {
@@ -702,6 +955,7 @@ mod tests {
             Some("cache-key-1"),
             &model,
             &req,
+            None,
         );
         assert_eq!(invocation.prompt_cache_key.as_deref(), Some("cache-key-1"));
         assert!(!invocation.compaction);
@@ -922,5 +1176,292 @@ mod tests {
             DEFAULT_CONTEXT_WINDOW_TOKENS
         );
         assert_eq!(resolved_context_window_tokens(Some(128_000)), 128_000);
+    }
+
+    fn test_model(model_type: crate::model::ModelType, endpoint: &str) -> ModelConfig {
+        ModelConfig {
+            model_hash: "byok-hash".into(),
+            sort_order: 0,
+            display_name: "BYOK Test".into(),
+            group_name: Some("Test".into()),
+            model_id: "model-test".into(),
+            model_type,
+            openai_endpoint: endpoint.into(),
+            base_url: "https://example.com".into(),
+            use_full_url: false,
+            api_key: "secret".into(),
+            tooltip_data: String::new(),
+            custom_headers_enabled: false,
+            custom_headers: serde_json::json!({}),
+            reasoning_effort: Some("medium".into()),
+            openai_extra_params_enabled: false,
+            openai_extra_params: serde_json::json!({}),
+            anthropic_extra_params_enabled: false,
+            anthropic_extra_params: serde_json::json!({}),
+            context_window_tokens: Some(128_000),
+            max_completion_tokens: Some(4096),
+            anthropic_max_tokens: Some(4096),
+            anthropic_thinking_effort: Some("xhigh".into()),
+            thinking_budget_tokens: Some(2048),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn rebuilds_provider_replay_from_cursor_reasoning_parts() {
+        let mut req = InferenceStreamRequest {
+            messages: vec![InferenceCoreMessage {
+                role: InferenceMessageRole::Assistant as i32,
+                reasoning_parts: vec![
+                    InferenceReasoningPart {
+                        is_redacted: false,
+                        text: "plan".into(),
+                        signature: None,
+                        redacted_data: None,
+                        model_name: None,
+                        lineage_tag: None,
+                    },
+                    InferenceReasoningPart {
+                        is_redacted: false,
+                        text: String::new(),
+                        signature: Some("sig-1".into()),
+                        redacted_data: None,
+                        model_name: None,
+                        lineage_tag: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let anthropic = to_model_invocation(
+            "run-1",
+            "conv-1",
+            "inv-1",
+            0,
+            0,
+            None,
+            &test_model(crate::model::ModelType::Anthropic, "/v1/messages"),
+            &req,
+            None,
+        );
+        match &anthropic.request.history[0].content {
+            ProjectedContent::Assistant {
+                thinking,
+                replay_state,
+                ..
+            } => {
+                assert_eq!(thinking, "plan");
+                let state = replay_state.as_ref().expect("anthropic replay");
+                assert_eq!(state.provider_kind, "anthropic");
+                assert_eq!(state.value["blocks"][0]["signature"], "sig-1");
+                assert_eq!(state.value["blocks"][0]["thinking"], "plan");
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
+
+        req.messages[0].reasoning_parts = vec![InferenceReasoningPart {
+            is_redacted: false,
+            text: "why".into(),
+            signature: None,
+            redacted_data: None,
+            model_name: None,
+            lineage_tag: None,
+        }];
+        let chat = to_model_invocation(
+            "run-1",
+            "conv-1",
+            "inv-1",
+            0,
+            0,
+            None,
+            &test_model(crate::model::ModelType::OpenAi, "/v1/chat/completions"),
+            &req,
+            None,
+        );
+        match &chat.request.history[0].content {
+            ProjectedContent::Assistant { replay_state, .. } => {
+                assert_eq!(
+                    replay_state.as_ref().unwrap().value["reasoning_content"],
+                    "why"
+                );
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
+
+        req.messages[0].reasoning_parts = vec![InferenceReasoningPart {
+            is_redacted: true,
+            text: String::new(),
+            signature: Some("rs_1".into()),
+            redacted_data: Some(
+                r#"{"type":"reasoning","id":"rs_1","encrypted_content":"enc"}"#.into(),
+            ),
+            model_name: None,
+            lineage_tag: None,
+        }];
+        let responses = to_model_invocation(
+            "run-1",
+            "conv-1",
+            "inv-1",
+            0,
+            0,
+            None,
+            &test_model(crate::model::ModelType::OpenAi, "/v1/responses"),
+            &req,
+            None,
+        );
+        match &responses.request.history[0].content {
+            ProjectedContent::Assistant { replay_state, .. } => {
+                assert_eq!(
+                    replay_state.as_ref().unwrap().value["items"][0]["encrypted_content"],
+                    "enc"
+                );
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn emits_replay_signatures_on_thinking_parts() {
+        let mut translator = ResponseTranslator::new(Some(128_000));
+        let anthropic = translator.translate(ModelEvent::ProviderReplayState(ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: serde_json::json!({"blocks":[{"type":"thinking","thinking":"plan","signature":"sig-1"}]}),
+        }));
+        assert!(matches!(
+            anthropic[0].response.as_ref(),
+            Some(WireResponse::ThinkingPart(part))
+                if part.signature.as_deref() == Some("sig-1") && part.is_final
+        ));
+
+        let responses = translator.translate(ModelEvent::ProviderReplayState(ProviderReplayState {
+            provider_kind: "openai_responses".into(),
+            value: serde_json::json!({"items":[{"type":"reasoning","id":"rs_1","encrypted_content":"enc"}]}),
+        }));
+        assert!(matches!(
+            responses[0].response.as_ref(),
+            Some(WireResponse::ThinkingPart(part))
+                if part.signature.as_deref() == Some("rs_1")
+                    && part.redacted_data.as_deref().is_some_and(|data| data.contains("enc"))
+        ));
+    }
+
+    #[test]
+    fn concatenated_redacted_parts_round_trip_as_separate_provider_blocks() {
+        let anthropic_state = ProviderReplayState {
+            provider_kind: "anthropic".into(),
+            value: serde_json::json!({
+                "blocks": [
+                    {"type":"redacted_thinking", "data":"opaque-a"},
+                    {"type":"redacted_thinking", "data":"opaque-b"}
+                ]
+            }),
+        };
+        let anthropic_data = replay_thinking_parts(&anthropic_state)
+            .into_iter()
+            .filter_map(|response| match response.response {
+                Some(WireResponse::ThinkingPart(part)) => part.redacted_data,
+                _ => None,
+            })
+            .collect::<String>();
+        let anthropic_message = InferenceCoreMessage {
+            reasoning_parts: vec![InferenceReasoningPart {
+                is_redacted: true,
+                redacted_data: Some(anthropic_data),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let anthropic_replay = anthropic_replay_state(&anthropic_message).unwrap();
+        assert_eq!(
+            anthropic_replay.value["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|block| block["data"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["opaque-a", "opaque-b"]
+        );
+
+        let responses_state = ProviderReplayState {
+            provider_kind: "openai_responses".into(),
+            value: serde_json::json!({
+                "items": [
+                    {"type":"reasoning", "id":"rs-a", "summary":[]},
+                    {"type":"reasoning", "id":"rs-a", "encrypted_content":"enc-a"},
+                    {"type":"reasoning", "id":"rs-b", "encrypted_content":"enc-b"}
+                ]
+            }),
+        };
+        let responses_data = replay_thinking_parts(&responses_state)
+            .into_iter()
+            .filter_map(|response| match response.response {
+                Some(WireResponse::ThinkingPart(part)) => part.redacted_data,
+                _ => None,
+            })
+            .collect::<String>();
+        let responses_message = InferenceCoreMessage {
+            reasoning_parts: vec![InferenceReasoningPart {
+                is_redacted: true,
+                redacted_data: Some(responses_data),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let responses_replay = responses_replay_state(&responses_message).unwrap();
+        assert_eq!(
+            responses_replay.value["items"][0]["encrypted_content"],
+            "enc-a"
+        );
+        assert_eq!(
+            responses_replay.value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["rs-a", "rs-b"]
+        );
+    }
+
+    #[test]
+    fn request_selected_picker_parameters_override_saved_model_defaults() {
+        let model = test_model(crate::model::ModelType::OpenAi, "/v1/responses");
+        let req = InferenceStreamRequest {
+            requested_model: Some(InferenceRequestedModel {
+                model_id: "byok-hash".into(),
+                max_mode: false,
+                parameters: vec![
+                    InferenceModelParameterValue {
+                        id: "context".into(),
+                        value: "1m".into(),
+                    },
+                    InferenceModelParameterValue {
+                        id: "reasoning".into(),
+                        value: "low".into(),
+                    },
+                    InferenceModelParameterValue {
+                        id: "fast".into(),
+                        value: "true".into(),
+                    },
+                ],
+                built_in_model: false,
+            }),
+            ..Default::default()
+        };
+        let invocation =
+            to_model_invocation("run-1", "conv-1", "inv-1", 0, 0, None, &model, &req, None);
+        assert_eq!(
+            invocation.request.model.context_window_tokens,
+            Some(1_000_000)
+        );
+        assert_eq!(
+            invocation.request.model.reasoning.effort.as_deref(),
+            Some("low")
+        );
+        assert_eq!(invocation.request.model.latency, ModelLatency::Fast);
+        assert_eq!(invocation.request.model.thinking_budget_tokens, None);
     }
 }

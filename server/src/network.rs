@@ -497,8 +497,7 @@ mod tests {
             username: String::new(),
             password: String::new(),
         };
-        let resolved_socks =
-            resolve_custom_connect_proxy(&socks_settings, &target, 53944).unwrap();
+        let resolved_socks = resolve_custom_connect_proxy(&socks_settings, &target, 53944).unwrap();
         assert_eq!(resolved_socks.scheme, UpstreamProxyScheme::Socks5h);
         assert_eq!(resolved_socks.port, 1080);
         assert_eq!(

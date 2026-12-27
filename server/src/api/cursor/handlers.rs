@@ -20,7 +20,8 @@ use crate::{
             proto::{agent::v1 as agent, aiserver::v1 as ai},
         },
         services::{
-            account, commit_message, entitlement::FreeEntitlementCache, knowledge, model_catalog, tab,
+            account, commit_message, entitlement::FreeEntitlementCache, knowledge, model_catalog,
+            tab,
         },
         CursorState,
     },
@@ -173,12 +174,10 @@ async fn run_inference_sse_handler(
             };
             Ok(official.wrap_response(response))
         }
-        SseRoute::Passthrough => {
-            proxy::forward(
-                Extension(proxy),
-                Request::from_parts(parts, Body::from(body)),
-            )
-            .await
+        SseRoute::Conflict => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::CONFLICT;
+            Ok(response)
         }
     }
 }

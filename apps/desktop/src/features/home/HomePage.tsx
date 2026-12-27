@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type Overview } from "../../shared/api";
 import { ContributionCalendarChart } from "./charts/ContributionCalendarChart";
 import { DailyTokenUsageChart } from "./charts/DailyTokenUsageChart";
@@ -15,23 +15,38 @@ import { message } from "../../shared/ui/message";
 
 type TimeRange = { startMs: number; endMs: number };
 
-const CALENDAR_DAYS = 365;
-const DAY_MS = 24 * 60 * 60_000;
+const EMPTY_OVERVIEW: Overview = {
+  metrics: {
+    llm_calls: 0,
+    successful_calls: 0,
+    failed_calls: 0,
+    token_usage: 0,
+    prompt_tokens: 0,
+    input_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    output_tokens: 0,
+  },
+  model_token_usage: [],
+  token_usage_granularity: "day",
+  token_usage_series: [],
+};
 
-function contributionCalendarData(overview: Overview, endMs: number) {
-  const tokensByDate = new Map<string, number>();
-  for (const bucket of overview.token_usage_series) {
-    const date = new Date(bucket.bucket_start_ms).toISOString().slice(0, 10);
-    const tokens = bucket.input_tokens + bucket.cache_read_tokens + bucket.cache_write_tokens + bucket.output_tokens;
-    tokensByDate.set(date, (tokensByDate.get(date) ?? 0) + tokens);
-  }
-  const lastDay = new Date(Math.max(0, endMs - 1));
-  lastDay.setUTCHours(0, 0, 0, 0);
-  const firstDayMs = lastDay.getTime() - (CALENDAR_DAYS - 1) * DAY_MS;
-  return Array.from({ length: CALENDAR_DAYS }, (_, offset) => {
-    const date = new Date(firstDayMs + offset * DAY_MS).toISOString().slice(0, 10);
-    return { date, tokens: tokensByDate.get(date) ?? 0 };
-  });
+function shiftMonths(date: Date, months: number) {
+  const result = new Date(date);
+  const day = result.getDate();
+  result.setDate(1);
+  result.setMonth(result.getMonth() + months);
+  const lastDay = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate();
+  result.setDate(Math.min(day, lastDay));
+  return result;
+}
+
+function contributionCalendarData(overview: Overview) {
+  return overview.token_usage_series.map((bucket) => ({
+    date: formatDateInput(new Date(bucket.bucket_start_ms)),
+    tokens: bucket.input_tokens + bucket.cache_read_tokens + bucket.cache_write_tokens + bucket.output_tokens,
+  }));
 }
 
 function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new Date()): TimeRange {
@@ -42,9 +57,7 @@ function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new D
     return { startMs: start.getTime(), endMs };
   }
   if (preset === "month") {
-    const start = new Date(now);
-    start.setMonth(start.getMonth() - 1);
-    return { startMs: start.getTime(), endMs };
+    return { startMs: shiftMonths(now, -1).getTime(), endMs };
   }
   const duration = preset === "ten-minutes" ? 10 * 60_000
     : preset === "hour" ? 60 * 60_000
@@ -53,7 +66,7 @@ function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new D
 }
 
 export function HomePage() {
-  const { overview, busy, models } = useAppStore();
+  const { busy, models } = useAppStore();
   const [preset, setPreset] = useState<OverviewRangePreset>("month");
   const [quick, setQuick] = useState<QuickPreset | null>(null);
   const [customRange, setCustomRange] = useState<TimeRange | null>(null);
@@ -62,29 +75,41 @@ export function HomePage() {
   const [customEnd, setCustomEnd] = useState("");
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [appliedModels, setAppliedModels] = useState<string[]>([]);
-  const [rangeOverview, setRangeOverview] = useState<Overview | null>(null);
+  const [calendar, setCalendar] = useState<Overview>(EMPTY_OVERVIEW);
+  const [result, setResult] = useState<{ range: TimeRange; data: Overview } | null>(null);
   const [rangeBusy, setRangeBusy] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
-  const selectedRange = preset === "custom" ? customRange : presetRange(preset);
+  const selectedRange = useMemo(() => {
+    const range = preset === "custom" ? customRange : presetRange(preset);
+    return range && { ...range, modelHashes: appliedModels };
+  }, [preset, customRange, refreshVersion, appliedModels]);
+
+  useEffect(() => {
+    let active = true;
+    setCalendar(EMPTY_OVERVIEW);
+    void api.overview({ modelHashes: appliedModels }).then((data) => {
+      if (active) setCalendar(data);
+    }).catch((error: unknown) => {
+      if (active) message(error instanceof Error ? error.message : String(error));
+    });
+    return () => { active = false; };
+  }, [appliedModels, refreshVersion]);
 
   useEffect(() => {
     if (!selectedRange) return;
     let active = true;
     setRangeBusy(true);
-    void api.overview({
-      ...selectedRange,
-      modelHashes: appliedModels,
-    }).then((next) => {
-      if (active) setRangeOverview(next);
+    void api.overview(selectedRange).then((data) => {
+      if (active) setResult({ range: selectedRange, data });
     }).catch((error: unknown) => {
       if (active) message(error instanceof Error ? error.message : String(error));
     }).finally(() => {
       if (active) setRangeBusy(false);
     });
     return () => { active = false; };
-  }, [preset, customRange, refreshVersion, appliedModels]);
+  }, [selectedRange]);
 
-  const filteredOverview = rangeOverview ?? overview;
+  const filteredOverview = result?.range === selectedRange ? result.data : EMPTY_OVERVIEW;
   const dailyTokenUsage = filteredOverview.token_usage_series.map((bucket) => ({
     bucketStartMs: bucket.bucket_start_ms,
     inputTokens: bucket.input_tokens,
@@ -92,7 +117,7 @@ export function HomePage() {
     cacheWriteTokens: bucket.cache_write_tokens,
     outputTokens: bucket.output_tokens,
   }));
-  const contribution = contributionCalendarData(overview, Date.now());
+  const contribution = contributionCalendarData(calendar);
   const metrics = {
     llmCalls: filteredOverview.metrics.llm_calls,
     successfulCalls: filteredOverview.metrics.successful_calls,
@@ -104,7 +129,11 @@ export function HomePage() {
     modelTokenUsage: filteredOverview.model_token_usage,
   };
   const openCustom = (open: boolean) => {
-    if (open && !customStart && !customEnd) {
+    if (!open) {
+      setSelectedModels(appliedModels);
+      setCustomStart(customRange ? formatTimeInput(new Date(customRange.startMs)) : "");
+      setCustomEnd(customRange ? formatTimeInput(new Date(customRange.endMs)) : "");
+    } else if (!customStart && !customEnd) {
       const now = new Date();
       setCustomEnd(formatTimeInput(now));
       setCustomStart(formatTimeInput(new Date(now.getTime() - 60 * 60_000)));
@@ -143,12 +172,15 @@ export function HomePage() {
     if (start.getTime() >= endMs) return;
     setCustomStart(formatTimeInput(start));
     setCustomEnd(formatTimeInput(end));
+    setAppliedModels(selectedModels);
     commitCustomRange({ startMs: start.getTime(), endMs });
   };
   const selectPreset = (value: Exclude<OverviewRangePreset, "custom">) => {
     setPreset(value);
     setQuick(null);
     setCustomOpen(false);
+    setSelectedModels([]);
+    setAppliedModels([]);
   };
   const refresh = async () => {
     await appStore.refresh();

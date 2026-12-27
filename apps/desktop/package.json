@@ -10,7 +10,7 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
     "i18n:scan": "cross-env STATIC_I18N_SCAN=true vite build",
     "build": "vite build",
-    "test": "node --experimental-transform-types --test plugins/static-i18n-plugin.test.mjs",
+    "test": "node --experimental-strip-types --test plugins/static-i18n-plugin.test.mjs && vitest run",
     "check": "npm run typecheck && npm run typecheck:node && npm test && npm run build",
     "dev:web": "concurrently --kill-others --success first --names server,web \"cross-env CURSOR_CONSOLE_PROXY=http://127.0.0.1:1420 cargo run --manifest-path ../../server/Cargo.toml --bin cursor-server\" \"wait-on http-get://127.0.0.1:3000/__byok-api__/healthz && cross-env CURSOR_OPEN_DEV_PAGE=1 vite\"",
     "serve": "vite preview",
@@ -45,9 +45,11 @@
     "code-inspector-plugin": "^1.6.6",
     "concurrently": "^9.2.1",
     "cross-env": "^10.1.0",
+    "jsdom": "^29.1.1",
     "sass": "^1.102.0",
     "typescript": "^7.0.2",
     "vite": "^8.2.0",
+    "vitest": "^4.1.5",
     "wait-on": "^9.0.1"
   },
   "overrides": {

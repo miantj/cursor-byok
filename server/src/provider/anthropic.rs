@@ -18,7 +18,7 @@ use super::{
     CallRecorder, FinishReason, ModelEvent, Provider, ProviderStream,
 };
 
-const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 65_000;
+use crate::model::{validate_anthropic_budget, DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS};
 
 pub struct AnthropicProvider {
     client: reqwest::Client,
@@ -64,7 +64,7 @@ impl Provider for AnthropicProvider {
                 }])
             };
             let max_tokens = request.model.max_output_tokens.or(config.max_output_tokens)
-                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+                .unwrap_or(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS);
             let mut body = json!({
                 "model": request.model.model_id, "system": system, "messages": messages,
                 "max_tokens": max_tokens, "stream": true
@@ -83,6 +83,7 @@ impl Provider for AnthropicProvider {
             }
             apply_model(&mut body, &request.model)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
+            validate_thinking_budget(&body)?;
             let request_headers = recorded_headers(
                 &config,
                 &[("content-type", "application/json"), ("anthropic-version", "2023-06-01")],
@@ -117,7 +118,6 @@ impl Provider for AnthropicProvider {
             let mut block_types = std::collections::BTreeMap::<usize, String>::new();
             let mut thinking_text = std::collections::HashMap::<usize, String>::new();
             let mut thinking_signatures = std::collections::HashMap::<usize, String>::new();
-            let mut thinking_blocks = Vec::new();
             let mut finish = None;
             let mut saw_tool = false;
             let mut terminal = false;
@@ -152,7 +152,14 @@ impl Provider for AnthropicProvider {
                                 thinking_signatures.insert(index, String::new());
                                 yield ModelEvent::ThinkingStart;
                             }
-                            "redacted_thinking" => thinking_blocks.push(block.clone()),
+                            "redacted_thinking" => {
+                                yield ModelEvent::ProviderReplayState(
+                                    crate::model::ProviderReplayState {
+                                        provider_kind: "anthropic".into(),
+                                        value: json!({"blocks": [block.clone()]}),
+                                    },
+                                );
+                            }
                             "tool_use" => {
                                 saw_tool = true;
                                 yield ModelEvent::ToolCallStart {
@@ -199,7 +206,7 @@ impl Provider for AnthropicProvider {
                     "content_block_stop" => {
                         let index = required_u64(&value, "index")? as usize;
                         if let Some(kind) = block_types.remove(&index) {
-                            for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
+                            for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures) {
                                 yield event;
                             }
                         }
@@ -218,19 +225,11 @@ impl Provider for AnthropicProvider {
                     }
                     "message_stop" => {
                         for (index, kind) in std::mem::take(&mut block_types) {
-                            for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
+                            for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures) {
                                 yield event;
                             }
                         }
                         terminal = true;
-                        if !thinking_blocks.is_empty() {
-                            yield ModelEvent::ProviderReplayState(
-                                crate::model::ProviderReplayState {
-                                    provider_kind: "anthropic".into(),
-                                    value: json!({"blocks": std::mem::take(&mut thinking_blocks)}),
-                                },
-                            );
-                        }
                         if let Some(usage) = final_usage {
                             yield ModelEvent::Usage(usage);
                         }
@@ -247,15 +246,9 @@ impl Provider for AnthropicProvider {
             }
             if !terminal && finish.is_some() {
                 for (index, kind) in std::mem::take(&mut block_types) {
-                    for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
+                    for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures) {
                         yield event;
                     }
-                }
-                if !thinking_blocks.is_empty() {
-                    yield ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
-                        provider_kind: "anthropic".into(),
-                        value: json!({"blocks": std::mem::take(&mut thinking_blocks)}),
-                    });
                 }
                 if let Some(usage) = final_usage { yield ModelEvent::Usage(usage); }
                 terminal = true;
@@ -279,21 +272,26 @@ fn close_anthropic_block(
     kind: &str,
     thinking_text: &mut std::collections::HashMap<usize, String>,
     thinking_signatures: &mut std::collections::HashMap<usize, String>,
-    thinking_blocks: &mut Vec<Value>,
 ) -> Vec<ModelEvent> {
     match kind {
         "text" => vec![ModelEvent::TextEnd],
         "thinking" => {
             let thinking = thinking_text.remove(&index).unwrap_or_default();
             let signature = thinking_signatures.remove(&index).unwrap_or_default();
+            let mut events = vec![ModelEvent::ThinkingEnd];
             if !signature.is_empty() {
-                thinking_blocks.push(json!({
-                    "type": "thinking",
-                    "thinking": thinking,
-                    "signature": signature,
-                }));
+                events.push(ModelEvent::ProviderReplayState(
+                    crate::model::ProviderReplayState {
+                        provider_kind: "anthropic".into(),
+                        value: json!({"blocks": [{
+                            "type": "thinking",
+                            "thinking": thinking,
+                            "signature": signature,
+                        }]}),
+                    },
+                ));
             }
-            vec![ModelEvent::ThinkingEnd]
+            events
         }
         "tool_use" => vec![ModelEvent::ToolCallEnd { index }],
         _ => Vec::new(),
@@ -304,7 +302,12 @@ fn apply_model(body: &mut Value, model: &crate::model::ModelSpec) -> Result<()> 
     let object = body
         .as_object_mut()
         .ok_or_else(|| Error::Provider("Anthropic request body is not an object".into()))?;
-    if model.reasoning.enabled {
+    if let Some(budget) = model.thinking_budget_tokens {
+        object.insert(
+            "thinking".into(),
+            json!({"type":"enabled", "budget_tokens": budget}),
+        );
+    } else if model.reasoning.enabled {
         object.insert(
             "thinking".into(),
             json!({"type":"adaptive", "display":"summarized"}),
@@ -313,7 +316,27 @@ fn apply_model(body: &mut Value, model: &crate::model::ModelSpec) -> Result<()> 
     if let Some(effort) = &model.reasoning.effort {
         object.insert("output_config".into(), json!({"effort":effort}));
     }
-    Ok(())
+    if model.latency == crate::model::ModelLatency::Fast {
+        object.insert("speed".into(), json!("fast"));
+    }
+    validate_thinking_budget(body)
+}
+
+fn validate_thinking_budget(body: &Value) -> Result<()> {
+    if body.pointer("/thinking/type").and_then(Value::as_str) != Some("enabled") {
+        return Ok(());
+    }
+    let budget = body
+        .pointer("/thinking/budget_tokens")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::Config("Anthropic thinking budget must be an integer".into()))?;
+    let max_tokens = match body.get("max_tokens") {
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| Error::Config("Anthropic max_tokens must be an integer".into()))?,
+        None => DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
+    };
+    validate_anthropic_budget(budget, max_tokens)
 }
 
 fn merge_usage(total: &mut Usage, update: Usage) {
@@ -505,6 +528,164 @@ pub(crate) fn anthropic_usage(value: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_budget_selects_enabled_mode_instead_of_adaptive() {
+        let mut body = json!({});
+        let mut model = crate::model::ModelSpec::new("claude");
+        model.reasoning.enabled = true;
+        apply_model(&mut body, &model).unwrap();
+        assert_eq!(body["thinking"]["type"], "adaptive");
+
+        model.thinking_budget_tokens = Some(2048);
+        apply_model(&mut body, &model).unwrap();
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 2048);
+
+        model.latency = crate::model::ModelLatency::Fast;
+        apply_model(&mut body, &model).unwrap();
+        assert_eq!(body["speed"], "fast");
+    }
+
+    #[test]
+    fn thinking_budget_rejects_below_minimum_and_at_effective_maximum() {
+        let mut body = json!({"max_tokens": 4096});
+        let mut model = crate::model::ModelSpec::new("claude");
+        model.thinking_budget_tokens = Some(1023);
+        let error = apply_model(&mut body, &model).unwrap_err();
+        assert!(error.to_string().contains("at least 1024"));
+
+        model.thinking_budget_tokens = Some(4096);
+        let error = apply_model(&mut body, &model).unwrap_err();
+        assert!(error.to_string().contains("less than max_tokens (4096)"));
+    }
+
+    #[test]
+    fn thinking_budget_is_checked_after_extra_params_override_max_tokens() {
+        let mut body = json!({"max_tokens": 4096});
+        let mut model = crate::model::ModelSpec::new("claude");
+        model.thinking_budget_tokens = Some(2048);
+        apply_model(&mut body, &model).unwrap();
+        merge_extra_params(&mut body, &json!({"max_tokens": 1024})).unwrap();
+
+        let error = validate_thinking_budget(&body).unwrap_err();
+        assert!(error.to_string().contains("less than max_tokens (1024)"));
+    }
+
+    #[test]
+    fn thinking_block_replay_is_emitted_before_following_text() {
+        let mut thinking_text = std::collections::HashMap::from([(0, "plan".into())]);
+        let mut thinking_signatures = std::collections::HashMap::from([(0, "sig".into())]);
+
+        let events =
+            close_anthropic_block(0, "thinking", &mut thinking_text, &mut thinking_signatures);
+
+        assert!(matches!(events.first(), Some(ModelEvent::ThinkingEnd)));
+        let Some(ModelEvent::ProviderReplayState(state)) = events.get(1) else {
+            panic!("thinking block must be followed by its replay state");
+        };
+        assert_eq!(state.value["blocks"][0]["thinking"], "plan");
+        assert_eq!(state.value["blocks"][0]["signature"], "sig");
+    }
+
+    #[tokio::test]
+    async fn streamed_thinking_replay_precedes_following_text_block() {
+        use axum::{body::Body, http::header, http::Response, routing::post, Router};
+        let payload = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"next\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-2\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || async move {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(payload))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut model = crate::model::ModelSpec::new("claude-test");
+        model.max_output_tokens = Some(4096);
+        let invocation = crate::model::ModelInvocation {
+            call_id: "call-1".into(),
+            run_id: "run-1".into(),
+            conversation_id: "conv-1".into(),
+            provider_call_index: 0,
+            compaction: false,
+            prompt_cache_key: None,
+            request: crate::model::ModelRequest {
+                model,
+                prompt: crate::model::PromptSpec {
+                    instructions: String::new(),
+                    tools: Vec::new(),
+                },
+                history: Vec::new(),
+            },
+        };
+        let provider = AnthropicProvider::new(
+            reqwest::Client::new(),
+            ProviderConfig {
+                kind: crate::config::ProviderKind::Anthropic,
+                request_url: format!("http://{address}/v1/messages"),
+                api_key: "test-key".into(),
+                custom_headers: reqwest::header::HeaderMap::new(),
+                max_output_tokens: None,
+                request_timeout: std::time::Duration::from_secs(10),
+            },
+        );
+        let events = provider
+            .stream(invocation, tokio_util::sync::CancellationToken::new())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        use crate::cursor::inference::{
+            codec::inference_stream_response::Response as Wire, translate::ResponseTranslator,
+        };
+        let mut translator = ResponseTranslator::new(None);
+        let mut parts = Vec::new();
+        for event in events {
+            for frame in translator.translate(event) {
+                match frame.response {
+                    Some(Wire::ThinkingPart(part)) => parts.push((part.text, part.signature)),
+                    Some(Wire::TextPart(part)) if !part.text.is_empty() => {
+                        parts.push((part.text, None))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            parts,
+            [
+                ("plan".into(), None),
+                (String::new(), Some("sig".into())),
+                ("next".into(), None),
+                (String::new(), Some("sig-2".into())),
+                ("answer".into(), None),
+            ]
+        );
+    }
 
     #[test]
     fn cached_tokens_are_included_once_in_anthropic_context_input() {

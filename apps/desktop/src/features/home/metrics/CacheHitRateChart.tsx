@@ -7,11 +7,11 @@ const RADIUS = 63;
 const ARC_LENGTH = Math.PI * RADIUS;
 const ARC_PATH = `M ${100 - RADIUS} 70 A ${RADIUS} ${RADIUS} 0 0 1 ${100 + RADIUS} 70`;
 
-export function CacheHitRateChart({ rate, animationKey = 0 }: { rate: number; animationKey?: number }) {
-  const finiteRate = Number.isFinite(rate) ? rate : 0;
+export function CacheHitRateChart({ rate, animationKey = 0 }: { rate: number | null; animationKey?: number }) {
+  const finiteRate = rate !== null && Number.isFinite(rate) ? rate : 0;
   const percentage = Math.max(0, Math.min(100, finiteRate * 100));
   const [displayedPercentage, setDisplayedPercentage] = useState(0);
-  const label = Number.isFinite(rate) ? `${percentage.toFixed(2)}%` : "--";
+  const label = rate !== null && Number.isFinite(rate) ? `${percentage.toFixed(2)}%` : "--";
 
   useEffect(() => {
     setDisplayedPercentage(0);

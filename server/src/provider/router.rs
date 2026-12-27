@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_stream::try_stream;
 use futures_util::StreamExt;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -65,11 +66,18 @@ impl Provider for ProviderRouter {
                         routed.request.model.context_window_tokens = model.context_window_tokens;
                     }
                 }
-                routed.request.model.extra_params =
-                    super::request_template::render_json_strings(
-                        model.extra_params(),
-                        &invocation.conversation_id,
-                    );
+                let configured_extra_params = super::request_template::render_json_strings(
+                    model.extra_params(),
+                    &invocation.conversation_id,
+                );
+                let invocation_extra_params = super::request_template::render_json_strings(
+                    &routed.request.model.extra_params,
+                    &invocation.conversation_id,
+                );
+                routed.request.model.extra_params = merge_extra_params(
+                    configured_extra_params,
+                    invocation_extra_params,
+                );
                 routed.request.model.model_id = model.model_id.clone();
                 let recorder = start_recorder(&store, &routed, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;
                 let guard = recorder.cancel_on_drop();
@@ -199,6 +207,16 @@ fn event_name(event: &super::ModelEvent) -> &'static str {
     }
 }
 
+fn merge_extra_params(configured: Value, invocation: Value) -> Value {
+    match (configured, invocation) {
+        (Value::Object(mut configured), Value::Object(invocation)) => {
+            configured.extend(invocation);
+            Value::Object(configured)
+        }
+        (_, invocation) => invocation,
+    }
+}
+
 async fn start_recorder(
     store: &Store,
     invocation: &ModelInvocation,
@@ -320,10 +338,6 @@ pub(crate) fn custom_headers(
     Ok(headers)
 }
 
-pub fn build(config: &ProviderConfig) -> Result<Arc<dyn Provider>> {
-    build_inner(config, None, None)
-}
-
 fn build_observed(
     config: &ProviderConfig,
     recorder: CallRecorder,
@@ -379,6 +393,23 @@ mod tests {
             "cursor/cursor-conversation-id"
         );
         assert_eq!(template["x-opencode-session-id"], "{{SessionId}}");
+    }
+
+    #[test]
+    fn invocation_parameters_override_rendered_model_extra_params() {
+        let merged = merge_extra_params(
+            serde_json::json!({"temperature": 0.2, "session": "conversation-id"}),
+            serde_json::json!({"temperature": 0.8, "top_p": 0.9}),
+        );
+
+        assert_eq!(
+            merged,
+            serde_json::json!({
+                "temperature": 0.8,
+                "top_p": 0.9,
+                "session": "conversation-id"
+            })
+        );
     }
 
     #[tokio::test]

@@ -24,7 +24,7 @@ pub struct Store {
     pub(crate) detailed_logging: Arc<AtomicBool>,
 }
 
-const LEGACY_CLEANUP_MIGRATION_VERSION: i64 = 11;
+pub(super) const RECLAIM_KEY: &str = "vacuum_after_0011";
 
 impl Store {
     pub async fn connect(database_url: &str) -> Result<Self> {
@@ -42,8 +42,13 @@ impl Store {
             .max_connections(4)
             .connect_with(options)
             .await?;
-        let newly_applied = migrations::run(&pool, &database_path).await?;
-        if newly_applied.contains(&LEGACY_CLEANUP_MIGRATION_VERSION) && !newly_applied.contains(&1)
+        migrations::run(&pool, &database_path).await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM service_settings WHERE setting_key = ?)",
+        )
+        .bind(RECLAIM_KEY)
+        .fetch_one(&pool)
+        .await?
         {
             reclaim_after_migration(&pool, &database_path).await;
         }
@@ -106,7 +111,14 @@ async fn reclaim_after_migration(pool: &SqlitePool, database_path: &std::path::P
     let result: std::result::Result<(), sqlx::Error> = async {
         let mut connection = pool.acquire().await?;
         sqlx::query("VACUUM main").execute(&mut *connection).await?;
-        sqlx::query("PRAGMA main.wal_checkpoint(TRUNCATE)")
+        let busy = sqlx::query_scalar::<_, i64>("PRAGMA main.wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *connection)
+            .await?;
+        if busy != 0 {
+            return Err(sqlx::Error::Protocol("WAL checkpoint busy".into()));
+        }
+        sqlx::query("DELETE FROM service_settings WHERE setting_key = ?")
+            .bind(RECLAIM_KEY)
             .execute(&mut *connection)
             .await?;
         Ok(())
@@ -143,6 +155,55 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::model::{NewLlmCall, ProviderType};
+
+    #[tokio::test]
+    async fn failed_vacuum_retries_on_reopen_and_clears_pending_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let url = format!("sqlite://{}", path.display());
+        let store = Store::connect(&url).await.unwrap();
+        let pending =
+            "SELECT count(*) FROM service_settings WHERE setting_key = 'vacuum_after_0011'";
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(pending)
+                .fetch_one(store.pool())
+                .await
+                .unwrap(),
+            0
+        );
+        sqlx::query("INSERT INTO service_settings VALUES ('vacuum_after_0011','true',1)")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.pool.close().await;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        // SQLite rejects a real VACUUM on a read-only connection.
+        sqlx::query("PRAGMA query_only = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        reclaim_after_migration(&pool, &path).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(pending)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+        pool.close().await;
+        let reopened = Store::connect(&url).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(pending)
+                .fetch_one(reopened.pool())
+                .await
+                .unwrap(),
+            0
+        );
+    }
 
     #[tokio::test]
     async fn connecting_fails_active_calls_and_traces_left_by_a_stopped_process() {

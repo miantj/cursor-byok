@@ -181,7 +181,7 @@ impl CursorRelay {
                     let authority = authority.as_str().to_owned();
                     return match self.tunnel_connect_via_proxy(request, &authority).await {
                         Ok(response) => RequestOrResponse::Response(response),
-                        Err(request) => request.into(),
+                        Err(request) => (*request).into(),
                     };
                 }
             }
@@ -222,14 +222,14 @@ impl CursorRelay {
         &self,
         request: Request<Body>,
         authority: &str,
-    ) -> std::result::Result<Response<Body>, Request<Body>> {
+    ) -> std::result::Result<Response<Body>, Box<Request<Body>>> {
         let upstream_proxy = match self
             .clients
             .connect_proxy_for(authority, self.local_proxy_port)
             .await
         {
             Ok(Some(proxy)) => proxy,
-            Ok(None) => return Err(request),
+            Ok(None) => return Err(Box::new(request)),
             Err(error) => {
                 tracing::warn!(
                     %authority,
@@ -1132,7 +1132,9 @@ mod tests {
         let seen1 = seen1_rx.await.unwrap();
         let (head1, body1) = seen1.split_once("\r\n\r\n").unwrap();
         let head1_lower = head1.to_ascii_lowercase();
-        assert!(head1.starts_with("POST http://api2.cursor.sh/aiserver.v1.AiService/FixedBody HTTP/1.1\r\n"));
+        assert!(head1.starts_with(
+            "POST http://api2.cursor.sh/aiserver.v1.AiService/FixedBody HTTP/1.1\r\n"
+        ));
         assert!(head1_lower.contains("content-length: 5"), "{head1}");
         assert!(!head1_lower.contains("transfer-encoding:"), "{head1}");
         assert!(!head1_lower.contains("proxy-connection:"), "{head1}");
@@ -1164,7 +1166,10 @@ mod tests {
         let seen2 = seen2_rx.await.unwrap();
         let (head2, body2) = seen2.split_once("\r\n\r\n").unwrap();
         let head2_lower = head2.to_ascii_lowercase();
-        assert!(head2_lower.contains("transfer-encoding: chunked"), "{head2}");
+        assert!(
+            head2_lower.contains("transfer-encoding: chunked"),
+            "{head2}"
+        );
         assert!(!head2_lower.contains("content-length:"), "{head2}");
         assert_eq!(body2, "3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n");
         server.await.unwrap();

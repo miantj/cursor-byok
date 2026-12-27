@@ -22,10 +22,12 @@ export function resolveSystemLocale(
     ? navigator.languages
     : [navigator.language],
 ): Locale {
-  const normalized = languages[0]?.toLowerCase() ?? "";
-  if (normalized === "zh" || normalized.startsWith("zh-")) return "zh-CN";
-  if (normalized === "pt" || normalized.startsWith("pt-")) return "pt-BR";
-  if (normalized === "en" || normalized.startsWith("en-")) return "en-US";
+  for (const language of languages) {
+    const normalized = language.toLowerCase();
+    if (normalized === "zh" || normalized.startsWith("zh-")) return "zh-CN";
+    if (normalized === "pt" || normalized.startsWith("pt-")) return "pt-BR";
+    if (normalized === "en" || normalized.startsWith("en-")) return "en-US";
+  }
   return "en-US";
 }
 

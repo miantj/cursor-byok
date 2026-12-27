@@ -8,6 +8,12 @@ import styles from "./CallTable.module.scss";
 
 const value = (input: string | number | null) => input ?? "-";
 const milliseconds = (input: number | null) => input == null ? "-" : `${input} ms`;
+const callStatusLabel = (status: string) =>
+  status === "completed" ? t("已完成")
+    : status === "error" || status === "failed" ? t("失败")
+    : status === "running" ? t("进行中")
+    : status === "cancelled" ? t("已取消")
+    : status;
 
 export function CallTable({ calls, onDetails }: { calls: LlmCall[]; onDetails: (call: LlmCall) => void }) {
   const columns: DataTableColumn<LlmCall>[] = [
@@ -20,7 +26,7 @@ export function CallTable({ calls, onDetails }: { calls: LlmCall[]; onDetails: (
             .filter(Boolean)
             .join(" ")}
         >
-          {call.status}
+          {callStatusLabel(call.status)}
         </span>
       ),
     },
@@ -66,11 +72,6 @@ export function CallTable({ calls, onDetails }: { calls: LlmCall[]; onDetails: (
         call.route === "cursor_official" ? t("Cursor 官方") : "BYOK",
     },
 
-    // { key: "model_hash", header: "Model Hash", render: (call) => value(call.model_hash), title: (call) => call.model_hash ?? undefined },
-    // { key: "provider_type", header: t("供应商类型"), render: (call) => call.provider_type },
-    // { key: "provider_url", header: t("供应商地址"), render: (call) => call.provider_url, title: (call) => call.provider_url },
-    // { key: "request_type", header: t("最终请求类型"), render: (call) => call.request_type },
-    // { key: "request_url", header: t("最终请求地址"), render: (call) => call.request_url, title: (call) => call.request_url },
     {
       key: "finish_reason",
       header: "Finish Reason",

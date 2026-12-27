@@ -146,7 +146,7 @@ export function HomeMetrics({ data, refreshVersion = 0, startDate, endDate, onDa
       <div className={styles.metrics}>
         <article className={styles.metric}>
           <div className={styles.label}>{t("缓存命中率")}<InfoTooltip content={cacheTooltip} /></div>
-          <CacheHitRateChart rate={defaultCacheHitRate ?? 0} animationKey={refreshVersion} />
+          <CacheHitRateChart rate={defaultCacheHitRate} animationKey={refreshVersion} />
         </article>
         <article className={styles.metric}>
           <div className={styles.label}>{t("LLM 调用")}<InfoTooltip content={callsTooltip} /></div>

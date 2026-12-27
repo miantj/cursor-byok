@@ -41,6 +41,7 @@ export function CursorSettingsPage() {
   const [groupApiKeyDraft, setGroupApiKeyDraft] = useState("");
   const [groupSettingsBusy, setGroupSettingsBusy] = useState(false);
   const activeModelTests = useRef(new Map<string, { testId: string; controller: AbortController; cancelling: boolean }>());
+  const discoverSeq = useRef(0);
   const caReady = cursorHarness?.ca === "ready";
   const cursorTakenOver = cursorHarness?.settings_applied ?? false;
   const takeoverLabel = cursorTakenOver ? t("关闭接管Cursor") : t("开启接管Cursor");
@@ -64,14 +65,28 @@ export function CursorSettingsPage() {
     const status = await appStore.initializeCursorCa();
     if (status?.ca === "untrusted" && status.ca_install_command) setCaCommand(status.ca_install_command);
   };
+  const resetDiscovery = () => {
+    discoverSeq.current++;
+    setDiscovering(false);
+    setModelOptions([]);
+  };
+  const changeDraft = (next: CursorModelDraft) => {
+    if (draft && (draft.model.type !== next.model.type
+      || draft.model.base_url !== next.model.base_url
+      || draft.model.api_key !== next.model.api_key
+      || draft.model.custom_headers_enabled !== next.model.custom_headers_enabled
+      || draft.customHeadersText !== next.customHeadersText)) resetDiscovery();
+    setDraft(next);
+  };
   const openNew = () => {
     const next = emptyCursorModelDraft();
     next.model.sort_order = models.length + 1;
     setEditing(null);
-    setModelOptions([]);
+    resetDiscovery();
     setDraft(next);
   };
   const openEdit = (model: Model) => {
+    resetDiscovery();
     setEditing(model);
     setModelOptions([model.model_id]);
     setDraft({
@@ -84,6 +99,7 @@ export function CursorSettingsPage() {
   };
   const discover = async (): Promise<boolean> => {
     if (!draft) return false;
+    const seq = ++discoverSeq.current;
     setDiscovering(true);
     try {
       const custom_headers = parseHeaders(draft.customHeadersText);
@@ -94,13 +110,15 @@ export function CursorSettingsPage() {
         custom_headers_enabled: draft.model.custom_headers_enabled,
         custom_headers,
       });
+      if (seq !== discoverSeq.current) return false;
       setModelOptions([...new Set(result.models)]);
       return true;
     } catch (cause) {
+      if (seq !== discoverSeq.current) return false;
       message(errorText(cause));
       return false;
     } finally {
-      setDiscovering(false);
+      if (seq === discoverSeq.current) setDiscovering(false);
     }
   };
   const persist = async (): Promise<Model | null> => {
@@ -236,12 +254,18 @@ export function CursorSettingsPage() {
         if (input.group_name === (model.group_name ?? null)
           && input.base_url === model.base_url
           && input.api_key === model.api_key) continue;
-        await api.updateModel(model.model_hash, input);
+        const saved = await api.updateModel(model.model_hash, input);
+        // A URL or key change replaces the hash. Retry against the saved row.
+        setSettingsGroup((current) => current && ({
+          ...current,
+          models: current.models.map((item) => item.model_hash === model.model_hash ? saved : item),
+        }));
       }
       await appStore.refresh();
       setSettingsGroup(null);
     } catch (cause) {
       message(errorText(cause));
+      await appStore.refresh();
     } finally {
       setGroupSettingsBusy(false);
     }
@@ -328,9 +352,9 @@ export function CursorSettingsPage() {
     >
       <p>{t("关闭后将移除 Cursor 本地代理配置。如果你需要登陆官方账号，通常不需要关闭操作，推荐直接登陆你的账号即可(byok模型与官方账号的模型已支持无缝衔接)，是否继续关闭并清理代理？")}</p>
     </ConfirmDialog>
-    <Modal fullHeight open={draft !== null} title={editing ? t("编辑模型") : t("添加模型")} banner={draft && (editorTesting || editorTestState) ? <CursorModelTestResult state={editorTestState} testing={editorTesting} /> : undefined} busy={cursorBusy || savingAndTesting} onClose={() => { if (editing && editorTesting) void cancelModelTest(editing.model_hash); setDraft(null); setEditing(null); }} onSubmit={() => void save()} submitLabel={t("保存")} secondaryAction={<button type="button" className={controls.secondary} disabled={cursorBusy || savingAndTesting} onClick={() => void (editorTesting && editing ? cancelModelTest(editing.model_hash) : saveAndTest())}>{savingAndTesting ? t("处理中…") : editorTesting ? t("取消测试") : t("保存并测试")}</button>}>
+    <Modal fullHeight open={draft !== null} title={editing ? t("编辑模型") : t("添加模型")} banner={draft && (editorTesting || editorTestState) ? <CursorModelTestResult state={editorTestState} testing={editorTesting} /> : undefined} busy={cursorBusy || savingAndTesting} onClose={() => { if (editing && editorTesting) void cancelModelTest(editing.model_hash); resetDiscovery(); setDraft(null); setEditing(null); }} onSubmit={() => void save()} submitLabel={t("保存")} secondaryAction={<button type="button" className={controls.secondary} disabled={cursorBusy || savingAndTesting} onClick={() => void (editorTesting && editing ? cancelModelTest(editing.model_hash) : saveAndTest())}>{savingAndTesting ? t("处理中…") : editorTesting ? t("取消测试") : t("保存并测试")}</button>}>
       {draft && <>
-        <CursorModelEditor draft={draft} modelOptions={modelOptions} discovering={discovering} onChange={setDraft} onDiscover={discover} />
+        <CursorModelEditor draft={draft} modelOptions={modelOptions} discovering={discovering} onChange={changeDraft} onDiscover={discover} />
       </>}
     </Modal>
     <ConfirmDialog open={caCommand !== null} title={t("安装本地 CA")} cancelLabel={t("关闭")} confirmLabel={t("打开终端")} onCancel={() => setCaCommand(null)} onConfirm={openCaTerminal}>
@@ -380,6 +404,10 @@ function draftInput(draft: CursorModelDraft): ModelInput {
   if (!model.display_name || !model.base_url || !model.api_key || !model.tooltip_data || !model.model_id) throw new Error(t("服务器地址或完整请求 URL、API Key、模型名称、显示名称和备注不能为空"));
   for (const [label, value] of [[t("上下文窗口 Token"), model.context_window_tokens], [t("最大输出 Token"), model.type === "openai" ? model.max_completion_tokens : model.anthropic_max_tokens], [t("思考预算 Token"), model.thinking_budget_tokens]] as const) {
     if (value !== null && (!Number.isSafeInteger(value) || value <= 0)) throw new Error(t("{label} 必须是大于 0 的整数", { label }));
+  }
+  const budget = model.thinking_budget_tokens;
+  if (model.type === "anthropic" && budget !== null && (budget < 1024 || budget >= (model.anthropic_max_tokens ?? 65_000))) {
+    throw new Error(t("思考预算至少为 1024，且必须小于最大输出 Token（默认 65000）"));
   }
   return model;
 }

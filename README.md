@@ -97,7 +97,7 @@ See the [release roadmap](https://github.com/leookun/cursor-byok/discussions/32)
 
 ## Development and Contributing
 
-Issues and pull requests are welcome. See the [Contributing Guide](./CONTRIBUTING_EN.md) for prerequisites, build commands, project structure, and contribution guidelines.
+Issues and pull requests are welcome. Run `make check` before submitting changes. See [README-CN.md](./README-CN.md) for local development commands.
 
 ## Contributors
 

@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { api, type CursorHarnessStatus, type LlmCall, type Model, type ModelInput, type Overview, type PortSettings, type TokenPricingSettings } from "../api";
+import { api, type CursorHarnessStatus, type LlmCall, type Model, type ModelInput, type PortSettings, type TokenPricingSettings } from "../api";
 import { applyTheme, isThemeId, type ThemeId } from "../theme/theme";
 
 export const DEFAULT_TOKEN_PRICING: TokenPricingSettings = {
@@ -12,7 +12,6 @@ export const DEFAULT_TOKEN_PRICING: TokenPricingSettings = {
 export type AppSnapshot = {
   models: Model[];
   calls: LlmCall[];
-  overview: Overview;
   detailed: boolean;
   ports: PortSettings;
   pricing: TokenPricingSettings;
@@ -21,6 +20,7 @@ export type AppSnapshot = {
   theme: ThemeId;
   cursorHarness: CursorHarnessStatus | null;
   cursorBusy: boolean;
+  dataEpoch: number;
 };
 
 const savedTheme = (): ThemeId => {
@@ -31,22 +31,6 @@ const savedTheme = (): ThemeId => {
 let snapshot: AppSnapshot = {
   models: [],
   calls: [],
-  overview: {
-    metrics: {
-      llm_calls: 0,
-      successful_calls: 0,
-      failed_calls: 0,
-      token_usage: 0,
-      prompt_tokens: 0,
-      input_tokens: 0,
-      cache_read_tokens: 0,
-      cache_write_tokens: 0,
-      output_tokens: 0,
-    },
-    model_token_usage: [],
-    token_usage_granularity: "day",
-    token_usage_series: [],
-  },
   detailed: false,
   ports: { proxy_port: 0, service_port: 0 },
   pricing: DEFAULT_TOKEN_PRICING,
@@ -55,6 +39,7 @@ let snapshot: AppSnapshot = {
   theme: savedTheme(),
   cursorHarness: null,
   cursorBusy: false,
+  dataEpoch: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -74,6 +59,9 @@ async function perform(task: () => Promise<void>) {
 }
 
 let refreshSeq = 0;
+let callsSeq = 0;
+let appliedCallsSeq = 0;
+let portsRevision = 0;
 
 export const appStore = {
   subscribe(listener: () => void) {
@@ -84,19 +72,30 @@ export const appStore = {
 
   async refresh() {
     const seq = ++refreshSeq;
+    const portsAtStart = portsRevision;
+    const callSeq = ++callsSeq;
     update({ busy: true, error: null });
     try {
-      const [models, calls, overview, settings, ports, pricing, cursorHarness] = await Promise.all([
+      const [models, calls, settings, ports, pricing, cursorHarness] = await Promise.all([
         api.models(),
         api.calls(),
-        api.overview(),
         api.observability(),
         api.ports(),
         api.pricingSettings(),
         api.cursorHarness(),
       ]);
       if (seq !== refreshSeq) return;
-      update({ models, calls, overview, detailed: settings.detailed, ports, pricing, cursorHarness });
+      const applyCalls = callSeq > appliedCallsSeq;
+      if (applyCalls) appliedCallsSeq = callSeq;
+      update({
+        models,
+        detailed: settings.detailed,
+        ...(portsAtStart === portsRevision ? { ports } : {}),
+        pricing,
+        cursorHarness,
+        dataEpoch: snapshot.dataEpoch + 1,
+        ...(applyCalls ? { calls } : {}),
+      });
     } catch (cause) {
       if (seq !== refreshSeq) return;
       update({ error: cause instanceof Error ? cause.message : String(cause) });
@@ -194,9 +193,14 @@ export const appStore = {
   },
 
   async refreshCalls() {
+    const callSeq = ++callsSeq;
     try {
-      update({ calls: await api.calls() });
+      const calls = await api.calls();
+      if (callSeq <= appliedCallsSeq) return;
+      appliedCallsSeq = callSeq;
+      update({ calls });
     } catch (cause) {
+      if (callSeq !== callsSeq) return;
       update({ error: cause instanceof Error ? cause.message : String(cause) });
     }
   },
@@ -210,7 +214,9 @@ export const appStore = {
   async updatePorts(ports: PortSettings) {
     try {
       update({ error: null });
-      update({ ports: await api.setPorts(ports) });
+      const saved = await api.setPorts(ports);
+      portsRevision++;
+      update({ ports: saved });
       return true;
     } catch (cause) {
       update({ error: cause instanceof Error ? cause.message : String(cause) });

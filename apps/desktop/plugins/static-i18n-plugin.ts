@@ -74,17 +74,19 @@ interface BabelCallPath {
   scope: { getBinding(name: string): unknown }
 }
 
-enum MessageKind {
-  Text = "text",
-  Template = "template",
-}
+const MessageKind = {
+  Text: "text",
+  Template: "template",
+} as const
+type MessageKind = (typeof MessageKind)[keyof typeof MessageKind]
 
-enum BabelNodeType {
-  Identifier = "Identifier",
-  StringLiteral = "StringLiteral",
-  ObjectExpression = "ObjectExpression",
-  ObjectProperty = "ObjectProperty",
-}
+const BabelNodeType = {
+  Identifier: "Identifier",
+  StringLiteral: "StringLiteral",
+  ObjectExpression: "ObjectExpression",
+  ObjectProperty: "ObjectProperty",
+} as const
+type BabelNodeType = (typeof BabelNodeType)[keyof typeof BabelNodeType]
 
 function hashMessageID(message: string): string {
   return createHash("sha256").update(message).digest("hex").slice(0, 16)

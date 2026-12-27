@@ -69,7 +69,7 @@ pub enum BidiAppendRoute {
 pub enum SseRoute {
     Byok(axum::response::Response<axum::body::Body>),
     Official(OfficialSseTrace),
-    Passthrough,
+    Conflict,
 }
 
 pub struct OfficialSseTrace {
@@ -130,6 +130,10 @@ impl Drop for OfficialSseCleanup {
 }
 
 enum SseSession {
+    Pending {
+        created_at: tokio::time::Instant,
+        owner: Arc<()>,
+    },
     Byok {
         in_tx: mpsc::Sender<Result<Bytes, ProxyError>>,
         out_rx: Option<mpsc::Receiver<Result<Bytes, ProxyError>>>,
@@ -178,13 +182,29 @@ impl RunInferenceService {
             Upstream(CursorTraceRecorder),
         }
         let existing = {
-            let sessions = self
+            let mut sessions = self
                 .sse_sessions
                 .lock()
                 .expect("RunInference SSE sessions lock poisoned");
+            prune_stale_upstream_sessions(&mut sessions, tokio::time::Instant::now());
             match sessions.get(request_id)? {
                 SseSession::Upstream { trace, .. } => Existing::Upstream(trace.clone()),
                 SseSession::Byok { in_tx, .. } => Existing::Byok(in_tx.clone()),
+                SseSession::Pending { .. } => {
+                    let trace = self.start_trace(Some(request_id), None, "cursor_official", None);
+                    trace.request(encode_raw_connect_frame(0, payload));
+                    sessions.insert(
+                        request_id.to_owned(),
+                        SseSession::Upstream {
+                            unclaimed_since: Some(tokio::time::Instant::now()),
+                            trace: trace.clone(),
+                        },
+                    );
+                    drop(sessions);
+                    self.spawn_unclaimed_upstream_cleanup(request_id, trace);
+                    self.sse_notify.notify_waiters();
+                    return Some(BidiAppendRoute::ForwardUpstream);
+                }
             }
         };
         let frame = encode_raw_connect_frame(0, payload);
@@ -214,75 +234,83 @@ impl RunInferenceService {
         if run_request.conversation_id.is_empty() || requested_model.model_id.is_empty() {
             return BidiAppendRoute::NotRunInference;
         }
+        // The route may be claimed by an SSE timeout while SQLite is busy.
+        // Only the exact pending entry created here can start local inference.
+        let owner = Arc::new(());
+        let reserved = {
+            let mut sessions = self
+                .sse_sessions
+                .lock()
+                .expect("RunInference SSE sessions lock poisoned");
+            prune_stale_upstream_sessions(&mut sessions, tokio::time::Instant::now());
+            match sessions.entry(request_id.to_owned()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(SseSession::Pending {
+                        created_at: tokio::time::Instant::now(),
+                        owner: owner.clone(),
+                    });
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            }
+        };
+        if !reserved {
+            return self
+                .try_route_existing_bidi_append(request_id, payload)
+                .await
+                .unwrap_or(BidiAppendRoute::ForwardUpstream);
+        }
+
         let matched = match self.find_byok_model(&requested_model.model_id).await {
             Ok(model) => model,
             Err(error) => {
                 tracing::error!(%error, request_id, "failed looking up BYOK model for RunInferenceSSE");
-                return BidiAppendRoute::ForwardUpstream;
+                None
             }
         };
-        let Some(model) = matched else {
-            let trace = self.start_trace(
-                Some(request_id),
-                Some(&run_request.conversation_id),
-                "cursor_official",
-                Some(&requested_model.model_id),
-            );
-            trace.request(encode_raw_connect_frame(0, payload));
-            tracing::debug!(
-                request_id = trace.request_id(),
-                client_request_id = request_id,
-                conversation_id = %run_request.conversation_id,
-                model_id = %requested_model.model_id,
-                "routing Cursor RunInference (http1_sse) to official upstream"
-            );
+        let frame = encode_raw_connect_frame(0, payload);
+        let (model, trace, in_rx, byte_tx, session_in_tx) = {
             let mut sessions = self
                 .sse_sessions
                 .lock()
                 .expect("RunInference SSE sessions lock poisoned");
-            prune_stale_upstream_sessions(&mut sessions);
-            sessions.insert(
-                request_id.to_owned(),
-                SseSession::Upstream {
-                    unclaimed_since: Some(tokio::time::Instant::now()),
-                    trace: trace.clone(),
-                },
-            );
-            drop(sessions);
-            let sessions = self.sse_sessions.clone();
-            let key = request_id.to_owned();
-            tokio::spawn(async move {
-                tokio::time::sleep(UPSTREAM_SSE_TTL).await;
-                let mut sessions = sessions
-                    .lock()
-                    .expect("RunInference SSE sessions lock poisoned");
-                if matches!(
-                    sessions.get(&key),
-                    Some(SseSession::Upstream {
-                        unclaimed_since: Some(_),
-                        trace: current,
-                    }) if current.same_trace(&trace)
-                ) {
-                    sessions.remove(&key);
-                    trace.finish("cancelled", None);
+            match sessions.get(request_id) {
+                Some(SseSession::Pending { owner: current, .. })
+                    if Arc::ptr_eq(current, &owner) => {}
+                Some(SseSession::Upstream { trace, .. }) => {
+                    trace.request(frame);
+                    return BidiAppendRoute::ForwardUpstream;
                 }
-            });
-            self.sse_notify.notify_waiters();
-            return BidiAppendRoute::ForwardUpstream;
-        };
-
-        let trace = self.start_local_trace(Some(request_id), &run_request, &model, "http1_sse");
-        trace.request(encode_raw_connect_frame(0, payload));
-        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
-        let (byte_tx, byte_rx) =
-            mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
-        let session_in_tx = in_tx.downgrade();
-        {
-            let mut sessions = self
-                .sse_sessions
-                .lock()
-                .expect("RunInference SSE sessions lock poisoned");
-            prune_stale_upstream_sessions(&mut sessions);
+                // An expired lookup must not affect a newer session with the same ID.
+                _ => return BidiAppendRoute::ForwardUpstream,
+            }
+            let Some(model) = matched else {
+                let trace = self.start_trace(
+                    Some(request_id),
+                    Some(&run_request.conversation_id),
+                    "cursor_official",
+                    Some(&requested_model.model_id),
+                );
+                trace.request(frame);
+                sessions.insert(
+                    request_id.to_owned(),
+                    SseSession::Upstream {
+                        unclaimed_since: Some(tokio::time::Instant::now()),
+                        trace: trace.clone(),
+                    },
+                );
+                drop(sessions);
+                self.spawn_unclaimed_upstream_cleanup(request_id, trace);
+                self.sse_notify.notify_waiters();
+                return BidiAppendRoute::ForwardUpstream;
+            };
+            let trace = self.start_local_trace(Some(request_id), &run_request, &model, "http1_sse");
+            trace.request(frame);
+            let (in_tx, in_rx) =
+                mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
+            let (byte_tx, byte_rx) =
+                mpsc::channel::<Result<Bytes, ProxyError>>(STREAM_CHANNEL_CAPACITY);
+            let session_in_tx = in_tx.downgrade();
             sessions.insert(
                 request_id.to_owned(),
                 SseSession::Byok {
@@ -290,7 +318,8 @@ impl RunInferenceService {
                     out_rx: Some(byte_rx),
                 },
             );
-        }
+            (model, trace, in_rx, byte_tx, session_in_tx)
+        };
         self.sse_notify.notify_waiters();
         self.start_byok_tasks(
             model,
@@ -309,54 +338,99 @@ impl RunInferenceService {
         let deadline = tokio::time::Instant::now() + SSE_ROUTE_WAIT;
         loop {
             let notified = self.sse_notify.notified();
-            {
-                let mut sessions = self
-                    .sse_sessions
-                    .lock()
-                    .expect("RunInference SSE sessions lock poisoned");
-                match sessions.get_mut(request_id) {
-                    Some(SseSession::Upstream {
-                        unclaimed_since,
-                        trace,
-                    }) => {
-                        if unclaimed_since.take().is_none() {
-                            return SseRoute::Passthrough;
-                        }
-                        let trace = trace.clone();
-                        return SseRoute::Official(OfficialSseTrace {
-                            cleanup: Some(OfficialSseCleanup {
-                                sessions: self.sse_sessions.clone(),
-                                key: request_id.to_owned(),
-                                trace: trace.clone(),
-                            }),
-                            trace,
-                        });
-                    }
-                    Some(SseSession::Byok { out_rx, .. }) => {
-                        let Some(rx) = out_rx.take() else {
-                            return SseRoute::Passthrough;
-                        };
-                        let stream = ReceiverStream::new(rx).map(|item| {
-                            item.map_err(|error| std::io::Error::other(error.to_string()))
-                        });
-                        let response = axum::response::Response::builder()
-                            .status(axum::http::StatusCode::OK)
-                            .header(
-                                axum::http::header::CONTENT_TYPE,
-                                "application/connect+proto",
-                            )
-                            .header("x-cursor-agent-transport-mode", "http1_sse")
-                            .body(axum::body::Body::from_stream(stream))
-                            .expect("static RunInferenceSSE response");
-                        return SseRoute::Byok(response);
-                    }
-                    None => {}
-                }
+            if let Some(route) = self.try_take_sse_route(request_id, false) {
+                return route;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return SseRoute::Passthrough;
+                return self
+                    .try_take_sse_route(request_id, true)
+                    .expect("timed out SSE route must be claimable");
             }
         }
+    }
+
+    fn try_take_sse_route(&self, request_id: &str, claim_official: bool) -> Option<SseRoute> {
+        let mut sessions = self
+            .sse_sessions
+            .lock()
+            .expect("RunInference SSE sessions lock poisoned");
+        prune_stale_upstream_sessions(&mut sessions, tokio::time::Instant::now());
+        match sessions.get_mut(request_id) {
+            Some(SseSession::Upstream {
+                unclaimed_since,
+                trace,
+            }) => {
+                if unclaimed_since.take().is_none() {
+                    return Some(SseRoute::Conflict);
+                }
+                Some(SseRoute::Official(
+                    self.official_sse_trace(request_id, trace.clone()),
+                ))
+            }
+            Some(SseSession::Byok { out_rx, .. }) => {
+                let Some(rx) = out_rx.take() else {
+                    return Some(SseRoute::Conflict);
+                };
+                let stream = ReceiverStream::new(rx)
+                    .map(|item| item.map_err(|error| std::io::Error::other(error.to_string())));
+                let response = axum::response::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .header(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/connect+proto",
+                    )
+                    .header("x-cursor-agent-transport-mode", "http1_sse")
+                    .body(axum::body::Body::from_stream(stream))
+                    .expect("static RunInference SSE response");
+                Some(SseRoute::Byok(response))
+            }
+            Some(SseSession::Pending { .. }) | None if !claim_official => None,
+            Some(SseSession::Pending { .. }) | None => {
+                let trace = self.start_trace(Some(request_id), None, "cursor_official", None);
+                sessions.insert(
+                    request_id.to_owned(),
+                    SseSession::Upstream {
+                        unclaimed_since: None,
+                        trace: trace.clone(),
+                    },
+                );
+                Some(SseRoute::Official(
+                    self.official_sse_trace(request_id, trace),
+                ))
+            }
+        }
+    }
+
+    fn official_sse_trace(&self, request_id: &str, trace: CursorTraceRecorder) -> OfficialSseTrace {
+        OfficialSseTrace {
+            cleanup: Some(OfficialSseCleanup {
+                sessions: self.sse_sessions.clone(),
+                key: request_id.to_owned(),
+                trace: trace.clone(),
+            }),
+            trace,
+        }
+    }
+
+    fn spawn_unclaimed_upstream_cleanup(&self, request_id: &str, trace: CursorTraceRecorder) {
+        let sessions = self.sse_sessions.clone();
+        let key = request_id.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(UPSTREAM_SSE_TTL).await;
+            let mut sessions = sessions
+                .lock()
+                .expect("RunInference SSE sessions lock poisoned");
+            if matches!(
+                sessions.get(&key),
+                Some(SseSession::Upstream {
+                    unclaimed_since: Some(_),
+                    trace: current,
+                }) if current.same_trace(&trace)
+            ) {
+                sessions.remove(&key);
+                trace.finish("cancelled", None);
+            }
+        });
     }
 
     pub async fn handle(&self, request: Request<ProxyBody>) -> Response<ProxyBody> {
@@ -991,15 +1065,17 @@ async fn run_byok_session(
             });
 
     let ready = RunInferenceRunReady {
-        resolved_model: Some(resolved_model),
+        resolved_model: Some(resolved_model.clone()),
         supports_self_summary: true,
         routed_model_display_name: Some(model.display_name.clone()),
         prompt_model_metadata: Some(RunInferencePromptModelMetadata {
             vendor: model.model_type.as_str().into(),
             prompt_version: "latest".into(),
-            agent_token_limit: Some(resolved_context_window_tokens(model.context_window_tokens)),
+            agent_token_limit: Some(resolved_context_window_tokens(
+                selected_context_window_tokens(&model, &resolved_model),
+            )),
             persona: "anonymous".into(),
-            effort_level: normalize_effort_level(model.reasoning_effort.as_deref()),
+            effort_level: normalize_effort_level(selected_effort(&model, &resolved_model)),
             supports_assistant_message_prefill: false,
             enable_line_numbers: true,
             self_identity_name: model.display_name.clone(),
@@ -1049,6 +1125,7 @@ async fn run_byok_session(
                     payload,
                     &provider,
                     &model,
+                    &resolved_model,
                     &run_id,
                     &conversation_id,
                     prompt_cache_key.as_deref(),
@@ -1140,6 +1217,7 @@ async fn handle_client_frame(
     payload: Bytes,
     provider: &Arc<dyn Provider>,
     model: &ModelConfig,
+    requested_model: &InferenceRequestedModel,
     run_id: &str,
     conversation_id: &str,
     prompt_cache_key: Option<&str>,
@@ -1211,10 +1289,12 @@ async fn handle_client_frame(
             let run_id = run_id.to_owned();
             let conversation_id = conversation_id.to_owned();
             let prompt_cache_key = prompt_cache_key.map(str::to_owned);
+            let requested_model = requested_model.clone();
             tokio::spawn(async move {
                 execute_invocation(
                     provider,
                     model,
+                    requested_model,
                     run_id,
                     conversation_id,
                     base_call_id,
@@ -1265,6 +1345,7 @@ async fn handle_client_frame(
 async fn execute_invocation(
     provider: Arc<dyn Provider>,
     model: ModelConfig,
+    requested_model: InferenceRequestedModel,
     run_id: String,
     conversation_id: String,
     base_call_id: String,
@@ -1371,8 +1452,10 @@ async fn execute_invocation(
             prompt_cache_key.as_deref(),
             &model,
             &request,
+            Some(&requested_model),
         );
-        let mut translator = ResponseTranslator::new(model.context_window_tokens);
+        let mut translator =
+            ResponseTranslator::new(invocation.request.model.context_window_tokens);
         let mut stream = provider.stream(invocation, (*cancel).clone());
         let mut output_sent = false;
 
@@ -1514,9 +1597,16 @@ async fn execute_invocation(
         .await;
 }
 
-fn prune_stale_upstream_sessions(sessions: &mut HashMap<String, SseSession>) {
-    let now = tokio::time::Instant::now();
+fn prune_stale_upstream_sessions(
+    sessions: &mut HashMap<String, SseSession>,
+    now: tokio::time::Instant,
+) {
     sessions.retain(|_, session| match session {
+        SseSession::Pending { created_at, .. }
+            if now.duration_since(*created_at) >= UPSTREAM_SSE_TTL =>
+        {
+            false
+        }
         SseSession::Upstream {
             unclaimed_since: Some(created_at),
             trace,
@@ -1535,6 +1625,33 @@ fn normalize_effort_level(effort: Option<&str>) -> Option<String> {
         "low" | "medium" | "high" | "extra-high" | "xhigh" | "max"
     )
     .then(|| effort.to_owned())
+}
+
+fn selected_effort<'a>(
+    model: &'a ModelConfig,
+    requested: &'a InferenceRequestedModel,
+) -> Option<&'a str> {
+    requested
+        .parameters
+        .iter()
+        .find(|parameter| parameter.id == "reasoning" && !parameter.value.is_empty())
+        .map(|parameter| parameter.value.as_str())
+        .or(match model.model_type {
+            crate::model::ModelType::OpenAi => model.reasoning_effort.as_deref(),
+            crate::model::ModelType::Anthropic => model.anthropic_thinking_effort.as_deref(),
+        })
+}
+
+fn selected_context_window_tokens(
+    model: &ModelConfig,
+    requested: &InferenceRequestedModel,
+) -> Option<u64> {
+    requested
+        .parameters
+        .iter()
+        .find(|parameter| parameter.id == "context")
+        .and_then(|parameter| crate::model::parse_token_count(&parameter.value))
+        .or(model.context_window_tokens)
 }
 
 fn remove_active_if_current(
@@ -2362,6 +2479,113 @@ mod tests {
         assert!(matches!(msg.message, Some(ServerMsg::RunReady(_))));
     }
 
+    #[tokio::test]
+    async fn sse_timeout_passthrough_keeps_late_bidi_append_on_official_upstream() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let SseRoute::Official(official) = service.take_sse_route("req-late").await else {
+            panic!("timed-out SSE must claim the official route");
+        };
+        // Only unclaimed sessions expire. Simulate pruning well beyond the TTL.
+        prune_stale_upstream_sessions(
+            &mut service.sse_sessions.lock().unwrap(),
+            tokio::time::Instant::now() + UPSTREAM_SSE_TTL * 2,
+        );
+        assert!(matches!(
+            service.take_sse_route("req-late").await,
+            SseRoute::Conflict
+        ));
+        assert!(matches!(
+            service
+                .try_start_bidi_append("req-late", &start.encode_to_vec())
+                .await,
+            BidiAppendRoute::ForwardUpstream
+        ));
+        drop(official);
+    }
+
+    #[tokio::test]
+    async fn sse_route_timeout_wins_over_a_model_lookup_waiting_for_the_pool() {
+        check_blocked_lookup(false).await;
+    }
+
+    #[tokio::test]
+    async fn closed_official_sse_cannot_be_reopened_by_a_stale_lookup() {
+        check_blocked_lookup(true).await;
+    }
+
+    async fn check_blocked_lookup(close_first: bool) {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let mut held_connections = Vec::new();
+        for _ in 0..4 {
+            held_connections.push(service.store.pool().acquire().await.unwrap());
+        }
+
+        let request_id = "req-db-wait";
+        let payload = start.encode_to_vec();
+        let lookup = {
+            let service = service.clone();
+            tokio::spawn(async move { service.try_start_bidi_append(request_id, &payload).await })
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                if matches!(
+                    service.sse_sessions.lock().unwrap().get(request_id),
+                    Some(SseSession::Pending { .. })
+                ) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("model lookup did not publish a pending route");
+
+        let SseRoute::Official(official) = service.take_sse_route(request_id).await else {
+            panic!("the SSE timeout must claim the official route");
+        };
+        let mut official = Some(official);
+        if close_first {
+            drop(official.take());
+        }
+        drop(held_connections);
+        assert!(matches!(
+            lookup.await.unwrap(),
+            BidiAppendRoute::ForwardUpstream
+        ));
+        drop(official);
+        assert!(!service
+            .sse_sessions
+            .lock()
+            .unwrap()
+            .contains_key(request_id));
+    }
+
+    #[tokio::test]
+    async fn duplicate_sse_cannot_hijack_an_active_byok_bidi_route() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let request_id = "req-duplicate-sse";
+        assert!(matches!(
+            service
+                .try_start_bidi_append(request_id, &start.encode_to_vec())
+                .await,
+            BidiAppendRoute::Handled
+        ));
+        let SseRoute::Byok(response) = service.take_sse_route(request_id).await else {
+            panic!("expected the first SSE request to claim BYOK");
+        };
+        assert!(matches!(
+            service.take_sse_route(request_id).await,
+            SseRoute::Conflict
+        ));
+        assert!(matches!(
+            service
+                .try_route_existing_bidi_append(request_id, &finish_message(false).encode_to_vec())
+                .await,
+            Some(BidiAppendRoute::Handled)
+        ));
+        drop(response);
+    }
+
     async fn wait_for_trace(
         store: &Store,
         request_id: &str,
@@ -2772,6 +2996,49 @@ mod tests {
     async fn run_ready_uses_default_context_window_when_model_limit_is_unset() {
         let mut model = test_model();
         model.context_window_tokens = None;
+        assert_ready_metadata(
+            model,
+            vec![],
+            crate::cursor::inference::translate::DEFAULT_CONTEXT_WINDOW_TOKENS,
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_run_ready_reports_saved_and_selected_effort_and_context() {
+        let mut model = test_model();
+        model.model_type = ModelType::Anthropic;
+        model.anthropic_thinking_effort = Some("xhigh".into());
+        assert_ready_metadata(model.clone(), vec![], 128_000, Some("xhigh")).await;
+        assert_ready_metadata(
+            model,
+            vec![("context", "1m"), ("reasoning", "low")],
+            1_000_000,
+            Some("low"),
+        )
+        .await;
+    }
+
+    async fn assert_ready_metadata(
+        model: ModelConfig,
+        params: Vec<(&str, &str)>,
+        expected_limit: i32,
+        expected_effort: Option<&str>,
+    ) {
+        let requested_model = InferenceRequestedModel {
+            model_id: model.model_hash.clone(),
+            parameters: params
+                .into_iter()
+                .map(
+                    |(id, value)| crate::cursor::inference::codec::InferenceModelParameterValue {
+                        id: id.into(),
+                        value: value.into(),
+                    },
+                )
+                .collect(),
+            ..Default::default()
+        };
 
         let (msg_tx, msg_rx) = mpsc::channel(16);
         let (tx, mut rx) = mpsc::channel(16);
@@ -2786,6 +3053,7 @@ mod tests {
             model,
             RunInferenceRunRequest {
                 conversation_id: "conv-default-ctx".into(),
+                requested_model: Some(requested_model),
                 ..Default::default()
             },
             1,
@@ -2797,7 +3065,7 @@ mod tests {
         ));
 
         let mut decoder = ConnectFrameDecoder::default();
-        let mut limit = None;
+        let mut metadata = None;
         while let Some(chunk) = rx.recv().await {
             decoder.push(&chunk.unwrap());
             while let Some((flags, body)) = decoder.next_frame().unwrap() {
@@ -2806,18 +3074,15 @@ mod tests {
                 }
                 let msg = RunInferenceServerMessage::decode(body).unwrap();
                 if let Some(ServerMsg::RunReady(ready)) = msg.message {
-                    limit = ready
-                        .prompt_model_metadata
-                        .and_then(|m| m.agent_token_limit);
+                    metadata = ready.prompt_model_metadata;
                 }
             }
         }
         session.await.unwrap();
         writer.await.unwrap();
-        assert_eq!(
-            limit,
-            Some(crate::cursor::inference::translate::DEFAULT_CONTEXT_WINDOW_TOKENS)
-        );
+        let metadata = metadata.expect("missing RunReady prompt model metadata");
+        assert_eq!(metadata.agent_token_limit, Some(expected_limit));
+        assert_eq!(metadata.effort_level.as_deref(), expected_effort);
     }
 
     #[tokio::test]
@@ -3140,7 +3405,10 @@ mod tests {
         writer.await.unwrap();
 
         let recorded = events.lock().unwrap().clone();
-        assert_eq!(recorded, vec!["start:inv-0", "first_event:inv-0", "start:inv-1"]);
+        assert_eq!(
+            recorded,
+            vec!["start:inv-0", "first_event:inv-0", "start:inv-1"]
+        );
     }
 
     #[tokio::test]

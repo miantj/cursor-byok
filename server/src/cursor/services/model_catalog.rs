@@ -306,7 +306,14 @@ pub async fn available_models(
         models: models.iter().map(available_model).collect(),
     }
     .encode_to_vec();
-    forward_or_cached_merge(&proxy, request, available_models_cache(), local, "AvailableModels").await
+    forward_or_cached_merge(
+        &proxy,
+        request,
+        available_models_cache(),
+        local,
+        "AvailableModels",
+    )
+    .await
 }
 
 pub async fn usable_models(
@@ -323,12 +330,17 @@ pub async fn usable_models(
         models: models.iter().map(usable_model).collect(),
     }
     .encode_to_vec();
-    forward_or_cached_merge(&proxy, request, usable_models_cache(), local, "GetUsableModels").await
+    forward_or_cached_merge(
+        &proxy,
+        request,
+        usable_models_cache(),
+        local,
+        "GetUsableModels",
+    )
+    .await
 }
 
-pub async fn default_model_for_cli(
-    State(state): State<CursorState>,
-) -> Result<Response<Body>> {
+pub async fn default_model_for_cli(State(state): State<CursorState>) -> Result<Response<Body>> {
     let models = state.store().models().await?;
     let preferred = latest_preferred_model_hash(&state).await;
     Ok(local_response(
@@ -347,9 +359,7 @@ pub async fn default_model(State(state): State<CursorState>) -> Result<Response<
     ))
 }
 
-pub async fn default_model_nudge(
-    State(state): State<CursorState>,
-) -> Result<Response<Body>> {
+pub async fn default_model_nudge(State(state): State<CursorState>) -> Result<Response<Body>> {
     let models = state.store().models().await?;
     Ok(local_response(
         default_model_nudge_response(&models).encode_to_vec(),
@@ -449,9 +459,7 @@ async fn forward_or_cached_merge(
             store_cached_upstream(cache, &upstream);
             merge_response(upstream, local)
         }
-        Ok(upstream) => {
-            merge_with_cache_fallback(cache, Some(upstream.status), local, endpoint)
-        }
+        Ok(upstream) => merge_with_cache_fallback(cache, Some(upstream.status), local, endpoint),
         Err(error) => {
             tracing::warn!(endpoint, %error, "Cursor model catalog upstream unavailable");
             merge_with_cache_fallback(cache, None, local, endpoint)

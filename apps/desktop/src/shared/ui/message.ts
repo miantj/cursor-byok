@@ -15,10 +15,7 @@ type MessageSnapshot = {
   current: MessageItem | null;
 };
 
-type MessageApi = ((content: unknown, options?: MessageOptions) => string | null) & {
-  remove: (id: string) => void;
-  clear: () => void;
-};
+type MessageApi = (content: unknown, options?: MessageOptions) => string | null;
 
 let seed = 0;
 let shownAt = 0;
@@ -78,12 +75,7 @@ function showMessage(content: unknown, options: MessageOptions = {}) {
   return id;
 }
 
-export const message = showMessage as MessageApi;
-message.remove = (id) => beginExit(id);
-message.clear = () => {
-  const id = snapshot.current?.id;
-  if (id) beginExit(id, true);
-};
+export const message: MessageApi = showMessage;
 
 export function subscribeToMessages(listener: () => void) {
   listeners.add(listener);

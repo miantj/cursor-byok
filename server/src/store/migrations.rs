@@ -91,7 +91,7 @@ fn select_migrator(applied: &[AppliedMigration]) -> (Migrator, MigrationLineEndi
     (lf, MigrationLineEndings::Lf)
 }
 
-pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<Vec<i64>> {
+pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<()> {
     let started = Instant::now();
     tracing::debug!("running database migrations with diagnostics");
     let applied = load_applied_migrations(pool).await?;
@@ -156,15 +156,23 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<Vec<i
             "database migration history is dirty, unknown, or has a checksum mismatch; running SQLx validation for the exact error"
         );
         run_stage("migration history validation", migrator.run(pool)).await?;
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    let mut newly_applied = Vec::new();
     for (index, migration) in migrator.iter().enumerate() {
         if applied_versions.contains(&migration.version) {
             continue;
         }
 
+        // Persist before applying 0011 so a crash or a failed VACUUM after
+        // migration can be retried without modifying the migration checksum.
+        if migration.version == 11 && !applied.is_empty() {
+            sqlx::query("INSERT OR IGNORE INTO service_settings (setting_key, value_json, updated_at_ms) VALUES (?, 'true', ?)")
+                .bind(super::sqlite::RECLAIM_KEY)
+                .bind(super::sqlite::now_ms())
+                .execute(pool)
+                .await?;
+        }
         let stage = format!("{:04} {}", migration.version, migration.description);
         let prefix = Migrator {
             migrations: Cow::Owned(migrator.iter().take(index + 1).cloned().collect()),
@@ -172,7 +180,6 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<Vec<i
             ..Migrator::DEFAULT
         };
         run_stage(&stage, prefix.run(pool)).await?;
-        newly_applied.push(migration.version);
         log_database_files(database_path);
         log_sqlite_state(pool).await?;
     }
@@ -184,7 +191,7 @@ pub(super) async fn run(pool: &SqlitePool, database_path: &Path) -> Result<Vec<i
         elapsed_ms = started.elapsed().as_millis(),
         "database migrations completed"
     );
-    Ok(newly_applied)
+    Ok(())
 }
 
 async fn run_stage<F>(stage: &str, future: F) -> Result<()>

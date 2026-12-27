@@ -140,6 +140,9 @@ impl Provider for OpenAiResponsesProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
+            if request.model.reasoning.enabled || request.model.reasoning.effort.is_some() {
+                ensure_reasoning_include(&mut body);
+            }
             apply_openai_prompt_cache_key(
                 &mut body,
                 &request.model.model_id,
@@ -241,7 +244,9 @@ impl Provider for OpenAiResponsesProvider {
                         match item.get("type").and_then(Value::as_str) {
                             Some("reasoning") => {
                                 thinking.mark_segment_done();
-                                reasoning_items.push(item.clone());
+                                if let Some(event) = record_reasoning_item(item, &mut reasoning_items) {
+                                    yield event;
+                                }
                             }
                             Some("message") => {
                                 if let Some(event) = thinking.close() { yield event; }
@@ -306,15 +311,10 @@ impl Provider for OpenAiResponsesProvider {
                         if tools.values().any(|tool| !tool.started) {
                             Err(Error::Provider("OpenAI Responses completed with incomplete tool metadata".into()))?;
                         }
-                        terminal = true;
-                        if !reasoning_items.is_empty() {
-                            yield ModelEvent::ProviderReplayState(
-                                crate::model::ProviderReplayState {
-                                    provider_kind: "openai_responses".into(),
-                                    value: json!({"items": std::mem::take(&mut reasoning_items)}),
-                                },
-                            );
+                        for event in response_reasoning_items(&value, &mut reasoning_items) {
+                            yield event;
                         }
+                        terminal = true;
                         yield ModelEvent::Done(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop });
                     }
                     "response.incomplete" => {
@@ -323,6 +323,9 @@ impl Provider for OpenAiResponsesProvider {
                         for (index, tool) in tools.iter_mut().filter(|(_, tool)| tool.started && !tool.ended) {
                             tool.ended = true;
                             yield ModelEvent::ToolCallEnd { index: *index };
+                        }
+                        for event in response_reasoning_items(&value, &mut reasoning_items) {
+                            yield event;
                         }
                         terminal = true;
                         yield ModelEvent::Done(FinishReason::Length);
@@ -337,12 +340,6 @@ impl Provider for OpenAiResponsesProvider {
                     Err(Error::Provider("OpenAI Responses stream ended with an incomplete tool call".into()))?;
                 }
                 terminal = true;
-                if !reasoning_items.is_empty() {
-                    yield ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
-                        provider_kind: "openai_responses".into(),
-                        value: json!({"items": std::mem::take(&mut reasoning_items)}),
-                    });
-                }
                 yield ModelEvent::Done(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop });
             }
             if !terminal {
@@ -361,6 +358,61 @@ fn response_item_text(item: &Value) -> Option<String> {
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect::<String>();
     Some(text)
+}
+
+fn ensure_reasoning_include(body: &mut Value) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    let include = object
+        .entry("include")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !include.is_array() {
+        *include = Value::Array(Vec::new());
+    }
+    let values = include
+        .as_array_mut()
+        .expect("include was normalized to an array");
+    if !values
+        .iter()
+        .any(|value| value.as_str() == Some("reasoning.encrypted_content"))
+    {
+        values.push(Value::String("reasoning.encrypted_content".into()));
+    }
+}
+
+fn record_reasoning_item(item: &Value, items: &mut Vec<Value>) -> Option<ModelEvent> {
+    let id = item.get("id").and_then(Value::as_str);
+    let existing = id.and_then(|id| {
+        items
+            .iter()
+            .position(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
+    });
+    if let Some(index) = existing {
+        if items[index] == *item {
+            return None;
+        }
+        items[index] = item.clone();
+    } else {
+        items.push(item.clone());
+    }
+    Some(ModelEvent::ProviderReplayState(
+        crate::model::ProviderReplayState {
+            provider_kind: "openai_responses".into(),
+            value: json!({"items": [item.clone()]}),
+        },
+    ))
+}
+
+fn response_reasoning_items(value: &Value, items: &mut Vec<Value>) -> Vec<ModelEvent> {
+    value
+        .pointer("/response/output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+        .filter_map(|item| record_reasoning_item(item, items))
+        .collect()
 }
 
 fn reconcile_response_text(
@@ -955,12 +1007,60 @@ mod tests {
 
         let replay_items = events
             .iter()
-            .find_map(|event| match event {
+            .filter_map(|event| match event {
                 ModelEvent::ProviderReplayState(state) => state.value.get("items")?.as_array(),
                 _ => None,
             })
-            .unwrap();
+            .flatten()
+            .collect::<Vec<_>>();
         assert_eq!(replay_items.len(), 2);
+        assert_eq!(replay_items[0]["id"], "rs_1");
+        assert_eq!(replay_items[1]["id"], "rs_2");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ModelEvent::ProviderReplayState(_)))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_response_replays_reasoning_items_from_terminal_snapshot() {
+        let item = json!({
+            "type": "reasoning",
+            "id": "rs_partial",
+            "summary": [{"type": "summary_text", "text": "partial"}],
+            "encrypted_content": "opaque-partial"
+        });
+        let payload = sse(
+            "response.incomplete",
+            json!({
+                "type": "response.incomplete",
+                "response": {"output": [item.clone()]}
+            }),
+        );
+        let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
+        let events = test_provider(url)
+            .stream(
+                test_invocation(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+
+        assert_eq!(events.last(), Some(&ModelEvent::Done(FinishReason::Length)));
+        let replay = events
+            .iter()
+            .find_map(|event| match event {
+                ModelEvent::ProviderReplayState(state) => state.value["items"].as_array(),
+                _ => None,
+            })
+            .expect("incomplete response must preserve reasoning replay");
+        assert_eq!(replay, &[item]);
     }
 
     #[tokio::test]
@@ -1089,7 +1189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_body_omits_unused_encrypted_reasoning_include() {
+    async fn request_body_asks_for_encrypted_reasoning_when_thinking_is_enabled() {
         use axum::{
             body::Body,
             http::{header, Response},
@@ -1132,9 +1232,10 @@ mod tests {
             .await;
         assert!(events.last().unwrap().is_ok());
         let body = captured.lock().unwrap().clone().expect("request captured");
-        assert!(
-            body.get("include").is_none(),
-            "should not request discarded reasoning.encrypted_content: {body}"
+        assert_eq!(
+            body["include"],
+            json!(["reasoning.encrypted_content"]),
+            "thinking replay needs encrypted reasoning items: {body}"
         );
         assert_eq!(body["prompt_cache_key"], "cursor-byok:conv-1");
     }

@@ -5,6 +5,12 @@ import styles from "./CallDetails.module.scss";
 
 const show = (value: string | number | null) => value ?? "-";
 const timing = (value: number | null) => value == null ? "-" : `${value} ms`;
+const callStatusLabel = (status: string) =>
+  status === "completed" ? t("已完成")
+    : status === "error" || status === "failed" ? t("失败")
+    : status === "running" ? t("进行中")
+    : status === "cancelled" ? t("已取消")
+    : status;
 
 export function CallDetails({ detail }: { detail: CallDetail }) {
   const { call, request, response_chunks: chunks, cursor_trace: cursorTrace } = detail;
@@ -26,7 +32,7 @@ export function CallDetails({ detail }: { detail: CallDetail }) {
     [t("显示名称"), call.display_name],
     [t("思考强度"), show(call.reasoning_effort)],
     ["Fast", call.fast == null ? "-" : call.fast ? t("是") : t("否")],
-    [t("状态"), call.status],
+    [t("状态"), callStatusLabel(call.status)],
     ["Finish Reason", show(call.finish_reason)],
     ["HTTP Status", show(call.http_status)],
     ["Created At", `${call.created_at_ms} · ${new Date(call.created_at_ms).toLocaleString()}`],

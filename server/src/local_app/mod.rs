@@ -61,8 +61,6 @@ pub enum IntegrationState {
 pub struct CursorHarnessStatus {
     pub platform: &'static str,
     pub ca: CaState,
-    pub configured_models: usize,
-    pub enabled_models: usize,
     pub integration: IntegrationState,
     pub settings_applied: bool,
     pub proxy_url: Option<String>,
@@ -140,9 +138,6 @@ impl CursorHarness {
     }
 
     async fn status_locked(&self) -> Result<CursorHarnessStatus> {
-        let models = self.inner.store.models().await?;
-        let configured_models = models.len();
-        let enabled_models = configured_models;
         let ca = self.ca_state().await?;
         if self.inner.store.cursor_takeover_enabled().await?
             && matches!(ca, CaState::Ready)
@@ -165,8 +160,6 @@ impl CursorHarness {
         Ok(CursorHarnessStatus {
             platform: std::env::consts::OS,
             ca,
-            configured_models,
-            enabled_models,
             integration,
             settings_applied,
             proxy_url,

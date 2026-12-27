@@ -1,89 +1,49 @@
 ---
 name: cursor-prefix-stability
-description: Implement and review Cursor BYOK conversation projection with append-only provider history and prefix-cache stability. Use when changing runtime prompts, request context, canonical messages, checkpoint hydration, compaction, message identity, or provider history serialization under server.
+description: Implement and review Cursor BYOK conversation projection with append-only provider history and prefix-cache stability. Use when changing RunInference translation, model projection, provider history serialization, prompt-cache keys, or context-summarization invocation handling under server.
 ---
 
 # Cursor prefix stability
 
-> **Status (2026-12-21):** The legacy `RunSSE`/`BidiAppend` engine (`server/src/cursor/compile/`, `server/src/cursor/checkpoint/`, `server/src/run/`, and `server/prompt/cursor/*/runtime.md`) has been removed. On Cursor 3.35+ `local_loop`, Cursor owns the conversation state and sends full message history on each `RunInference` call (`server/src/cursor/inference/`). The invariants below apply to message translation (`translate.rs`), provider serialization (`server/src/provider/`), and `server/src/model/projection.rs`—keep history order, instructions, and tool definitions deterministic and do not rewrite prior messages.
-
-Preserve the longest valid provider prefix across turns. Treat provider-visible history as an append-only log unless an explicit compaction operation replaces it.
-
-## Architecture
-
-Keep the invariant in the provider-independent conversation layers:
+On Cursor 3.35+ `local_loop`, Cursor owns conversation state and sends the current message history on each `RunInference` call. cursor-byok translates that history and must keep provider-visible prefixes stable.
 
 ```text
-server/
-├── prompt/cursor/*/runtime.md       Per-turn runtime content
-├── src/cursor/compile/              Request context, prompt, and run compilation
-├── src/cursor/checkpoint/           Canonical ↔ Cursor checkpoint encoding, stable roots, summary, and hydration
-├── src/run/                         Provider-independent model history and two-tier compaction
-└── src/provider/                    Provider-specific serialization and routing only
+Cursor RunInference
+→ server/src/cursor/inference/codec.rs          Connect frames
+→ server/src/cursor/inference/translate.rs      Cursor messages → ModelInvocation
+→ server/src/model/projection.rs                Canonical projected history
+→ server/src/provider/                          Provider serialization and routing
 ```
 
-Do not solve prefix instability independently in each provider adapter. Produce one stable canonical history before dispatching to OpenAI Responses, OpenAI Chat, Anthropic, or another provider.
+Do not solve prefix instability independently in each provider adapter. Produce one stable canonical history before dispatching to OpenAI Responses, OpenAI Chat, or Anthropic.
 
 ## Required invariants
 
-- When no compaction occurs, the complete provider-visible history from turn N must be an exact structural prefix of turn N+1. Never edit, remove, merge, reorder, renormalize, or regenerate an earlier message.
-- Keep `PromptSpec.instructions` and the stable tool prefix byte-stable when their inputs have not changed. Deterministic ordering is required; do not use unordered iteration in provider-visible output.
-- Separate conversation/request context from the per-turn runtime message. The runtime message contains current-turn material such as the user query, selected context, open files, action context, mode reminders, and timestamp.
-- Project rules, skills, subagents, environment/Git context, and MCP metadata as a stable `request-context:*` message:
-  - append it on the first applicable turn;
-  - do not append it again when its compiled content is identical to the latest projected request context;
-  - when its content changes, append a new request-context message immediately before the current runtime message;
-  - never represent a context change by rewriting the system prompt, replacing an earlier context message, or mutating a checkpoint root.
-- Give every appended context update a unique event identity. Compare the latest context by content, not only by identifier, so `A → B → A` appends the final `A` again while retries of the same event remain idempotent.
-- Preserve `request-context:*` wire identity through checkpoint encoding and hydration. Deduplication must still work after process restart or conversation resume.
-- Compaction separates the **compaction LLM call** from the **post-compaction checkpoint commit**:
-  - For preflight automatic compaction and manual compaction, the compaction call must first run in `SamePrefix` mode: send the exact same `instructions`, `tools`, `reasoning`, hydrated tool images, and full unmodified message history with only a transient `Role::User` `compaction:instruction` tail appended, so providers reuse the warm prompt cache instead of reprocessing the full context uncached.
-  - Fall back once to `StrippedFallback` (compaction system instructions, empty tools, `reasoning: None`, `max_tokens: 4096`, `compaction: true` bypassing router reasoning backfill) only on an `Overflow` trigger, a context-overflow error, or unexpected tool calls from `SamePrefix`.
-  - Only after the summary text is returned does compaction commit the explicit prefix reset via `partition()`: compact obsolete history, retain exactly the latest `request-context:*` message, then place the summary and current initial messages in deterministic order. Manual compaction may reproject current context on the next user turn.
-- Keep persisted Cursor checkpoints wire-compatible with official Cursor servers across BYOK ↔ official model switches: encode `Role::System` with plain string `"content"` and no synthetic `"id"` (`CoreSystemMessage`), encode `state.summary` as `aiserver.v1.ConversationSummary` protobuf, and point `summary_archive.summary_message` at the `runtime:summary:*` root blob (not the trailing user message).
-- Background completions and injected runtime events must not manufacture duplicate request context unless they actually start a user turn whose context changed.
+- Keep translated history order identical to the Cursor request. Never edit, remove, merge, reorder, or regenerate an earlier message unless Cursor itself replaced the history.
+- Keep `PromptSpec.instructions` and tool definitions byte-stable when their inputs have not changed. Deterministic ordering is required; do not use unordered iteration in provider-visible output.
+- Cursor context-summarization invocations set `ModelInvocation.compaction = true`. `ProviderRouter` must not backfill reasoning for those calls.
+- Prompt-cache keys must stay conversation-scoped and length-bounded.
+- Provider replay payloads (Anthropic thinking signatures, Chat `reasoning_content`, Responses reasoning items) must round-trip through Cursor `reasoning_parts` (`signature` / `redacted_data`). Do not drop `ProviderReplayState` or invent a local checkpoint.
 
 ## Change workflow
 
-Before editing, trace the whole path that applies:
+Trace the whole path that applies:
 
 ```text
-AgentRunRequest
-→ request context hydration/compilation
-→ CanonicalMessage identity and persistence
-→ checkpoint encode/decode
-→ projected ModelRequest history
+RunInference request
+→ translate.rs history and tools
+→ projected ModelRequest
 → provider serialization
 ```
 
-Determine which data is conversation-level and which is turn-level. If a proposed change moves or rewrites an earlier provider-visible value, redesign it as a new append-only event unless the operation is explicitly compaction.
-
-Use TDD for changes in this path. Start with a failing behavioral test, then implement the smallest provider-independent change.
+If a proposed change rewrites an earlier provider-visible value, keep the rewrite inside the current Cursor-supplied history rather than inventing local checkpoint state.
 
 ## Verification
 
-Cover the affected behavior with structural assertions, not token-count estimates alone:
-
-- Two turns with identical request context: the first request history is an exact prefix of the second, the system instructions are identical, and only one `request-context:*` message exists.
-- Changed context: one new context message appears at the tail before the new runtime query; all earlier messages remain unchanged.
-- Context reversion `A → B → A`: three distinct context events are retained in order.
-- Retry of one runtime event: no duplicate or conflicting context message is persisted.
-- Checkpoint round-trip: request-context identity and content survive encode/hydrate.
-- Automatic and manual compaction:
-  - `SamePrefix` compaction sends the exact same `instructions`, `tools`, `reasoning`, and unmodified full message prefix with an appended transient `compaction:instruction` user tail;
-  - `StrippedFallback` strips tools and reasoning (`ProviderRouter` does not backfill reasoning when `compaction: true`);
-  - Post-compaction checkpoint retains only the latest `request-context:*` outside the summary, encodes `Role::System` as plain string content without synthetic `id`, encodes `state.summary` as `ConversationSummary` protobuf, and points `summary_archive.summary_message` to `runtime:summary:*`.
-- Runtime templates render without embedding conversation-level rules or MCP metadata in every user query.
-
-Run focused tests first, then the relevant server suites:
-
 ```bash
-cargo test --lib
-cargo test --test runtime_context
-cargo test --test prefix_stability
-cargo test --test checkpoint_recovery
-cargo test --test compaction
-cargo clippy --lib -- -D warnings
+cargo test --lib cursor::inference
+cargo test --lib provider
+cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 

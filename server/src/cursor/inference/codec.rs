@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, io::Read};
 use bytes::{Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use prost::{Message, Oneof};
-use prost_types::{value::Kind as ProtoKind, ListValue, Struct as ProtoStruct, Value as ProtoValue};
+use prost_types::{
+    value::Kind as ProtoKind, ListValue, Struct as ProtoStruct, Value as ProtoValue,
+};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::{Error, Result};
@@ -47,7 +49,10 @@ pub enum InferenceStreamErrorType {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RunInferenceClientMessage {
-    #[prost(oneof = "run_inference_client_message::Message", tags = "1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12")]
+    #[prost(
+        oneof = "run_inference_client_message::Message",
+        tags = "1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12"
+    )]
     pub message: Option<run_inference_client_message::Message>,
     #[prost(uint64, tag = "100")]
     pub append_seq: u64,
@@ -85,7 +90,10 @@ pub mod run_inference_client_message {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct RunInferenceServerMessage {
-    #[prost(oneof = "run_inference_server_message::Message", tags = "1, 2, 3, 4, 5")]
+    #[prost(
+        oneof = "run_inference_server_message::Message",
+        tags = "1, 2, 3, 4, 5"
+    )]
     pub message: Option<run_inference_server_message::Message>,
     #[prost(uint64, tag = "100")]
     pub seq: u64,
@@ -581,7 +589,10 @@ pub struct InferenceModelConfig {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct InferenceStreamResponse {
-    #[prost(oneof = "inference_stream_response::Response", tags = "1, 2, 3, 4, 5, 7, 8, 9")]
+    #[prost(
+        oneof = "inference_stream_response::Response",
+        tags = "1, 2, 3, 4, 5, 7, 8, 9"
+    )]
     pub response: Option<inference_stream_response::Response>,
 }
 
@@ -723,9 +734,12 @@ impl ConnectFrameDecoder {
             return Ok(None);
         }
         let flags = self.buffer[0];
-        let length =
-            u32::from_be_bytes([self.buffer[1], self.buffer[2], self.buffer[3], self.buffer[4]])
-                as usize;
+        let length = u32::from_be_bytes([
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+            self.buffer[4],
+        ]) as usize;
         if self.buffer.len() < 5 + length {
             return Ok(None);
         }
@@ -770,7 +784,10 @@ pub fn proto_value_to_json(value: &ProtoValue) -> JsonValue {
     }
 }
 
-pub fn decode_client_message(flags: u8, payload: &[u8]) -> Result<Option<RunInferenceClientMessage>> {
+pub fn decode_client_message(
+    flags: u8,
+    payload: &[u8],
+) -> Result<Option<RunInferenceClientMessage>> {
     if (flags & END_STREAM_FLAG) != 0 {
         return Ok(None);
     }
@@ -781,9 +798,13 @@ pub fn decode_client_message(flags: u8, payload: &[u8]) -> Result<Option<RunInfe
         let mut decoder = GzDecoder::new(payload);
         let mut decompressed = Vec::new();
         decoder.read_to_end(&mut decompressed).map_err(|error| {
-            Error::Protocol(format!("failed decompressing RunInference Connect frame: {error}"))
+            Error::Protocol(format!(
+                "failed decompressing RunInference Connect frame: {error}"
+            ))
         })?;
-        return Ok(Some(RunInferenceClientMessage::decode(decompressed.as_slice())?));
+        return Ok(Some(RunInferenceClientMessage::decode(
+            decompressed.as_slice(),
+        )?));
     }
     Err(Error::Protocol(format!(
         "unsupported RunInference Connect frame flags={flags}"

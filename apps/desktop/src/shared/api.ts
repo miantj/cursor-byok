@@ -96,13 +96,10 @@ export interface ModelConnectivityResult {
 }
 
 export type CaState = "missing" | "untrusted" | "ready" | "invalid";
-export type IntegrationState = "disabled" | "enabled" | "degraded";
 export interface CursorHarnessStatus {
   platform: string;
   ca: CaState;
-  configured_models: number;
-  enabled_models: number;
-  integration: IntegrationState;
+  integration: "disabled" | "enabled" | "degraded";
   settings_applied: boolean;
   proxy_url: string | null;
   ca_install_command: string | null;
@@ -314,18 +311,15 @@ export const api = {
   discoverModels: (input: ModelDiscoveryInput) => request<{ models: string[] }>("/models/discover", { method: "POST", body: JSON.stringify(input) }),
   previewV0049Models: () => request<LegacyModelImportPreview>("/models/import-v0049"),
   importV0049Models: () => request<LegacyModelImportResult>("/models/import-v0049", { method: "POST" }),
-  updateModel: (hash: string, model: ModelInput) => request<Model>(`/models/${hash}`, { method: "PUT", body: JSON.stringify(model) }),
-  deleteModel: (hash: string) => request<void>(`/models/${hash}`, { method: "DELETE" }),
+  updateModel: (hash: string, model: ModelInput) => request<Model>(`/models/${encodeURIComponent(hash)}`, { method: "PUT", body: JSON.stringify(model) }),
+  deleteModel: (hash: string) => request<void>(`/models/${encodeURIComponent(hash)}`, { method: "DELETE" }),
   testModel: (hash: string, testId: string, signal?: AbortSignal) => request<ModelConnectivityResult>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "POST", signal }),
   cancelModelTest: (hash: string, testId: string) => request<void>(`/models/${encodeURIComponent(hash)}/test/${encodeURIComponent(testId)}`, { method: "DELETE" }),
-  overview: (filter?: { startMs: number; endMs: number; modelHashes?: string[]; bucketMs?: number }) => {
+  overview: (filter: { startMs?: number; endMs?: number; modelHashes: string[] }) => {
     const params = new URLSearchParams();
-    if (filter) {
-      params.set("start_ms", String(filter.startMs));
-      params.set("end_ms", String(filter.endMs));
-      if (filter.modelHashes?.length) params.set("model_hashes", JSON.stringify(filter.modelHashes));
-      if (filter.bucketMs) params.set("bucket_ms", String(filter.bucketMs));
-    }
+    if (filter.startMs !== undefined) params.set("start_ms", String(filter.startMs));
+    if (filter.endMs !== undefined) params.set("end_ms", String(filter.endMs));
+    if (filter.modelHashes.length) params.set("model_hashes", JSON.stringify(filter.modelHashes));
     const query = params.toString();
     return request<Overview>(`/overview${query ? `?${query}` : ""}`);
   },

@@ -193,7 +193,9 @@ impl CallRecorder {
         loop {
             if current == 0 || current < len {
                 if current > 0 {
-                    self.inner.detail_bytes_remaining.store(0, Ordering::Release);
+                    self.inner
+                        .detail_bytes_remaining
+                        .store(0, Ordering::Release);
                 }
                 return false;
             }
@@ -936,7 +938,7 @@ mod tests {
                 run_id: "run-bounded".into(),
                 conversation_id: "conv-bounded".into(),
                 provider_call_index: 0,
-                model_hash: "plugin:test/model".into(),
+                model_hash: "test-model-hash".into(),
                 provider_type: ProviderType::OpenAiChat,
                 provider_url: "https://example.com".into(),
                 request_type: ProviderType::OpenAiChat,
@@ -953,7 +955,10 @@ mod tests {
         .await
         .unwrap();
 
-        recorder.inner.detail_bytes_remaining.store(10, Ordering::Release);
+        recorder
+            .inner
+            .detail_bytes_remaining
+            .store(10, Ordering::Release);
         recorder.response_chunk(b"123456").await.unwrap();
         recorder.response_chunk(b"7890123").await.unwrap();
         recorder.response_chunk(b"").await.unwrap();
@@ -961,7 +966,11 @@ mod tests {
         recorder.completed(FinishReason::Stop).await.unwrap();
         recorder.flush().await;
 
-        let call = store.llm_call("bounded-detail-call").await.unwrap().unwrap();
+        let call = store
+            .llm_call("bounded-detail-call")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(call.status, "completed");
         assert_eq!(call.response_bytes, 17);
         assert_eq!(call.stream_event_count, 4);

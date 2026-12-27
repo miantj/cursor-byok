@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type ExternalApiSettings } from "../../shared/api";
+import { useAppStore } from "../../shared/store/appStore";
 import { Button } from "../../shared/ui/Button";
 import { FormField, SecretTextInput } from "../../shared/ui/FormControls";
 import { Switch } from "../../shared/ui/Switch";
@@ -8,27 +9,39 @@ import { useMessage } from "../../shared/ui/message";
 import styles from "./ExternalApiSettingsCard.module.scss";
 
 export function ExternalApiSettingsCard({ servicePort }: { servicePort: number }) {
+  const { dataEpoch } = useAppStore();
   const message = useMessage();
   const [saved, setSaved] = useState<ExternalApiSettings | null>(null);
   const [draft, setDraft] = useState<ExternalApiSettings>({ enabled: false, api_key: "" });
   const [saving, setSaving] = useState(false);
+  const revision = useRef(0);
+  const savedRef = useRef(saved);
+  const draftRef = useRef(draft);
+  savedRef.current = saved;
+  draftRef.current = draft;
 
   useEffect(() => {
     let active = true;
+    const atStart = revision.current;
     void api.externalApiSettings().then((settings) => {
-      if (!active) return;
+      if (!active || atStart !== revision.current) return;
+      const currentSaved = savedRef.current;
+      const currentDraft = draftRef.current;
+      const dirty = currentSaved !== null
+        && (currentDraft.enabled !== currentSaved.enabled || currentDraft.api_key !== currentSaved.api_key);
       setSaved(settings);
-      setDraft(settings);
+      if (!dirty) setDraft(settings);
     }).catch((cause: unknown) => {
       if (active) message(cause instanceof Error ? cause.message : String(cause));
     });
     return () => { active = false; };
-  }, [message]);
+  }, [message, dataEpoch]);
 
   const save = async () => {
     try {
       setSaving(true);
       const settings = await api.setExternalApiSettings(draft);
+      revision.current++;
       setSaved(settings);
       setDraft(settings);
       message(t("外部 API 设置已保存"));
@@ -39,7 +52,7 @@ export function ExternalApiSettingsCard({ servicePort }: { servicePort: number }
     }
   };
 
-  const address = `http://127.0.0.1:${servicePort}/byok/v1`;
+  const address = servicePort > 0 ? `http://127.0.0.1:${servicePort}/byok/v1` : "—";
   const changed = saved && (saved.enabled !== draft.enabled || saved.api_key !== draft.api_key);
 
   return <TitledCard title={t("外部 API")} action={<Button size="small" variant="primary" disabled={!changed || saving} onClick={() => void save()}>
@@ -49,7 +62,7 @@ export function ExternalApiSettingsCard({ servicePort }: { servicePort: number }
       <div className={styles.row}>
         <div className={styles.description}>
           <strong>{t("开启外部 API")}</strong>
-          <small>{t("允许本机应用使用密钥调用已配置的模型，包括插件模型。")}</small>
+          <small>{t("允许本机应用使用密钥调用已配置的模型。")}</small>
         </div>
         <Switch label={t("开启外部 API")} checked={draft.enabled} disabled={!saved || saving}
           onChange={(enabled) => setDraft((current) => ({ ...current, enabled }))} />

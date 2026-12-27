@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Utc;
+use chrono::{Local, Months, NaiveDate, TimeZone};
 use sqlx::Row;
 
 use crate::{
@@ -12,7 +12,6 @@ use crate::{
 
 use super::Store;
 
-const OVERVIEW_DAYS: u64 = 365;
 const MAX_RANGE_BUCKETS: i64 = 60;
 const MAX_EXPLICIT_BUCKETS: i64 = 1440;
 const MINUTE_MS: i64 = 60_000;
@@ -95,11 +94,17 @@ impl Store {
                 .then_with(|| left.model_hash.cmp(&right.model_hash))
         });
 
-        let (token_usage_granularity, bucket_ms, series_start_ms, bucket_count) =
+        let (token_usage_granularity, bucket_ms, starts) =
             token_usage_buckets(start_ms, end_ms, bucket_ms);
+        let bucket = if bucket_ms == DAY_MS {
+            "unixepoch(created_at_ms / 1000, 'unixepoch', 'localtime', 'start of day', 'utc') * 1000".to_string()
+        } else {
+            format!("(created_at_ms / {bucket_ms}) * {bucket_ms}")
+        };
+        let series_start_ms = starts[0];
         let rows = sqlx::query(&format!(
             "SELECT
-                (created_at_ms / {bucket_ms}) * {bucket_ms} AS bucket_start_ms,
+                {bucket} AS bucket_start_ms,
                 COALESCE(SUM({fresh_input}), 0) AS input_tokens,
                 COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0) AS cache_read_tokens,
                 COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0) AS cache_write_tokens,
@@ -136,8 +141,8 @@ impl Store {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let token_usage_series = (0..bucket_count)
-            .map(|offset| series_start_ms.saturating_add(offset.saturating_mul(bucket_ms)))
+        let token_usage_series = starts
+            .into_iter()
             .map(|bucket_start_ms| {
                 recorded
                     .remove(&bucket_start_ms)
@@ -161,7 +166,7 @@ fn token_usage_buckets(
     start_ms: Option<i64>,
     end_ms: Option<i64>,
     requested_bucket_ms: Option<i64>,
-) -> (TokenUsageGranularity, i64, i64, i64) {
+) -> (TokenUsageGranularity, i64, Vec<i64>) {
     if let (Some(start_ms), Some(end_ms)) = (start_ms, end_ms) {
         let duration_ms = end_ms.saturating_sub(start_ms).max(1);
         let explicit_bucket_ms = requested_bucket_ms.filter(|bucket_ms| *bucket_ms >= MINUTE_MS);
@@ -186,31 +191,58 @@ fn token_usage_buckets(
         } else {
             MAX_RANGE_BUCKETS
         };
+        if bucket_ms == DAY_MS {
+            let date = |ms| {
+                Local
+                    .timestamp_millis_opt(ms)
+                    .single()
+                    .map(|t| t.date_naive())
+            };
+            if let (Some(first), Some(last)) = (date(start_ms), date(end_ms.saturating_sub(1))) {
+                return (
+                    granularity,
+                    DAY_MS,
+                    daily_starts(first.min(last), last, max_buckets as usize),
+                );
+            }
+        }
         let last_bucket_ms = end_ms.saturating_sub(1).div_euclid(bucket_ms) * bucket_ms;
         let first_bucket_ms = start_ms.div_euclid(bucket_ms) * bucket_ms;
         let bucket_count =
             ((last_bucket_ms - first_bucket_ms).div_euclid(bucket_ms) + 1).clamp(1, max_buckets);
         let series_start_ms =
             last_bucket_ms.saturating_sub((bucket_count - 1).saturating_mul(bucket_ms));
-        return (granularity, bucket_ms, series_start_ms, bucket_count);
+        let starts = (0..bucket_count)
+            .map(|i| series_start_ms.saturating_add(i.saturating_mul(bucket_ms)))
+            .collect();
+        return (granularity, bucket_ms, starts);
     }
 
-    let today_start_ms = Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .map(|value| value.and_utc().timestamp_millis())
-        .unwrap_or(0);
-    let series_start_ms = today_start_ms.saturating_sub(
-        i64::try_from(OVERVIEW_DAYS - 1)
-            .unwrap_or(0)
-            .saturating_mul(DAY_MS),
-    );
-    (
-        TokenUsageGranularity::Day,
-        DAY_MS,
-        series_start_ms,
-        i64::try_from(OVERVIEW_DAYS).unwrap_or(0),
-    )
+    let today = Local::now().date_naive();
+    (TokenUsageGranularity::Day, DAY_MS, calendar_starts(today))
+}
+
+fn calendar_starts(today: NaiveDate) -> Vec<i64> {
+    let first = (today - Months::new(12)).succ_opt().unwrap();
+    daily_starts(first, today, 366)
+}
+
+// Iterate civil dates instead of adding 24 hours across daylight saving changes.
+fn daily_starts(first: NaiveDate, last: NaiveDate, limit: usize) -> Vec<i64> {
+    let mut starts = std::iter::successors(Some(last), |date| date.pred_opt())
+        .take(limit)
+        .take_while(|date| *date >= first)
+        .filter_map(|date| {
+            (0..24).find_map(|hour| {
+                Local
+                    .from_local_datetime(&date.and_hms_opt(hour, 0, 0)?)
+                    .earliest()
+                    .map(|time| time.timestamp_millis())
+            })
+        })
+        .collect::<Vec<_>>();
+    starts.reverse();
+    starts
 }
 
 fn fresh_input_sql() -> &'static str {
@@ -230,4 +262,29 @@ fn saturating_sum(values: &[i64]) -> i64 {
     values
         .iter()
         .fold(0_i64, |total, value| total.saturating_add(*value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_includes_today_and_leap_day() {
+        for (year, count) in [(2024, 366), (2025, 365)] {
+            let last = NaiveDate::from_ymd_opt(year, 3, 1).unwrap();
+            let starts = calendar_starts(last);
+            assert_eq!(starts.len(), count);
+            assert_eq!(
+                Local
+                    .timestamp_millis_opt(*starts.last().unwrap())
+                    .unwrap()
+                    .date_naive(),
+                last
+            );
+            assert_eq!(
+                Local.timestamp_millis_opt(starts[0]).unwrap().date_naive(),
+                NaiveDate::from_ymd_opt(year - 1, 3, 2).unwrap()
+            );
+        }
+    }
 }

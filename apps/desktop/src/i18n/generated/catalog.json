@@ -87,7 +87,7 @@
         },
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 162,
+          "line": 177,
           "column": 10
         },
         {
@@ -102,7 +102,7 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 193,
+          "line": 206,
           "column": 82
         },
         {
@@ -119,7 +119,7 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 209,
+          "line": 224,
           "column": 23
         }
       ]
@@ -134,7 +134,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 147,
+          "line": 165,
           "column": 27
         }
       ]
@@ -146,7 +146,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 71,
+          "line": 77,
           "column": 54
         }
       ]
@@ -191,7 +191,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 378,
+          "line": 402,
           "column": 73
         }
       ]
@@ -215,7 +215,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 389,
+          "line": 417,
           "column": 89
         }
       ]
@@ -267,22 +267,22 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 28,
+          "line": 34,
           "column": 61
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 45,
+          "line": 51,
           "column": 42
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 53,
+          "line": 59,
           "column": 72
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 143,
+          "line": 144,
           "column": 51
         }
       ]
@@ -306,7 +306,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 110,
+          "line": 121,
           "column": 38
         }
       ]
@@ -318,12 +318,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 43,
+          "line": 49,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 132,
+          "line": 133,
           "column": 15
         }
       ]
@@ -335,7 +335,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 289,
+          "line": 302,
           "column": 26
         }
       ]
@@ -454,7 +454,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 388,
+          "line": 416,
           "column": 36
         }
       ]
@@ -466,7 +466,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 312,
+          "line": 336,
           "column": 213
         }
       ]
@@ -478,12 +478,12 @@
       "refs": [
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 51,
+          "line": 64,
           "column": 20
         },
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 54,
+          "line": 67,
           "column": 24
         }
       ]
@@ -553,17 +553,17 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 316,
+          "line": 340,
           "column": 51
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 316,
+          "line": 340,
           "column": 130
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 331,
+          "line": 355,
           "column": 74
         }
       ]
@@ -613,12 +613,12 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 159,
+          "line": 174,
           "column": 10
         },
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 191,
+          "line": 206,
           "column": 16
         }
       ]
@@ -664,7 +664,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 352,
+          "line": 376,
           "column": 52
         }
       ]
@@ -676,7 +676,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 293,
+          "line": 306,
           "column": 131
         }
       ]
@@ -702,17 +702,17 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 80,
+          "line": 91,
           "column": 42
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 198,
+          "line": 211,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 225,
+          "line": 238,
           "column": 58
         }
       ]
@@ -787,7 +787,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 382,
+          "line": 406,
           "column": 89
         }
       ]
@@ -799,7 +799,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 266,
+          "line": 279,
           "column": 43
         }
       ]
@@ -811,7 +811,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 135,
+          "line": 147,
           "column": 15
         }
       ]
@@ -823,7 +823,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 310,
+          "line": 334,
           "column": 136
         }
       ]
@@ -835,7 +835,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 316,
+          "line": 329,
           "column": 24
         }
       ]
@@ -851,6 +851,18 @@
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
           "line": 96,
           "column": 29
+        }
+      ]
+    },
+    "2426796472cafa5d": {
+      "source": "思考预算至少为 1024，且必须小于最大输出 Token（默认 65000）",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorSettingsPage.tsx",
+          "line": 410,
+          "column": 21
         }
       ]
     },
@@ -878,6 +890,23 @@
         }
       ]
     },
+    "28384d7afd2e4fa6": {
+      "source": "失败",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/calls/CallDetails.tsx",
+          "line": 10,
+          "column": 51
+        },
+        {
+          "file": "features/calls/CallTable.tsx",
+          "line": 13,
+          "column": 51
+        }
+      ]
+    },
     "29585d7193539200": {
       "source": "当前版本 {version}",
       "kind": "template",
@@ -899,7 +928,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 46,
+          "line": 47,
           "column": 43
         }
       ]
@@ -928,7 +957,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 381,
+          "line": 405,
           "column": 186
         }
       ]
@@ -945,12 +974,12 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 321,
+          "line": 345,
           "column": 20
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 352,
+          "line": 376,
           "column": 76
         },
         {
@@ -960,12 +989,12 @@
         },
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 151,
+          "line": 166,
           "column": 78
         },
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 198,
+          "line": 213,
           "column": 21
         },
         {
@@ -980,12 +1009,12 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 189,
+          "line": 202,
           "column": 81
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 308,
+          "line": 321,
           "column": 22
         },
         {
@@ -1000,8 +1029,8 @@
         },
         {
           "file": "shared/ui/Modal.tsx",
-          "line": 42,
-          "column": 200
+          "line": 41,
+          "column": 191
         },
         {
           "file": "shell/AppLayout.tsx",
@@ -1017,7 +1046,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 320,
+          "line": 344,
           "column": 14
         }
       ]
@@ -1043,12 +1072,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 45,
+          "line": 51,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 142,
+          "line": 143,
           "column": 15
         }
       ]
@@ -1074,7 +1103,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 395,
+          "line": 423,
           "column": 70
         }
       ]
@@ -1086,7 +1115,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 159,
+          "line": 172,
           "column": 15
         }
       ]
@@ -1110,7 +1139,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 24,
+          "line": 30,
           "column": 6
         }
       ]
@@ -1144,7 +1173,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 352,
+          "line": 376,
           "column": 99
         }
       ]
@@ -1156,12 +1185,12 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 345,
+          "line": 369,
           "column": 35
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 348,
+          "line": 372,
           "column": 41
         }
       ]
@@ -1178,7 +1207,7 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 251,
+          "line": 264,
           "column": 27
         }
       ]
@@ -1202,7 +1231,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 380,
+          "line": 404,
           "column": 123
         }
       ]
@@ -1246,7 +1275,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 318,
+          "line": 331,
           "column": 42
         }
       ]
@@ -1258,7 +1287,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 54,
+          "line": 60,
           "column": 32
         }
       ]
@@ -1282,7 +1311,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 63,
+          "line": 69,
           "column": 39
         }
       ]
@@ -1294,7 +1323,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 300,
+          "line": 313,
           "column": 14
         }
       ]
@@ -1318,7 +1347,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 251,
+          "line": 264,
           "column": 39
         }
       ]
@@ -1373,12 +1402,12 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 258,
+          "line": 271,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 264,
+          "line": 277,
           "column": 26
         }
       ]
@@ -1402,7 +1431,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 312,
+          "line": 336,
           "column": 199
         }
       ]
@@ -1414,7 +1443,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 336,
+          "line": 360,
           "column": 80
         }
       ]
@@ -1426,7 +1455,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 166,
+          "line": 179,
           "column": 66
         }
       ]
@@ -1438,7 +1467,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 284,
+          "line": 297,
           "column": 52
         }
       ]
@@ -1462,12 +1491,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 56,
+          "line": 62,
           "column": 39
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 63,
+          "line": 69,
           "column": 68
         }
       ]
@@ -1484,6 +1513,18 @@
         }
       ]
     },
+    "45de9cda80a4d42e": {
+      "source": "添加模型配置后即可使用 BYOK 模型。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorGates.tsx",
+          "line": 36,
+          "column": 12
+        }
+      ]
+    },
     "461d6a57900c2ed7": {
       "source": "连通性测试失败：{error}",
       "kind": "template",
@@ -1493,7 +1534,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 156,
+          "line": 174,
           "column": 27
         }
       ]
@@ -1583,7 +1624,7 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 148,
+          "line": 163,
           "column": 8
         },
         {
@@ -1627,7 +1668,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 381,
+          "line": 405,
           "column": 34
         }
       ]
@@ -1649,8 +1690,8 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 331,
-          "column": 703
+          "line": 355,
+          "column": 721
         }
       ]
     },
@@ -1755,7 +1796,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 193,
+          "line": 211,
           "column": 13
         }
       ]
@@ -1779,7 +1820,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 296,
+          "line": 320,
           "column": 68
         },
         {
@@ -1808,7 +1849,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 187,
+          "line": 200,
           "column": 26
         }
       ]
@@ -1849,7 +1890,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 251,
+          "line": 275,
           "column": 15
         }
       ]
@@ -1861,7 +1902,7 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 169,
+          "line": 184,
           "column": 26
         }
       ]
@@ -1873,7 +1914,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 316,
+          "line": 340,
           "column": 63
         }
       ]
@@ -1907,7 +1948,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 381,
+          "line": 405,
           "column": 83
         }
       ]
@@ -1919,7 +1960,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 244,
+          "line": 257,
           "column": 78
         }
       ]
@@ -1965,7 +2006,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 248,
+          "line": 261,
           "column": 21
         }
       ]
@@ -2008,7 +2049,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 311,
+          "line": 335,
           "column": 124
         }
       ]
@@ -2046,7 +2087,7 @@
       "refs": [
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 57,
+          "line": 70,
           "column": 25
         }
       ]
@@ -2134,7 +2175,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 51,
+          "line": 57,
           "column": 29
         }
       ]
@@ -2160,12 +2201,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 29,
+          "line": 35,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 16,
+          "line": 22,
           "column": 15
         }
       ]
@@ -2206,7 +2247,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 339,
+          "line": 333,
           "column": 43
         }
       ]
@@ -2273,12 +2314,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 44,
+          "line": 50,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 137,
+          "line": 138,
           "column": 15
         }
       ]
@@ -2333,7 +2374,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 110,
+          "line": 121,
           "column": 55
         }
       ]
@@ -2468,7 +2509,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 309,
+          "line": 333,
           "column": 105
         }
       ]
@@ -2480,12 +2521,12 @@
       "refs": [
         {
           "file": "shared/store/appStore.ts",
-          "line": 169,
+          "line": 168,
           "column": 23
         },
         {
           "file": "shared/store/appStore.ts",
-          "line": 176,
+          "line": 175,
           "column": 25
         }
       ]
@@ -2497,7 +2538,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 177,
+          "line": 190,
           "column": 16
         }
       ]
@@ -2521,7 +2562,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 276,
+          "line": 289,
           "column": 26
         }
       ]
@@ -2545,7 +2586,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 335,
+          "line": 329,
           "column": 43
         }
       ]
@@ -2569,20 +2610,8 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 309,
+          "line": 322,
           "column": 23
-        }
-      ]
-    },
-    "7cc1cf151d967bda": {
-      "source": "允许本机应用使用密钥调用已配置的模型，包括插件模型。",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 52,
-          "column": 19
         }
       ]
     },
@@ -2598,7 +2627,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 376,
+          "line": 400,
           "column": 67
         }
       ]
@@ -2624,7 +2653,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 153,
+          "line": 165,
           "column": 83
         }
       ]
@@ -2648,7 +2677,7 @@
       "refs": [
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 34,
+          "line": 47,
           "column": 15
         }
       ]
@@ -2684,7 +2713,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 293,
+          "line": 290,
           "column": 21
         }
       ]
@@ -2699,7 +2728,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 191,
+          "line": 209,
           "column": 11
         }
       ]
@@ -2769,7 +2798,7 @@
       "refs": [
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 45,
+          "line": 58,
           "column": 29
         }
       ]
@@ -2793,22 +2822,22 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 15,
+          "line": 21,
           "column": 56
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 16,
+          "line": 22,
           "column": 50
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 60,
+          "line": 66,
           "column": 48
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 66,
+          "line": 72,
           "column": 44
         }
       ]
@@ -2861,7 +2890,7 @@
       "refs": [
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 36,
+          "line": 42,
           "column": 15
         }
       ]
@@ -2885,7 +2914,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 247,
+          "line": 260,
           "column": 22
         }
       ]
@@ -2897,12 +2926,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 15,
+          "line": 21,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 58,
+          "line": 64,
           "column": 15
         }
       ]
@@ -2940,7 +2969,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 396,
+          "line": 424,
           "column": 87
         }
       ]
@@ -2976,7 +3005,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 169,
+          "line": 182,
           "column": 7
         }
       ]
@@ -3002,7 +3031,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 296,
+          "line": 320,
           "column": 79
         },
         {
@@ -3031,7 +3060,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 352,
+          "line": 376,
           "column": 250
         }
       ]
@@ -3065,7 +3094,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 46,
+          "line": 47,
           "column": 61
         }
       ]
@@ -3103,7 +3132,7 @@
       "refs": [
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 57,
+          "line": 70,
           "column": 44
         }
       ]
@@ -3127,12 +3156,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 27,
+          "line": 33,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 47,
+          "line": 53,
           "column": 15
         },
         {
@@ -3178,7 +3207,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 255,
+          "line": 268,
           "column": 26
         }
       ]
@@ -3202,12 +3231,12 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 69,
+          "line": 80,
           "column": 34
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 73,
+          "line": 84,
           "column": 34
         }
       ]
@@ -3233,7 +3262,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 202,
+          "line": 220,
           "column": 22
         }
       ]
@@ -3286,27 +3315,27 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 331,
-          "column": 432
+          "line": 355,
+          "column": 450
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 339,
+          "line": 363,
           "column": 193
         },
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 153,
+          "line": 168,
           "column": 36
         },
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 197,
+          "line": 212,
           "column": 22
         },
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 46,
+          "line": 59,
           "column": 27
         },
         {
@@ -3321,7 +3350,7 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 190,
+          "line": 203,
           "column": 133
         },
         {
@@ -3331,8 +3360,8 @@
         },
         {
           "file": "shared/ui/Modal.tsx",
-          "line": 42,
-          "column": 223
+          "line": 41,
+          "column": 214
         }
       ]
     },
@@ -3362,6 +3391,23 @@
         }
       ]
     },
+    "a37778f17c5f3ee5": {
+      "source": "已取消",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/calls/CallDetails.tsx",
+          "line": 12,
+          "column": 32
+        },
+        {
+          "file": "features/calls/CallTable.tsx",
+          "line": 15,
+          "column": 32
+        }
+      ]
+    },
     "a3ab741ceb188e9e": {
       "source": "未记录请求内容，请开启详细记录后重试。",
       "kind": "text",
@@ -3369,7 +3415,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 59,
+          "line": 65,
           "column": 44
         }
       ]
@@ -3395,7 +3441,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 130,
+          "line": 148,
           "column": 15
         }
       ]
@@ -3436,8 +3482,8 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 331,
-          "column": 715
+          "line": 355,
+          "column": 733
         }
       ]
     },
@@ -3448,12 +3494,12 @@
       "refs": [
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 186,
+          "line": 187,
           "column": 32
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 189,
+          "line": 190,
           "column": 25
         },
         {
@@ -3513,12 +3559,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 26,
+          "line": 32,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 30,
+          "line": 36,
           "column": 15
         },
         {
@@ -3650,7 +3696,7 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 59,
+          "line": 71,
           "column": 63
         },
         {
@@ -3665,18 +3711,6 @@
         }
       ]
     },
-    "b16c3b2ecedd6fe1": {
-      "source": "Cursor 接管已生效；添加模型配置后即可使用 BYOK 模型。",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/models/CursorGates.tsx",
-          "line": 36,
-          "column": 12
-        }
-      ]
-    },
     "b1968db970026087": {
       "source": "基础地址",
       "kind": "text",
@@ -3684,7 +3718,7 @@
       "refs": [
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 62,
+          "line": 75,
           "column": 18
         }
       ]
@@ -3701,7 +3735,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 339,
+          "line": 363,
           "column": 49
         }
       ]
@@ -3713,7 +3747,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 21,
+          "line": 27,
           "column": 6
         }
       ]
@@ -3739,22 +3773,22 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 28,
+          "line": 34,
           "column": 52
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 45,
+          "line": 51,
           "column": 33
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 53,
+          "line": 59,
           "column": 63
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 143,
+          "line": 144,
           "column": 42
         }
       ]
@@ -3778,7 +3812,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 166,
+          "line": 179,
           "column": 45
         }
       ]
@@ -3804,7 +3838,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 292,
+          "line": 305,
           "column": 22
         }
       ]
@@ -3828,7 +3862,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 336,
+          "line": 360,
           "column": 103
         }
       ]
@@ -3840,12 +3874,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 16,
+          "line": 22,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 64,
+          "line": 70,
           "column": 15
         }
       ]
@@ -3874,7 +3908,7 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 201,
+          "line": 216,
           "column": 14
         },
         {
@@ -3906,7 +3940,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 194,
+          "line": 212,
           "column": 13
         }
       ]
@@ -3918,12 +3952,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 69,
+          "line": 75,
           "column": 62
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 74,
+          "line": 80,
           "column": 20
         }
       ]
@@ -3938,7 +3972,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 293,
+          "line": 306,
           "column": 31
         }
       ]
@@ -3950,7 +3984,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 284,
+          "line": 297,
           "column": 40
         }
       ]
@@ -3962,12 +3996,12 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 344,
+          "line": 368,
           "column": 45
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 347,
+          "line": 371,
           "column": 42
         }
       ]
@@ -4019,12 +4053,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 58,
+          "line": 64,
           "column": 14
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 58,
+          "line": 64,
           "column": 51
         }
       ]
@@ -4036,7 +4070,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 331,
+          "line": 355,
           "column": 62
         }
       ]
@@ -4120,7 +4154,7 @@
       "refs": [
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 41,
+          "line": 47,
           "column": 15
         },
         {
@@ -4137,12 +4171,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 57,
+          "line": 63,
           "column": 14
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 57,
+          "line": 63,
           "column": 51
         }
       ]
@@ -4154,12 +4188,12 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 175,
+          "line": 188,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 181,
+          "line": 194,
           "column": 20
         }
       ]
@@ -4171,7 +4205,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 212,
+          "line": 225,
           "column": 21
         }
       ]
@@ -4207,7 +4241,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 168,
+          "line": 181,
           "column": 7
         }
       ]
@@ -4253,7 +4287,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 344,
+          "line": 368,
           "column": 27
         }
       ]
@@ -4265,12 +4299,12 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 331,
-          "column": 675
+          "line": 355,
+          "column": 693
         },
         {
           "file": "shared/ui/Modal.tsx",
-          "line": 100,
+          "line": 99,
           "column": 153
         }
       ]
@@ -4329,7 +4363,7 @@
         {
           "file": "features/models/CursorModelEditor.tsx",
           "line": 170,
-          "column": 137
+          "column": 140
         }
       ]
     },
@@ -4340,7 +4374,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 329,
+          "line": 353,
           "column": 11
         }
       ]
@@ -4352,7 +4386,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 341,
+          "line": 365,
           "column": 27
         }
       ]
@@ -4376,7 +4410,7 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 133,
+          "line": 148,
           "column": 15
         }
       ]
@@ -4388,7 +4422,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 337,
+          "line": 361,
           "column": 47
         }
       ]
@@ -4451,6 +4485,23 @@
         }
       ]
     },
+    "dc9591e56d502b43": {
+      "source": "进行中",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/calls/CallDetails.tsx",
+          "line": 11,
+          "column": 30
+        },
+        {
+          "file": "features/calls/CallTable.tsx",
+          "line": 14,
+          "column": 30
+        }
+      ]
+    },
     "ddde16f8839da3ce": {
       "source": "总请求",
       "kind": "text",
@@ -4494,7 +4545,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 328,
+          "line": 341,
           "column": 30
         },
         {
@@ -4511,12 +4562,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 61,
+          "line": 67,
           "column": 33
         },
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 64,
+          "line": 70,
           "column": 32
         }
       ]
@@ -4578,7 +4629,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 19,
+          "line": 25,
           "column": 6
         }
       ]
@@ -4590,7 +4641,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 214,
+          "line": 232,
           "column": 26
         }
       ]
@@ -4628,12 +4679,12 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 173,
+          "line": 188,
           "column": 24
         },
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 181,
+          "line": 196,
           "column": 24
         }
       ]
@@ -4698,7 +4749,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 86,
+          "line": 97,
           "column": 17
         }
       ]
@@ -4710,12 +4761,12 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 33,
+          "line": 39,
           "column": 6
         },
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 82,
+          "line": 83,
           "column": 15
         }
       ]
@@ -4768,7 +4819,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 172,
+          "line": 185,
           "column": 26
         }
       ]
@@ -4780,7 +4831,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 22,
+          "line": 28,
           "column": 6
         }
       ]
@@ -4792,7 +4843,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 341,
+          "line": 365,
           "column": 44
         }
       ]
@@ -4804,7 +4855,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 337,
+          "line": 361,
           "column": 77
         }
       ]
@@ -4830,12 +4881,12 @@
       "refs": [
         {
           "file": "features/calls/CallTable.tsx",
-          "line": 183,
+          "line": 184,
           "column": 15
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 308,
+          "line": 332,
           "column": 98
         }
       ]
@@ -4847,7 +4898,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 336,
+          "line": 360,
           "column": 53
         }
       ]
@@ -4871,7 +4922,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 231,
+          "line": 244,
           "column": 16
         }
       ]
@@ -4893,6 +4944,35 @@
         }
       ]
     },
+    "f28461bb49c85647": {
+      "source": "已完成",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/calls/CallDetails.tsx",
+          "line": 9,
+          "column": 28
+        },
+        {
+          "file": "features/calls/CallTable.tsx",
+          "line": 12,
+          "column": 28
+        }
+      ]
+    },
+    "f40db02ae57dfa8a": {
+      "source": "允许本机应用使用密钥调用已配置的模型。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/ExternalApiSettingsCard.tsx",
+          "line": 65,
+          "column": 19
+        }
+      ]
+    },
     "f4694c46b1e19602": {
       "source": "最终请求类型",
       "kind": "text",
@@ -4900,7 +4980,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 23,
+          "line": 29,
           "column": 6
         }
       ]
@@ -4982,7 +5062,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 259,
+          "line": 272,
           "column": 21
         }
       ]
@@ -5056,7 +5136,7 @@
       "refs": [
         {
           "file": "features/calls/CallDetails.tsx",
-          "line": 65,
+          "line": 71,
           "column": 44
         }
       ]
@@ -5068,7 +5148,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 199,
+          "line": 212,
           "column": 21
         }
       ]
@@ -5119,7 +5199,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 322,
+          "line": 346,
           "column": 21
         }
       ]
@@ -5131,7 +5211,7 @@
       "refs": [
         {
           "file": "shared/ui/Select.tsx",
-          "line": 148,
+          "line": 163,
           "column": 90
         }
       ]
@@ -5179,7 +5259,7 @@
       "refs": [
         {
           "file": "features/home/HomePage.tsx",
-          "line": 211,
+          "line": 243,
           "column": 25
         }
       ]
@@ -5203,7 +5283,7 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 319,
+          "line": 332,
           "column": 38
         }
       ]
@@ -5215,12 +5295,12 @@
       "refs": [
         {
           "file": "features/settings/CommitSettingsCard.tsx",
-          "line": 153,
+          "line": 168,
           "column": 24
         },
         {
           "file": "features/settings/ExternalApiSettingsCard.tsx",
-          "line": 46,
+          "line": 59,
           "column": 15
         },
         {
@@ -5235,7 +5315,7 @@
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 190,
+          "line": 203,
           "column": 121
         },
         {
@@ -5264,17 +5344,17 @@
       "refs": [
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 81,
+          "line": 92,
           "column": 46
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 211,
+          "line": 224,
           "column": 22
         },
         {
           "file": "features/settings/SettingsPage.tsx",
-          "line": 226,
+          "line": 239,
           "column": 58
         }
       ]

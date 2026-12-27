@@ -126,24 +126,6 @@ pub fn append_unary(body: &[u8], extra: &[u8]) -> Result<Bytes> {
     Ok(output.freeze())
 }
 
-pub fn decode_frames(mut body: &[u8]) -> Result<Vec<(u8, Bytes)>> {
-    let mut frames = Vec::new();
-    while !body.is_empty() {
-        if body.len() < 5 {
-            return Err(Error::Protocol("truncated Connect envelope".into()));
-        }
-        let flags = body[0];
-        let length = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
-        body = &body[5..];
-        if body.len() < length {
-            return Err(Error::Protocol("truncated Connect payload".into()));
-        }
-        frames.push((flags, Bytes::copy_from_slice(&body[..length])));
-        body = &body[length..];
-    }
-    Ok(frames)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,8 @@ use serde_json::Value;
 use crate::{
     model::{
         ContentPart, ModelRequest, ModelSpec, ProjectedContent, ProjectedMessage, PromptSpec,
-        ProviderType, Role, ToolCallContent, ToolDefinition, ToolResultContent,
+        ProviderReplayState, ProviderType, Role, ToolCallContent, ToolDefinition,
+        ToolResultContent,
     },
     Error, Result,
 };
@@ -30,6 +31,54 @@ pub(super) struct ParsedRequest {
     pub public_model_id: String,
     pub request: ModelRequest,
     pub stream: bool,
+}
+
+/// Convert visible reasoning collected from an external protocol into the
+/// replay representation required by the selected upstream provider.
+///
+/// Provider-native replay is preserved verbatim.  Cross-provider conversion
+/// only carries visible text; provider-specific signatures and encrypted
+/// payloads are never invented.
+pub(super) fn adapt_replay_for_provider(request: &mut ModelRequest, provider: ProviderType) {
+    for message in &mut request.history {
+        let ProjectedContent::Assistant {
+            thinking,
+            replay_state,
+            ..
+        } = &mut message.content
+        else {
+            continue;
+        };
+        if thinking.is_empty() {
+            continue;
+        }
+        let native = replay_state.as_ref().is_some_and(|state| match provider {
+            ProviderType::OpenAiChat => state.provider_kind == "openai_chat",
+            ProviderType::OpenAiResponses => state.provider_kind == "openai_responses",
+            ProviderType::Anthropic => state.provider_kind == "anthropic",
+        });
+        if native {
+            continue;
+        }
+        *replay_state = match provider {
+            ProviderType::OpenAiChat => Some(ProviderReplayState {
+                provider_kind: "openai_chat".into(),
+                value: serde_json::json!({"reasoning_content": thinking}),
+            }),
+            ProviderType::OpenAiResponses => Some(ProviderReplayState {
+                provider_kind: "openai_responses".into(),
+                value: serde_json::json!({
+                    "items": [{
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": thinking}]
+                    }]
+                }),
+            }),
+            // Anthropic requires a signature for replayed thinking blocks.  An
+            // unsigned block is intentionally omitted instead of being made up.
+            ProviderType::Anthropic => None,
+        };
+    }
 }
 
 pub(super) fn parse(protocol: Protocol, body: &Value) -> Result<ParsedRequest> {
@@ -206,6 +255,16 @@ fn parse_chat_messages(
             }),
             "assistant" => {
                 let text = text_content(message.get("content")).unwrap_or_default();
+                let thinking = message
+                    .get("reasoning_content")
+                    .or_else(|| message.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let replay_state = (!thinking.is_empty()).then_some(ProviderReplayState {
+                    provider_kind: "openai_chat".into(),
+                    value: serde_json::json!({"reasoning_content": thinking}),
+                });
                 let calls = message
                     .get("tool_calls")
                     .and_then(Value::as_array)
@@ -234,8 +293,8 @@ fn parse_chat_messages(
                     role: Role::Assistant,
                     content: ProjectedContent::Assistant {
                         text,
-                        thinking: String::new(),
-                        replay_state: None,
+                        thinking,
+                        replay_state,
                         calls,
                     },
                 });
@@ -277,6 +336,19 @@ fn parse_responses_input(value: &Value, history: &mut Vec<ProjectedMessage>) -> 
         .ok_or_else(|| Error::Protocol("input must be text or an array".into()))?;
     for (index, item) in items.iter().enumerate() {
         match item.get("type").and_then(Value::as_str) {
+            Some("reasoning") => history.push(ProjectedMessage {
+                message_id: format!("external:{index}"),
+                role: Role::Assistant,
+                content: ProjectedContent::Assistant {
+                    text: String::new(),
+                    thinking: text_content(item.get("summary")).unwrap_or_default(),
+                    replay_state: Some(ProviderReplayState {
+                        provider_kind: "openai_responses".into(),
+                        value: serde_json::json!({"items": [item]}),
+                    }),
+                    calls: Vec::new(),
+                },
+            }),
             Some("function_call_output") => history.push(ProjectedMessage {
                 message_id: format!("external:{index}"),
                 role: Role::Tool,
@@ -338,8 +410,17 @@ fn parse_anthropic_messages(
         if let Some(blocks) = content.as_array() {
             let mut text_parts = Vec::new();
             let mut calls = Vec::new();
+            let mut thinking_blocks = Vec::new();
             for (block_index, block) in blocks.iter().enumerate() {
                 match block.get("type").and_then(Value::as_str) {
+                    Some("thinking" | "redacted_thinking") => {
+                        if role != "assistant" {
+                            return Err(Error::Protocol(
+                                "thinking blocks must be in an assistant message".into(),
+                            ));
+                        }
+                        thinking_blocks.push(block.clone());
+                    }
                     Some("tool_use") => calls.push(ToolCallContent {
                         index: calls.len(),
                         call_id: required_string(block, "id")?.into(),
@@ -394,13 +475,22 @@ fn parse_anthropic_messages(
                     })
                     .collect::<Vec<_>>()
                     .join("");
+                let thinking = thinking_blocks
+                    .iter()
+                    .filter_map(|block| block.get("thinking").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("");
+                let replay_state = (!thinking_blocks.is_empty()).then_some(ProviderReplayState {
+                    provider_kind: "anthropic".into(),
+                    value: serde_json::json!({"blocks": thinking_blocks}),
+                });
                 history.push(ProjectedMessage {
                     message_id: format!("external:{index}"),
                     role: Role::Assistant,
                     content: ProjectedContent::Assistant {
                         text,
-                        thinking: String::new(),
-                        replay_state: None,
+                        thinking,
+                        replay_state,
                         calls,
                     },
                 });

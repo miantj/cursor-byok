@@ -17,7 +17,8 @@ apps/desktop/
     ├── generated/catalog.json
     └── locales/
         ├── zh-CN.json
-        └── en-US.json
+        ├── en-US.json
+        └── pt-BR.json
 ```
 
 ## Author messages
@@ -41,7 +42,7 @@ apps/desktop/
 From `apps/desktop`:
 
 1. Run `npm run i18n:scan` after adding or changing `t()` sources.
-2. Translate every empty entry in `src/i18n/locales/en-US.json`.
+2. Translate every empty entry in `src/i18n/locales/en-US.json` and `src/i18n/locales/pt-BR.json`.
 3. Never edit `src/i18n/generated/catalog.json` or `zh-CN.json` manually; scanning owns them.
 4. Run `npm run check`. A normal build must fail on a missing translation or mismatched placeholder.
 

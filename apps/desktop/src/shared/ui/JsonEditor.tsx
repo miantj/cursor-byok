@@ -9,7 +9,7 @@ function json(value: string) {
   }
 }
 
-export function formatStructuredText(value: string) {
+function formatStructuredText(value: string) {
   const whole = json(value);
   if (whole !== null) return whole;
 

@@ -34,7 +34,7 @@ pub(crate) fn native_usage(
         crate::model::ProviderType::Anthropic => anthropic::anthropic_usage(value),
     }
 }
-pub use router::{build as build_provider, ProviderRouter};
+pub use router::ProviderRouter;
 
 pub type ProviderStream = Pin<Box<dyn Stream<Item = Result<ModelEvent>> + Send>>;
 

@@ -9,6 +9,21 @@ use crate::{Error, Result};
 
 pub const OPENAI_RESPONSES_ENDPOINT: &str = "/v1/responses";
 pub const OPENAI_CHAT_ENDPOINT: &str = "/v1/chat/completions";
+pub(crate) const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 65_000;
+
+pub(crate) fn validate_anthropic_budget(budget: u64, max_tokens: u64) -> Result<()> {
+    if budget < 1024 {
+        return Err(Error::Config(
+            "Anthropic thinking budget must be at least 1024 tokens".into(),
+        ));
+    }
+    if budget >= max_tokens {
+        return Err(Error::Config(format!(
+            "Anthropic thinking budget must be less than max_tokens ({max_tokens})"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum ProviderType {
@@ -201,6 +216,9 @@ impl ModelConfig {
             };
         }
         model.reasoning.enabled |= model.reasoning.effort.is_some();
+        if self.model_type == ModelType::Anthropic {
+            model.thinking_budget_tokens = self.thinking_budget_tokens;
+        }
     }
 }
 
@@ -234,6 +252,16 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
     validate_object(&input.openai_extra_params, "OpenAI extra params")?;
     validate_object(&input.anthropic_extra_params, "Anthropic extra params")?;
     validate_headers(&input.custom_headers)?;
+    let thinking_budget_tokens = positive(input.thinking_budget_tokens, "thinking budget")?;
+    if input.model_type == ModelType::Anthropic {
+        if let Some(budget) = thinking_budget_tokens {
+            let max_tokens = input
+                .anthropic_max_tokens
+                .or(input.max_completion_tokens)
+                .unwrap_or(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS);
+            validate_anthropic_budget(budget, max_tokens)?;
+        }
+    }
 
     let normalized = ModelConfigInput {
         sort_order: input.sort_order.max(0),
@@ -269,7 +297,7 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
         max_completion_tokens: positive(input.max_completion_tokens, "max completion tokens")?,
         anthropic_max_tokens: positive(input.anthropic_max_tokens, "Anthropic max tokens")?,
         anthropic_thinking_effort,
-        thinking_budget_tokens: positive(input.thinking_budget_tokens, "thinking budget")?,
+        thinking_budget_tokens,
     };
     resolve_request_url(
         normalized.model_type,
@@ -456,6 +484,8 @@ pub struct ModelSpec {
     pub max_output_tokens: Option<u64>,
     pub context_window_tokens: Option<u64>,
     #[serde(default)]
+    pub thinking_budget_tokens: Option<u64>,
+    #[serde(default)]
     pub supports_image_generation: bool,
     #[serde(default)]
     pub extra_params: serde_json::Value,
@@ -470,6 +500,7 @@ impl ModelSpec {
             latency: ModelLatency::Standard,
             max_output_tokens: None,
             context_window_tokens: None,
+            thinking_budget_tokens: None,
             supports_image_generation: false,
             extra_params: serde_json::json!({}),
         }

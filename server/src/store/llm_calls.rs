@@ -572,9 +572,9 @@ mod tests {
     use super::*;
     use crate::model::ProviderType;
 
-    /// 插件模型不在 model_configs 中,调用记录必须照常落库并可按其稳定 ID 筛选。
+    /// Calls must persist even when `model_hash` has no matching `model_configs` row.
     #[tokio::test]
-    async fn plugin_calls_record_without_a_model_config_row() {
+    async fn calls_record_without_a_model_config_row() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::connect(&format!(
             "sqlite://{}",
@@ -582,18 +582,18 @@ mod tests {
         ))
         .await
         .unwrap();
-        let plugin_model = "plugin:dev.example/codex/gpt-test";
+        let model_hash = "orphan-model-hash";
         store
             .start_llm_call(&NewLlmCall {
-                call_id: "plugin-call".into(),
+                call_id: "orphan-call".into(),
                 run_id: "run".into(),
                 conversation_id: "conversation".into(),
                 provider_call_index: 0,
-                model_hash: plugin_model.into(),
+                model_hash: model_hash.into(),
                 provider_type: ProviderType::OpenAiChat,
-                provider_url: "plugin://dev.example/codex".into(),
+                provider_url: "https://example.invalid".into(),
                 request_type: ProviderType::OpenAiChat,
-                request_url: "plugin://dev.example/codex".into(),
+                request_url: "https://example.invalid/chat/completions".into(),
                 model_id: "gpt-test".into(),
                 display_name: "GPT Test".into(),
                 reasoning_effort: None,
@@ -605,11 +605,11 @@ mod tests {
             .await
             .unwrap();
         store
-            .finish_llm_call("plugin-call", "completed", None, 10, None, None)
+            .finish_llm_call("orphan-call", "completed", None, 10, None, None)
             .await
             .unwrap();
         let overview = store
-            .overview(None, None, Some(&format!("[\"{plugin_model}\"]")), None)
+            .overview(None, None, Some(&format!("[\"{model_hash}\"]")), None)
             .await
             .unwrap();
         assert_eq!(overview.metrics.llm_calls, 1);
@@ -620,7 +620,7 @@ mod tests {
             overview.model_token_usage[0].token_usage,
             overview.metrics.token_usage
         );
-        assert!(store.llm_call("plugin-call").await.unwrap().is_some());
+        assert!(store.llm_call("orphan-call").await.unwrap().is_some());
         assert_eq!(store.llm_calls(10).await.unwrap().len(), 1);
     }
 
@@ -645,9 +645,9 @@ mod tests {
                     provider_call_index: 0,
                     model_hash: format!("hash-{model_id}"),
                     provider_type: ProviderType::OpenAiChat,
-                    provider_url: "plugin://test".into(),
+                    provider_url: "https://example.invalid".into(),
                     request_type: ProviderType::OpenAiChat,
-                    request_url: "plugin://test".into(),
+                    request_url: "https://example.invalid/chat/completions".into(),
                     model_id: model_id.into(),
                     display_name: display_name.into(),
                     reasoning_effort: None,
@@ -677,8 +677,61 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.metrics.llm_calls, 0);
         assert_eq!(filtered.metrics.token_usage, 50);
+        assert_eq!(
+            filtered
+                .token_usage_series
+                .iter()
+                .map(|b| b.input_tokens + b.output_tokens)
+                .sum::<i64>(),
+            50
+        );
+        let today = chrono::Local::now().date_naive();
+        let last = filtered.token_usage_series.last().unwrap();
+        assert_eq!(
+            chrono::DateTime::from_timestamp_millis(last.bucket_start_ms)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+                .date_naive(),
+            today
+        );
+        assert_eq!(last.input_tokens, 40);
         assert_eq!(filtered.model_token_usage.len(), 1);
         assert_eq!(filtered.model_token_usage[0].model_hash, "hash-beta");
+
+        // Cross midnight on both US daylight-saving transitions. A UTC
+        // bucket or a fixed 24-hour increment misplaces one of these calls.
+        use chrono::{Local, TimeZone};
+        for (month, day) in [(3, 10), (11, 3)] {
+            let midnight = |d| {
+                Local
+                    .with_ymd_and_hms(2024, month, d, 0, 0, 0)
+                    .earliest()
+                    .unwrap()
+                    .timestamp_millis()
+            };
+            let boundary = midnight(day + 1);
+            sqlx::query("UPDATE llm_calls SET created_at_ms = CASE WHEN call_id='alpha-call' THEN ? ELSE ? END")
+                .bind(boundary - 1)
+                .bind(boundary)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let daily = store
+                .overview(
+                    Some(midnight(day)),
+                    Some(midnight(day + 2)),
+                    None,
+                    Some(86_400_000),
+                )
+                .await
+                .unwrap();
+            let buckets = daily
+                .token_usage_series
+                .iter()
+                .map(|bucket| (bucket.bucket_start_ms, bucket.input_tokens))
+                .collect::<Vec<_>>();
+            assert_eq!(buckets, [(midnight(day), 100), (boundary, 40)]);
+        }
 
         sqlx::query("UPDATE llm_calls SET model_hash = NULL")
             .execute(store.pool())
@@ -732,9 +785,9 @@ mod tests {
                     provider_call_index: 0,
                     model_hash: model_id.into(),
                     provider_type: ProviderType::OpenAiChat,
-                    provider_url: "plugin://test".into(),
+                    provider_url: "https://example.invalid".into(),
                     request_type: ProviderType::OpenAiChat,
-                    request_url: "plugin://test".into(),
+                    request_url: "https://example.invalid/chat/completions".into(),
                     model_id: model_id.into(),
                     display_name: model_id.into(),
                     reasoning_effort: None,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type CommitSettingsView } from "../../shared/api";
 import { commitPromptLocale } from "../../i18n/runtime";
 import { useI18n } from "../../i18n/store";
@@ -18,7 +18,7 @@ function errorText(cause: unknown) {
 }
 
 export function CommitSettingsCard() {
-  const { models } = useAppStore();
+  const { models, dataEpoch } = useAppStore();
   const { locale } = useI18n();
   const message = useMessage();
   const [view, setView] = useState<CommitSettingsView | null>(null);
@@ -28,23 +28,35 @@ export function CommitSettingsCard() {
   const [promptOpen, setPromptOpen] = useState(false);
   const [promptDraft, setPromptDraft] = useState("");
   const [savingPrompt, setSavingPrompt] = useState(false);
+  const revision = useRef(0);
+  const pendingWrite = useRef<Promise<CommitSettingsView> | null>(null);
+  const editingRef = useRef(editing);
+  const promptOpenRef = useRef(promptOpen);
+  editingRef.current = editing;
+  promptOpenRef.current = promptOpen;
 
   useEffect(() => {
     let active = true;
+    const atStart = revision.current;
     void (async () => {
       try {
+        if (pendingWrite.current) await pendingWrite.current.catch(() => {});
+        if (!active || atStart !== revision.current) return;
         let loaded = await api.commitSettings(locale);
+        if (!active || atStart !== revision.current) return;
         const promptLocale = commitPromptLocale(locale);
         if (!loaded.prompt.trim() && loaded.prompt_locale !== promptLocale) {
-          loaded = await api.setCommitSettings({
+          pendingWrite.current = api.setCommitSettings({
             model_id: loaded.model_id,
             prompt: "",
             prompt_locale: promptLocale,
           });
+          loaded = await pendingWrite.current;
         }
-        if (active) {
+        if (active && atStart === revision.current) {
           setView(loaded);
-          setModelDraft(loaded.model_id);
+          if (!editingRef.current) setModelDraft(loaded.model_id);
+          if (!promptOpenRef.current) setPromptDraft(loaded.prompt);
         }
       } catch (cause) {
         if (active) message(errorText(cause));
@@ -53,7 +65,7 @@ export function CommitSettingsCard() {
     return () => {
       active = false;
     };
-  }, [locale, message]);
+  }, [locale, message, dataEpoch]);
 
   const modelOptions = useMemo(() => {
     const options: ModelSelectOption[] = [{ value: "", label: t("直连"), group: "Cursor" }];
@@ -80,11 +92,14 @@ export function CommitSettingsCard() {
       if (!view) return null;
       const normalizedPrompt =
         prompt.trim() === view.default_prompt.trim() ? "" : prompt.trim();
-      return api.setCommitSettings({
+      revision.current++;
+      if (pendingWrite.current) await pendingWrite.current.catch(() => {});
+      pendingWrite.current = api.setCommitSettings({
         model_id: modelId,
         prompt: normalizedPrompt,
         prompt_locale: commitPromptLocale(locale),
       });
+      return pendingWrite.current;
     },
     [view, locale],
   );

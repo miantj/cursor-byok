@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type ProxySettings, type ProxySettingsInput, type StatisticsStorage, type StatisticsStorageScope, type TabSettings } from "../../shared/api";
 import { PageContent } from "../../shell/layout/PageContent";
 import { LegacyModelImport } from "../models/LegacyModelImport";
@@ -21,7 +21,7 @@ import { themeOptions } from "../../shared/theme/theme";
 import styles from "./SettingsPage.module.scss";
 
 export function SettingsPage() {
-  const { detailed, ports, theme } = useAppStore();
+  const { detailed, ports, theme, dataEpoch } = useAppStore();
   const { preference, locale } = useI18n();
   const message = useMessage();
   const [proxyPort, setProxyPort] = useState(String(ports.proxy_port));
@@ -40,28 +40,39 @@ export function SettingsPage() {
   const [tabDraft, setTabDraft] = useState<TabSettings>({ mode: "public", address: "" });
   const [editingTab, setEditingTab] = useState(false);
   const [savingTab, setSavingTab] = useState(false);
+  const proxyRevision = useRef(0);
+  const tabRevision = useRef(0);
+  const editingProxyRef = useRef(editingProxy);
+  const editingTabRef = useRef(editingTab);
+  editingProxyRef.current = editingProxy;
+  editingTabRef.current = editingTab;
   useEffect(() => {
     let active = true;
     const report = (cause: unknown) => {
       if (active) message(cause instanceof Error ? cause.message : String(cause));
     };
     void api.statisticsStorage().then((next) => { if (active) setStorage(next); }).catch(report);
+    const proxyAtStart = proxyRevision.current;
     void api.proxySettings().then((next) => {
-      if (!active) return;
+      if (!active || proxyAtStart !== proxyRevision.current) return;
       setOutboundProxy(next);
-      setProxyDraft({ mode: next.mode, address: next.address, auth_enabled: next.auth_enabled, username: next.username, password: "" });
+      if (!editingProxyRef.current) {
+        setProxyDraft({ mode: next.mode, address: next.address, auth_enabled: next.auth_enabled, username: next.username, password: "" });
+      }
     }).catch(report);
+    const tabAtStart = tabRevision.current;
     void api.tabSettings().then((next) => {
-      if (!active) return;
+      if (!active || tabAtStart !== tabRevision.current) return;
       setTabSettings(next);
-      setTabDraft(next);
+      if (!editingTabRef.current) setTabDraft(next);
     }).catch(report);
     return () => { active = false; };
-  }, [message]);
+  }, [message, dataEpoch]);
   useEffect(() => {
+    if (editingPorts) return;
     setProxyPort(String(ports.proxy_port));
     setServicePort(String(ports.service_port));
-  }, [ports.proxy_port, ports.service_port]);
+  }, [ports.proxy_port, ports.service_port, editingPorts]);
 
   const parsePort = (value: string, label: string) => {
     const trimmed = value.trim();
@@ -129,6 +140,7 @@ export function SettingsPage() {
     try {
       setSavingProxy(true);
       const saved = await api.setProxySettings({ ...proxyDraft, password: proxyDraft.password || undefined });
+      proxyRevision.current++;
       setOutboundProxy(saved);
       setProxyDraft({ mode: saved.mode, address: saved.address, auth_enabled: saved.auth_enabled, username: saved.username, password: "" });
       setEditingProxy(false);
@@ -153,6 +165,7 @@ export function SettingsPage() {
       if (tabDraft.mode === "custom" && !tabDraft.address.trim()) throw new Error(t("TAB 服务地址不能为空"));
       setSavingTab(true);
       const saved = await api.setTabSettings({ ...tabDraft, address: tabDraft.address.trim() });
+      tabRevision.current++;
       setTabSettings(saved);
       setTabDraft(saved);
       setEditingTab(false);

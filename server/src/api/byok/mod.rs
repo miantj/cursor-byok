@@ -156,16 +156,17 @@ async fn generate(
     else {
         return api_error(StatusCode::NOT_FOUND, "model not found");
     };
+    let config = match state.store.model(&model.internal_id).await {
+        Ok(Some(config)) => config,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "model not found"),
+        Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
     if let Some(native) = &state.native {
-        match state.store.model(&model.internal_id).await {
-            Ok(Some(config)) if protocol.provider_type() == config.provider_type() => {
-                return match native.forward(protocol, &headers, body, &config).await {
-                    Ok(response) => response,
-                    Err(error) => api_error(StatusCode::BAD_GATEWAY, error),
-                };
-            }
-            Ok(_) => {}
-            Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        if protocol.provider_type() == config.provider_type() {
+            return match native.forward(protocol, &headers, body, &config).await {
+                Ok(response) => response,
+                Err(error) => api_error(StatusCode::BAD_GATEWAY, error),
+            };
         }
     }
     let parsed = match protocol::parse(protocol, &body) {
@@ -175,6 +176,7 @@ async fn generate(
     let id = format!("external-api:{}", uuid::Uuid::new_v4());
     let mut request = parsed.request;
     request.model.model_id = model.internal_id.clone();
+    protocol::adapt_replay_for_provider(&mut request, config.provider_type());
     let invocation = ModelInvocation {
         call_id: id.clone(),
         run_id: id.clone(),

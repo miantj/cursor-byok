@@ -15,7 +15,7 @@ type TriggerProps = {
   onBlur?: FocusEventHandler<HTMLElement>;
 };
 
-export function TooltipTrigger({ label, children }: { label: string; children: ReactElement<TriggerProps> }) {
+export function TooltipTrigger({ label, children, shouldShow }: { label: string; shouldShow?: () => boolean; children: ReactElement<TriggerProps> }) {
   const { show: showTooltip, hide: hideTooltip } = useTooltip();
   const [anchor, setAnchor] = useState<TooltipAnchor | null>(null);
   const tooltipId = useId();
@@ -50,7 +50,7 @@ export function TooltipTrigger({ label, children }: { label: string; children: R
     "aria-describedby": [children.props["aria-describedby"], anchor ? tooltipId : null].filter(Boolean).join(" ") || undefined,
     onPointerMove: (event) => {
       children.props.onPointerMove?.(event);
-      if (event.pointerType !== "touch" && event.buttons === 0 && !anchor) {
+      if (event.pointerType !== "touch" && event.buttons === 0 && !anchor && (!shouldShow || shouldShow())) {
         const nextAnchor = anchorFor(event.currentTarget);
         setAnchor(nextAnchor);
         showTooltip(nextAnchor, tooltipId, label);
@@ -67,7 +67,7 @@ export function TooltipTrigger({ label, children }: { label: string; children: R
     onFocus: (event) => {
       children.props.onFocus?.(event);
       clearTimer();
-      if (event.currentTarget.matches(":focus-visible")) {
+      if (event.currentTarget.matches(":focus-visible") && (!shouldShow || shouldShow())) {
         const nextAnchor = anchorFor(event.currentTarget);
         setAnchor(nextAnchor);
         showTooltip(nextAnchor, tooltipId, label);

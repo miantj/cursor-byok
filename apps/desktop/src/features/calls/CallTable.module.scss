@@ -9,4 +9,7 @@
 }
 
 .completed { color: #56b870; }
+.error,
 .failed { color: var(--vscode-errorForeground, #f48771); }
+.running { color: var(--vscode-textLink-foreground, #3794ff); }
+.cancelled { color: var(--vscode-descriptionForeground); }

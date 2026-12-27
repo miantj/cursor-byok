@@ -10,8 +10,6 @@ cursor-server.db-shm
 cursor-server.db-wal
 gen/
 logs.zip
-frontend/bindings
-dist
 node_modules
 *.tsbuildinfo
 cursor-server.tar
@@ -22,14 +20,3 @@ cursor-server.tar
 /server/*.db
 /server/*.db-shm
 /server/*.db-wal
-server-node/cursor.tar
-server-go/cursor.tar
-server-go/log/
-.cursor-local-assistant
-.cursor-local-assistant-v2
-.cursor-app-formatted/
-proto/extensions-cursor-app/
-cursor-tab-server/cursor-tab-server-linux-amd64.tar
-/scripts/cursor-proto/proto/*
-!/scripts/cursor-proto/proto/agent_v1.proto
-!/scripts/cursor-proto/proto/aiserver_v1.proto
