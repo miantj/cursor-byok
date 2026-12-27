@@ -294,11 +294,18 @@ impl CursorRelay {
         let method = parts.method;
         let url = parts.uri.to_string();
         let mut headers = parts.headers;
+        let use_h2 = requires_http2_passthrough(parts.uri.host().unwrap_or_default(), &headers);
         headers.remove(header::HOST);
         remove_hop_by_hop_headers(&mut headers);
-        join_cookie_headers(&mut headers);
+        if !use_h2 {
+            join_cookie_headers(&mut headers);
+        }
 
-        let client = match self.clients.passthrough_client().await {
+        let client = match if use_h2 {
+            self.clients.passthrough_h2_client().await
+        } else {
+            self.clients.passthrough_client().await
+        } {
             Ok(client) => client,
             Err(error) => {
                 let detail = crate::error::error_detail(&error);
@@ -401,6 +408,23 @@ fn is_websocket_upgrade(request: &Request<Body>) -> bool {
         .get(header::UPGRADE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn requires_http2_passthrough(host: &str, headers: &header::HeaderMap) -> bool {
+    let is_grpc = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .trim()
+                .get(..16)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/grpc"))
+        });
+    if is_grpc {
+        return true;
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "api5.cursor.sh" || host.ends_with(".api5.cursor.sh")
 }
 
 fn join_cookie_headers(headers: &mut header::HeaderMap) {
@@ -1144,5 +1168,34 @@ mod tests {
         assert!(!head2_lower.contains("content-length:"), "{head2}");
         assert_eq!(body2, "3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn requires_http2_passthrough_matches_grpc_and_api5_hosts() {
+        let empty = header::HeaderMap::new();
+        assert!(requires_http2_passthrough(
+            "agentn.global.api5.cursor.sh",
+            &empty
+        ));
+        assert!(requires_http2_passthrough("api5.cursor.sh", &empty));
+        assert!(!requires_http2_passthrough("api2.cursor.sh", &empty));
+        assert!(!requires_http2_passthrough(
+            "us-only.gcpp.cursor.sh",
+            &empty
+        ));
+
+        let mut grpc = header::HeaderMap::new();
+        grpc.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/grpc+proto"),
+        );
+        assert!(requires_http2_passthrough("api2.cursor.sh", &grpc));
+
+        let mut connect = header::HeaderMap::new();
+        connect.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/proto"),
+        );
+        assert!(!requires_http2_passthrough("api2.cursor.sh", &connect));
     }
 }

@@ -67,6 +67,7 @@ struct ClientCache {
     default: Option<reqwest::Client>,
     cursor: Option<reqwest::Client>,
     passthrough: Option<reqwest::Client>,
+    passthrough_h2: Option<reqwest::Client>,
     provider: Option<(Duration, reqwest::Client)>,
     proxy_settings: Option<ProxySettingsSecret>,
     system_matcher: Option<(Instant, Arc<Matcher>)>,
@@ -122,15 +123,26 @@ impl NetworkClients {
         if let Some(client) = cache.passthrough.clone() {
             return Ok(client);
         }
-        let client = cursor_client_builder(&self.store)
+        let client = passthrough_client_builder(&self.store)
             .await?
             .http1_only()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
             .build()?;
         cache.passthrough = Some(client.clone());
+        Ok(client)
+    }
+
+    /// HTTP/2-capable transparent passthrough client for endpoints or protocols
+    /// that require HTTP/2 (such as gRPC and `*.api5.cursor.sh`).
+    pub async fn passthrough_h2_client(&self) -> Result<reqwest::Client> {
+        if let Some(client) = self.cache.read().await.passthrough_h2.clone() {
+            return Ok(client);
+        }
+        let mut cache = self.cache.write().await;
+        if let Some(client) = cache.passthrough_h2.clone() {
+            return Ok(client);
+        }
+        let client = passthrough_client_builder(&self.store).await?.build()?;
+        cache.passthrough_h2 = Some(client.clone());
         Ok(client)
     }
 
@@ -243,6 +255,15 @@ async fn cursor_client_builder(store: &Store) -> Result<reqwest::ClientBuilder> 
         .pool_idle_timeout(CURSOR_POOL_IDLE_TIMEOUT)
         .tcp_keepalive(CURSOR_TCP_KEEPALIVE)
         .redirect(reqwest::redirect::Policy::none()))
+}
+
+async fn passthrough_client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
+    Ok(cursor_client_builder(store)
+        .await?
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd())
 }
 
 fn custom_proxy(settings: &ProxySettingsSecret) -> Result<reqwest::Proxy> {

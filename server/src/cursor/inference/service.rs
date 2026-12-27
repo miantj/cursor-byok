@@ -22,7 +22,7 @@ use hudsucker::{
     Body as ProxyBody, Error as ProxyError,
 };
 use prost::Message;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
@@ -907,6 +907,27 @@ fn finish_local_trace(
 type ActiveInvocations = Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>;
 type LastInvocationError = Arc<Mutex<Option<String>>>;
 
+struct PrimeGuard(Option<watch::Sender<bool>>);
+
+impl PrimeGuard {
+    fn mark_primed(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for PrimeGuard {
+    fn drop(&mut self) {
+        self.mark_primed();
+    }
+}
+
+enum FirstCallGate {
+    Prime(PrimeGuard),
+    Wait(watch::Receiver<bool>),
+}
+
 fn retry_delay(error: &crate::Error, retries_done: u32, base_delay: Duration) -> Duration {
     base_delay
         .saturating_mul(1 << retries_done.min(MAX_INVOCATION_RETRIES))
@@ -1010,6 +1031,8 @@ async fn run_byok_session(
     let active_invocations: ActiveInvocations = Arc::new(Mutex::new(HashMap::new()));
     let mut invocation_counts: HashMap<String, u32> = HashMap::new();
     let mut call_index: u64 = 0;
+    let (first_call_primed_tx, first_call_primed_rx) = watch::channel(false);
+    let mut first_call_primed_tx = Some(first_call_primed_tx);
     let mut incoming = body_data_stream(body);
 
     // Drain the decoder before awaiting more input, including bytes buffered
@@ -1030,6 +1053,8 @@ async fn run_byok_session(
                     &conversation_id,
                     prompt_cache_key.as_deref(),
                     &mut call_index,
+                    &mut first_call_primed_tx,
+                    &first_call_primed_rx,
                     &mut invocation_counts,
                     &active_invocations,
                     &last_invocation_error,
@@ -1119,6 +1144,8 @@ async fn handle_client_frame(
     conversation_id: &str,
     prompt_cache_key: Option<&str>,
     call_index: &mut u64,
+    first_call_primed_tx: &mut Option<watch::Sender<bool>>,
+    first_call_primed_rx: &watch::Receiver<bool>,
     invocation_counts: &mut HashMap<String, u32>,
     active_invocations: &ActiveInvocations,
     last_invocation_error: &LastInvocationError,
@@ -1171,6 +1198,11 @@ async fn handle_client_frame(
             }
             let current_index = *call_index;
             *call_index += 1;
+            let first_call_gate = if let Some(prime_tx) = first_call_primed_tx.take() {
+                FirstCallGate::Prime(PrimeGuard(Some(prime_tx)))
+            } else {
+                FirstCallGate::Wait(first_call_primed_rx.clone())
+            };
             let provider = provider.clone();
             let model = model.clone();
             let tx = tx.clone();
@@ -1189,6 +1221,7 @@ async fn handle_client_frame(
                     prompt_cache_key,
                     invoke,
                     current_index,
+                    first_call_gate,
                     cancel,
                     active,
                     last_error,
@@ -1238,6 +1271,7 @@ async fn execute_invocation(
     prompt_cache_key: Option<String>,
     invoke: RunInferenceInvokeModel,
     provider_call_index: u64,
+    first_call_gate: FirstCallGate,
     cancel: Arc<CancellationToken>,
     active_invocations: ActiveInvocations,
     last_invocation_error: LastInvocationError,
@@ -1284,6 +1318,42 @@ async fn execute_invocation(
         remove_active_if_current(&active_invocations, &invocation_id, &cancel);
         return;
     }
+
+    // If a concurrent follow-up invocation (such as Cursor's pre-stream background
+    // self-summary) arrives while the first invocation is still prefilling a cold
+    // prompt cache, wait until the first invocation receives its first provider event
+    // (or finishes) so both do not pay full uncached input tokens in parallel.
+    let mut first_call_prime = match first_call_gate {
+        FirstCallGate::Prime(guard) => Some(guard),
+        FirstCallGate::Wait(mut rx) => {
+            if !*rx.borrow() {
+                let cancelled = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => true,
+                    _ = async {
+                        let _ = rx.wait_for(|primed| *primed).await;
+                    } => false,
+                };
+                if cancelled {
+                    remove_active_if_current(&active_invocations, &invocation_id, &cancel);
+                    let _ = tx
+                        .send(ServerOutput::message(ServerMsg::InvocationEnd(
+                            RunInferenceInvocationEnd {
+                                invocation_id,
+                                error: Some(RunInferenceInvocationError {
+                                    code: 1, // Connect Code.Canceled
+                                    message: "Invocation canceled".into(),
+                                    details: Vec::new(),
+                                }),
+                            },
+                        )))
+                        .await;
+                    return;
+                }
+            }
+            None
+        }
+    };
 
     let mut error_out = None;
     'retry: for attempt in 0..=MAX_INVOCATION_RETRIES {
@@ -1337,6 +1407,9 @@ async fn execute_invocation(
             };
             match item {
                 Ok(event) => {
+                    if let Some(guard) = first_call_prime.as_mut() {
+                        guard.mark_primed();
+                    }
                     let done = matches!(event, ModelEvent::Done(_));
                     let translated = translator.translate(event);
                     if !translated.is_empty() {
@@ -2961,5 +3034,223 @@ mod tests {
         assert!(err.is_none());
         assert!(writer.await.unwrap());
         assert_eq!(accepts_agent_events, Some(true));
+    }
+
+    #[tokio::test]
+    async fn concurrent_second_invocation_waits_for_first_call_to_prime_cache() {
+        struct GatedFirstCallProvider {
+            release_first: Arc<Notify>,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Provider for GatedFirstCallProvider {
+            fn stream(
+                &self,
+                invocation: ModelInvocation,
+                _cancellation: CancellationToken,
+            ) -> crate::provider::ProviderStream {
+                let release_first = self.release_first.clone();
+                let events = self.events.clone();
+                let call_id = invocation.call_id.clone();
+                Box::pin(async_stream::try_stream! {
+                    events.lock().unwrap().push(format!("start:{call_id}"));
+                    if call_id == "inv-0" {
+                        release_first.notified().await;
+                        events.lock().unwrap().push("first_event:inv-0".into());
+                    }
+                    yield ModelEvent::TextDelta("ok".into());
+                    yield ModelEvent::Done(crate::provider::FinishReason::Stop);
+                })
+            }
+        }
+
+        let release_first = Arc::new(Notify::new());
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let provider = Arc::new(GatedFirstCallProvider {
+            release_first: release_first.clone(),
+            events: events.clone(),
+        });
+
+        let (msg_tx, msg_rx) = mpsc::channel(32);
+        let (tx, mut rx) = mpsc::channel(32);
+        let writer = tokio::spawn(run_server_writer(msg_rx, tx, None));
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+
+        let make_invoke = |id: &str, seq: u64| {
+            encode_connect_frame(&RunInferenceClientMessage {
+                append_seq: seq,
+                message: Some(ClientMsg::InvokeModel(RunInferenceInvokeModel {
+                    invocation_id: id.into(),
+                    request: Some(crate::cursor::inference::codec::InferenceStreamRequest {
+                        messages: vec![],
+                        ..Default::default()
+                    }),
+                    purpose: 0,
+                })),
+            })
+            .unwrap()
+        };
+
+        let session = tokio::spawn(run_byok_session(
+            provider,
+            test_model(),
+            RunInferenceRunRequest {
+                conversation_id: "conv-prime-gate".into(),
+                ..Default::default()
+            },
+            1,
+            ProxyBody::from_stream(ReceiverStream::new(in_rx)),
+            ConnectFrameDecoder::default(),
+            msg_tx,
+            None,
+            Duration::from_millis(1),
+        ));
+
+        in_tx.send(Ok(make_invoke("inv-0", 2))).await.unwrap();
+        in_tx.send(Ok(make_invoke("inv-1", 3))).await.unwrap();
+
+        // Give both tasks a chance to run; inv-1 must stay gated behind inv-0's first event.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(*events.lock().unwrap(), vec!["start:inv-0"]);
+
+        release_first.notify_one();
+
+        let mut ended = Vec::new();
+        let mut decoder = ConnectFrameDecoder::default();
+        while ended.len() < 2 {
+            let chunk = rx.recv().await.unwrap().unwrap();
+            decoder.push(&chunk);
+            while let Some((flags, body)) = decoder.next_frame().unwrap() {
+                if (flags & END_STREAM_FLAG) != 0 {
+                    continue;
+                }
+                let msg = RunInferenceServerMessage::decode(body).unwrap();
+                if let Some(ServerMsg::InvocationEnd(end)) = msg.message {
+                    assert!(end.error.is_none());
+                    ended.push(end.invocation_id);
+                }
+            }
+        }
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        while rx.recv().await.is_some() {}
+        session.await.unwrap();
+        writer.await.unwrap();
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded, vec!["start:inv-0", "first_event:inv-0", "start:inv-1"]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiting_second_invocation_exits_promptly_while_first_call_is_priming() {
+        struct HangingFirstProvider {
+            started: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Provider for HangingFirstProvider {
+            fn stream(
+                &self,
+                invocation: ModelInvocation,
+                cancellation: CancellationToken,
+            ) -> crate::provider::ProviderStream {
+                let started = self.started.clone();
+                let call_id = invocation.call_id.clone();
+                Box::pin(async_stream::try_stream! {
+                    started.lock().unwrap().push(call_id);
+                    cancellation.cancelled().await;
+                    yield ModelEvent::Done(crate::provider::FinishReason::Stop);
+                })
+            }
+        }
+
+        let started = Arc::new(Mutex::new(Vec::<String>::new()));
+        let provider = Arc::new(HangingFirstProvider {
+            started: started.clone(),
+        });
+
+        let (msg_tx, msg_rx) = mpsc::channel(32);
+        let (tx, mut rx) = mpsc::channel(32);
+        let writer = tokio::spawn(run_server_writer(msg_rx, tx, None));
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+
+        let make_invoke = |id: &str, seq: u64| {
+            encode_connect_frame(&RunInferenceClientMessage {
+                append_seq: seq,
+                message: Some(ClientMsg::InvokeModel(RunInferenceInvokeModel {
+                    invocation_id: id.into(),
+                    request: Some(crate::cursor::inference::codec::InferenceStreamRequest {
+                        messages: vec![],
+                        ..Default::default()
+                    }),
+                    purpose: 0,
+                })),
+            })
+            .unwrap()
+        };
+
+        let session = tokio::spawn(run_byok_session(
+            provider,
+            test_model(),
+            RunInferenceRunRequest {
+                conversation_id: "conv-cancel-wait".into(),
+                ..Default::default()
+            },
+            1,
+            ProxyBody::from_stream(ReceiverStream::new(in_rx)),
+            ConnectFrameDecoder::default(),
+            msg_tx,
+            None,
+            Duration::from_millis(1),
+        ));
+
+        in_tx.send(Ok(make_invoke("inv-0", 2))).await.unwrap();
+        in_tx.send(Ok(make_invoke("inv-1", 3))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        in_tx
+            .send(Ok(encode_connect_frame(&RunInferenceClientMessage {
+                append_seq: 4,
+                message: Some(ClientMsg::CancelInvocation(
+                    crate::cursor::inference::codec::RunInferenceCancelInvocation {
+                        invocation_id: "inv-1".into(),
+                    },
+                )),
+            })
+            .unwrap()))
+            .await
+            .unwrap();
+
+        let mut decoder = ConnectFrameDecoder::default();
+        let canceled_end = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let chunk = rx.recv().await.unwrap().unwrap();
+                decoder.push(&chunk);
+                while let Some((flags, body)) = decoder.next_frame().unwrap() {
+                    if (flags & END_STREAM_FLAG) != 0 {
+                        continue;
+                    }
+                    let msg = RunInferenceServerMessage::decode(body).unwrap();
+                    if let Some(ServerMsg::InvocationEnd(end)) = msg.message {
+                        if end.invocation_id == "inv-1" {
+                            return end;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("cancelled waiting invocation must end promptly");
+
+        assert_eq!(canceled_end.error.as_ref().map(|e| e.code), Some(1));
+        assert_eq!(*started.lock().unwrap(), vec!["inv-0"]);
+
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(true)).unwrap()))
+            .await
+            .unwrap();
+        while rx.recv().await.is_some() {}
+        session.await.unwrap();
+        writer.await.unwrap();
     }
 }
