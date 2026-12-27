@@ -411,7 +411,7 @@ async fn deferred_trace_skips_db_when_unused_and_preserves_monotonic_counts_when
         .is_none());
 
     // Activated deferred trace keeps summary bytes even beyond capture cap and
-    // clamps first_response_at_ms >= received_at_ms after idle prewarm delay.
+    // measures first_response_at_ms from the first post-adoption response, not prewarm RunReady.
     let adopted = CursorTraceRecorder::start_deferred(
         store.clone(),
         "deferred-adopted".into(),
@@ -425,13 +425,37 @@ async fn deferred_trace_skips_db_when_unused_and_preserves_monotonic_counts_when
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(adopted.activate());
     assert!(!adopted.activate());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    adopted.response(Bytes::from_static(b"delta"));
     adopted.finish("completed", None);
 
     let trace = wait_for_terminal(&store, "deferred-adopted").await;
     assert_eq!(trace.status, "completed");
     assert_eq!(trace.request_bytes, (MAX_CAPTURE_BYTES + 10) as i64);
-    assert_eq!(trace.response_bytes, 5);
-    assert_eq!(trace.response_event_count, 1);
-    assert!(trace.first_response_at_ms.unwrap() >= trace.received_at_ms);
+    assert_eq!(trace.response_bytes, 10);
+    assert_eq!(trace.response_event_count, 2);
+    assert!(
+        trace.first_response_at_ms.unwrap() >= trace.received_at_ms + 15,
+        "adopted prewarm first_response_at_ms ({:?}) must reflect post-adoption response, not received_at_ms ({})",
+        trace.first_response_at_ms,
+        trace.received_at_ms
+    );
     assert!(trace.finished_at_ms.unwrap() >= trace.first_response_at_ms.unwrap());
+
+    // Activated deferred trace that finishes without any post-adoption response
+    // leaves first_response_at_ms unset rather than reporting a 0ms response.
+    let adopted_no_reply = CursorTraceRecorder::start_deferred(
+        store.clone(),
+        "deferred-adopted-no-reply".into(),
+        Some("conv"),
+        "local_byok",
+        Some("model"),
+    );
+    adopted_no_reply.response_started(200);
+    adopted_no_reply.response(Bytes::from_static(b"ready"));
+    assert!(adopted_no_reply.activate());
+    adopted_no_reply.finish("cancelled", None);
+    let trace = wait_for_terminal(&store, "deferred-adopted-no-reply").await;
+    assert_eq!(trace.status, "cancelled");
+    assert_eq!(trace.first_response_at_ms, None);
 }

@@ -335,6 +335,7 @@ pub(crate) fn remove_hop_by_hop_headers(headers: &mut axum::http::HeaderMap) {
         headers.remove(name);
     }
     headers.remove("keep-alive");
+    headers.remove("proxy-connection");
 }
 
 #[cfg(test)]

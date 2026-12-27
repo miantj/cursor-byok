@@ -164,7 +164,8 @@ impl Store {
         Ok(())
     }
 
-    pub async fn start_llm_call(&self, call: &NewLlmCall) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) async fn start_llm_call(&self, call: &NewLlmCall) -> Result<()> {
         self.start_llm_call_at(call, now_ms()).await
     }
 
@@ -240,9 +241,9 @@ impl Store {
                 }
             }
             for chunk in &batch.chunks {
-                let data = chunk.data.as_deref().ok_or_else(|| {
-                    crate::Error::Store("detailed LLM chunk is missing payload data".into())
-                })?;
+                let Some(data) = chunk.data.as_deref() else {
+                    continue;
+                };
                 sqlx::query("INSERT INTO llm_call_response_chunks(call_id, seq, received_offset_ms, data, byte_count) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
                     .bind(call_id)
                     .bind(chunk.seq)

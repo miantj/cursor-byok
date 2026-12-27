@@ -522,7 +522,7 @@ impl RunInferenceService {
         let retry_base_delay = self.retry_base_delay;
         let sessions = sse_cleanup.as_ref().map(|_| self.sse_sessions.clone());
         tokio::spawn(async move {
-            let (end, last_invocation_error, unused_prewarm) = run_byok_session(
+            let (end, last_invocation_error) = run_byok_session(
                 provider,
                 model,
                 run_request,
@@ -538,7 +538,6 @@ impl RunInferenceService {
                 &trace,
                 end,
                 last_invocation_error,
-                unused_prewarm,
                 writer.await.unwrap_or(false),
             );
             if let (Some(sessions), Some((key, session_in_tx))) = (sessions, sse_cleanup) {
@@ -892,13 +891,11 @@ fn finish_local_trace(
     trace: &CursorTraceRecorder,
     end: SessionEnd,
     last_invocation_error: Option<String>,
-    unused_prewarm: bool,
     terminal_sent: bool,
 ) {
     match end {
         SessionEnd::ProtocolError(error) => trace.finish("error", Some(error.to_string())),
         _ if last_invocation_error.is_some() => trace.finish("error", last_invocation_error),
-        _ if unused_prewarm => trace.finish("cancelled", None),
         SessionEnd::FinishRun { aborted: true, .. } | SessionEnd::ResponseClosed => {
             trace.finish("cancelled", None)
         }
@@ -951,7 +948,7 @@ async fn run_byok_session(
     tx: mpsc::Sender<ServerOutput>,
     trace: Option<CursorTraceRecorder>,
     retry_base_delay: Duration,
-) -> (SessionEnd, Option<String>, bool) {
+) -> (SessionEnd, Option<String>) {
     let last_client_seq = Arc::new(AtomicU64::new(initial_client_seq));
     let last_invocation_error: LastInvocationError = Arc::new(Mutex::new(None));
     let run_id = trace
@@ -959,7 +956,6 @@ async fn run_byok_session(
         .map(|trace| trace.request_id().to_owned())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let conversation_id = run_request.conversation_id.clone();
-    let is_prewarm = run_request.prewarm;
     let prompt_cache_key = run_request.prompt_cache_key.clone();
 
     let resolved_model =
@@ -1008,7 +1004,7 @@ async fn run_byok_session(
         .await
         .is_err()
     {
-        return (SessionEnd::ResponseClosed, None, is_prewarm);
+        return (SessionEnd::ResponseClosed, None);
     }
 
     let active_invocations: ActiveInvocations = Arc::new(Mutex::new(HashMap::new()));
@@ -1078,7 +1074,6 @@ async fn run_byok_session(
     };
 
     cancel_all(&active_invocations);
-    let unused_prewarm = is_prewarm && call_index == 0;
     let error = match &end {
         SessionEnd::ResponseClosed => {
             return (
@@ -1087,7 +1082,6 @@ async fn run_byok_session(
                     .lock()
                     .expect("last invocation error lock poisoned")
                     .clone(),
-                unused_prewarm,
             );
         }
         SessionEnd::ProtocolError(error) => {
@@ -1112,7 +1106,7 @@ async fn run_byok_session(
         .lock()
         .expect("last invocation error lock poisoned")
         .clone();
-    (end, recorded_error, unused_prewarm)
+    (end, recorded_error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2962,7 +2956,7 @@ mod tests {
                 }
             }
         }
-        let (end, err, _) = session.await.unwrap();
+        let (end, err) = session.await.unwrap();
         assert!(matches!(end, SessionEnd::FinishRun { aborted: false, .. }));
         assert!(err.is_none());
         assert!(writer.await.unwrap());

@@ -1,6 +1,10 @@
 //! Owns reusable outbound HTTP clients configured from persisted proxy settings.
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -15,6 +19,7 @@ const LOCAL_NO_PROXY: &str = "localhost,127.0.0.0/8,::1";
 const CURSOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CURSOR_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CURSOR_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamProxyScheme {
@@ -64,6 +69,7 @@ struct ClientCache {
     passthrough: Option<reqwest::Client>,
     provider: Option<(Duration, reqwest::Client)>,
     proxy_settings: Option<ProxySettingsSecret>,
+    system_matcher: Option<(Instant, Arc<Matcher>)>,
 }
 
 impl NetworkClients {
@@ -103,6 +109,11 @@ impl NetworkClients {
     /// Transparent passthrough client for local MITM forwarding that preserves
     /// upstream `Content-Encoding` and `Content-Length` headers untouched while
     /// honoring custom `outbound_proxy` and OS system proxy settings.
+    ///
+    /// Uses HTTP/1.1 upstream (matching hudsucker's native passthrough behavior)
+    /// so unrelated concurrent Cursor RPCs are not multiplexed onto a single
+    /// HTTP/2 connection where one reset or Envoy disconnect kills every in-flight
+    /// request simultaneously.
     pub async fn passthrough_client(&self) -> Result<reqwest::Client> {
         if let Some(client) = self.cache.read().await.passthrough.clone() {
             return Ok(client);
@@ -113,6 +124,7 @@ impl NetworkClients {
         }
         let client = cursor_client_builder(&self.store)
             .await?
+            .http1_only()
             .no_gzip()
             .no_brotli()
             .no_deflate()
@@ -120,6 +132,21 @@ impl NetworkClients {
             .build()?;
         cache.passthrough = Some(client.clone());
         Ok(client)
+    }
+
+    async fn system_proxy_matcher(&self) -> Arc<Matcher> {
+        if let Some((captured_at, matcher)) = self.cache.read().await.system_matcher.as_ref() {
+            if captured_at.elapsed() < SYSTEM_PROXY_CACHE_TTL {
+                return Arc::clone(matcher);
+            }
+        }
+        let matcher = match tokio::task::spawn_blocking(Matcher::from_system).await {
+            Ok(matcher) => Arc::new(matcher),
+            Err(_) => Arc::new(Matcher::from_env()),
+        };
+        let mut cache = self.cache.write().await;
+        cache.system_matcher = Some((Instant::now(), Arc::clone(&matcher)));
+        matcher
     }
 
     async fn proxy_settings_secret(&self) -> Result<ProxySettingsSecret> {
@@ -151,8 +178,16 @@ impl NetworkClients {
             return Ok(None);
         }
         let settings = self.proxy_settings_secret().await?;
-        Ok(resolve_connect_proxy_with_settings(
-            &settings,
+        if settings.mode.is_custom() {
+            return Ok(resolve_custom_connect_proxy(
+                &settings,
+                &target_uri,
+                local_proxy_port,
+            ));
+        }
+        let matcher = self.system_proxy_matcher().await;
+        Ok(resolve_connect_proxy_from_matcher(
+            &matcher,
             &target_uri,
             local_proxy_port,
         ))
@@ -190,7 +225,7 @@ impl NetworkClients {
     }
 }
 
-pub async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
+async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
     let settings = store.proxy_settings_secret().await?;
     // Use the platform TLS stack for compatibility with provider gateways that
     // only offer legacy TLS 1.2 cipher suites unsupported by rustls.
@@ -251,24 +286,20 @@ fn connect_target_uri(authority: &str) -> Option<axum::http::Uri> {
     format!("https://{authority}/").parse().ok()
 }
 
-fn resolve_connect_proxy_with_settings(
+fn resolve_custom_connect_proxy(
     settings: &ProxySettingsSecret,
     target_uri: &axum::http::Uri,
     local_proxy_port: u16,
 ) -> Option<UpstreamProxy> {
-    if settings.mode.is_custom() {
-        let matcher = Matcher::builder()
-            .all(&settings.address)
-            .no(LOCAL_NO_PROXY)
-            .build();
-        let intercept = matcher.intercept(target_uri)?;
-        let explicit_auth = settings
-            .auth_enabled
-            .then_some((settings.username.as_str(), settings.password.as_str()));
-        return intercept_to_upstream_proxy(&intercept, explicit_auth, local_proxy_port);
-    }
-    let matcher = Matcher::from_system();
-    resolve_connect_proxy_from_matcher(&matcher, target_uri, local_proxy_port)
+    let matcher = Matcher::builder()
+        .all(&settings.address)
+        .no(LOCAL_NO_PROXY)
+        .build();
+    let intercept = matcher.intercept(target_uri)?;
+    let explicit_auth = settings
+        .auth_enabled
+        .then_some((settings.username.as_str(), settings.password.as_str()));
+    intercept_to_upstream_proxy(&intercept, explicit_auth, local_proxy_port)
 }
 
 fn resolve_connect_proxy_from_matcher(
@@ -421,7 +452,7 @@ mod tests {
             password: "secret".into(),
         };
         let target = connect_target_uri("metrics.cursor.com:443").unwrap();
-        let resolved = resolve_connect_proxy_with_settings(&http_settings, &target, 53944).unwrap();
+        let resolved = resolve_custom_connect_proxy(&http_settings, &target, 53944).unwrap();
         assert_eq!(resolved.scheme, UpstreamProxyScheme::Http);
         assert_eq!(resolved.host, "127.0.0.1");
         assert_eq!(resolved.port, 7897);
@@ -431,13 +462,11 @@ mod tests {
         );
 
         // Self-proxy port is rejected to prevent tunnel loops.
-        assert!(resolve_connect_proxy_with_settings(&http_settings, &target, 7897).is_none());
+        assert!(resolve_custom_connect_proxy(&http_settings, &target, 7897).is_none());
 
         // Loopback destinations bypass custom proxies.
         let local_target = connect_target_uri("127.0.0.1:8080").unwrap();
-        assert!(
-            resolve_connect_proxy_with_settings(&http_settings, &local_target, 53944).is_none()
-        );
+        assert!(resolve_custom_connect_proxy(&http_settings, &local_target, 53944).is_none());
 
         // SOCKS5 proxy preserves raw username/password auth.
         let socks_settings = ProxySettingsSecret {
@@ -448,7 +477,7 @@ mod tests {
             password: String::new(),
         };
         let resolved_socks =
-            resolve_connect_proxy_with_settings(&socks_settings, &target, 53944).unwrap();
+            resolve_custom_connect_proxy(&socks_settings, &target, 53944).unwrap();
         assert_eq!(resolved_socks.scheme, UpstreamProxyScheme::Socks5h);
         assert_eq!(resolved_socks.port, 1080);
         assert_eq!(

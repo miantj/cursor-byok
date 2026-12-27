@@ -295,8 +295,8 @@ impl CursorRelay {
         let url = parts.uri.to_string();
         let mut headers = parts.headers;
         headers.remove(header::HOST);
-        headers.remove("proxy-connection");
         remove_hop_by_hop_headers(&mut headers);
+        join_cookie_headers(&mut headers);
 
         let client = match self.clients.passthrough_client().await {
             Ok(client) => client,
@@ -403,6 +403,22 @@ fn is_websocket_upgrade(request: &Request<Body>) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
 }
 
+fn join_cookie_headers(headers: &mut header::HeaderMap) {
+    if headers.get_all(header::COOKIE).iter().count() <= 1 {
+        return;
+    }
+    let mut joined = Vec::new();
+    for value in headers.get_all(header::COOKIE) {
+        if !joined.is_empty() {
+            joined.extend_from_slice(b"; ");
+        }
+        joined.extend_from_slice(value.as_bytes());
+    }
+    if let Ok(value) = header::HeaderValue::from_bytes(&joined) {
+        headers.insert(header::COOKIE, value);
+    }
+}
+
 fn bad_gateway(message: &str) -> Response<Body> {
     Response::builder()
         .status(StatusCode::BAD_GATEWAY)
@@ -418,7 +434,9 @@ pub(crate) fn body_data_stream(
         match Pin::new(&mut body).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
-                    return Poll::Ready(Some(Ok(data)));
+                    if !data.is_empty() {
+                        return Poll::Ready(Some(Ok(data)));
+                    }
                 }
             }
             Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
@@ -517,10 +535,11 @@ where
         }
     };
 
-    let status_line = std::str::from_utf8(&buffer[..header_end])
-        .ok()
-        .and_then(|head| head.lines().next())
-        .unwrap_or_default();
+    let status_line_end = buffer[..header_end]
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .unwrap_or(header_end);
+    let status_line = std::str::from_utf8(&buffer[..status_line_end]).unwrap_or_default();
     let mut parts = status_line.split_whitespace();
     let version = parts.next().unwrap_or_default();
     let status_code = parts
@@ -937,5 +956,193 @@ mod tests {
         tunnel.stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"world");
         upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_data_stream_skips_empty_data_frames() {
+        let chunks = vec![
+            Ok::<Bytes, ProxyError>(Bytes::new()),
+            Ok(Bytes::from_static(b"hello")),
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b" world")),
+        ];
+        let body = Body::from_stream(stream::iter(chunks));
+        let collected = body_data_stream(body)
+            .map(|item| item.unwrap())
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(
+            collected,
+            vec![Bytes::from_static(b"hello"), Bytes::from_static(b" world")]
+        );
+    }
+
+    #[test]
+    fn join_cookie_headers_combines_multiple_http2_cookies() {
+        let mut headers = header::HeaderMap::new();
+        headers.append(header::COOKIE, header::HeaderValue::from_static("a=1"));
+        headers.append(header::COOKIE, header::HeaderValue::from_static("b=2"));
+        join_cookie_headers(&mut headers);
+        let values = headers.get_all(header::COOKIE).iter().collect::<Vec<_>>();
+        assert_eq!(values, vec![&header::HeaderValue::from_static("a=1; b=2")]);
+    }
+
+    #[tokio::test]
+    async fn http_connect_handshake_tolerates_non_utf8_proxy_response_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 512];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\nX-Proxy-Note: \xff\xfe\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let proxy = UpstreamProxy {
+            scheme: UpstreamProxyScheme::Http,
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            auth: UpstreamProxyAuth::None,
+        };
+        let tunnel = open_upstream_tunnel(&proxy, "example.com:443")
+            .await
+            .expect("valid 200 status line must succeed despite non-UTF-8 headers");
+        assert!(tunnel.leading_bytes.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cursor_passthrough_preserves_http1_framing_merges_cookies_and_strips_hop_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite://{}", dir.path().join("framing.db").display());
+        let store = crate::store::Store::connect(&db_url).await.unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        store
+            .set_proxy_settings(crate::store::ProxySettingsInput {
+                mode: crate::store::ProxyMode::Custom,
+                address: format!("http://{proxy_addr}"),
+                auth_enabled: false,
+                username: String::new(),
+                password: None,
+            })
+            .await
+            .unwrap();
+        let clients = NetworkClients::new(store);
+        let mut relay = CursorRelay {
+            backend: SocketAddr::from(([127, 0, 0, 1], 1)),
+            local_proxy_port: 53944,
+            tab_mode: Arc::new(RwLock::new(TabMode::Direct)),
+            clients,
+            run_inference: None,
+        };
+
+        // Case 1: Content-Length + streaming body (with empty chunks) + multi-Cookie + Proxy-Connection.
+        let (seen1_tx, seen1_rx) = oneshot::channel::<String>();
+        let (seen2_tx, seen2_rx) = oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            // Request 1: fixed Content-Length (5 bytes)
+            let (mut s1, _) = proxy_listener.accept().await.unwrap();
+            let mut buf1 = Vec::new();
+            let mut tmp = [0_u8; 1024];
+            loop {
+                let n = s1.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf1.extend_from_slice(&tmp[..n]);
+                if let Some(end) = buf1.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if buf1.len() >= end + 4 + 5 {
+                        break;
+                    }
+                }
+            }
+            let _ = seen1_tx.send(String::from_utf8_lossy(&buf1).into_owned());
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nProxy-Connection: keep-alive\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+
+            // Request 2: chunked streaming body without Content-Length
+            let (mut s2, _) = proxy_listener.accept().await.unwrap();
+            let mut buf2 = Vec::new();
+            loop {
+                let n = s2.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf2.extend_from_slice(&tmp[..n]);
+                if buf2.windows(5).any(|w| w == b"0\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = seen2_tx.send(String::from_utf8_lossy(&buf2).into_owned());
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nProxy-Connection: keep-alive\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
+            )
+            .await
+            .unwrap();
+        });
+
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri("http://api2.cursor.sh/aiserver.v1.AiService/FixedBody")
+            .header(header::CONTENT_LENGTH, "5")
+            .header(header::COOKIE, "a=1")
+            .header(header::COOKIE, "b=2")
+            .header("proxy-connection", "keep-alive")
+            .body(Body::from_stream(stream::iter(vec![
+                Ok::<Bytes, ProxyError>(Bytes::new()),
+                Ok(Bytes::from_static(b"he")),
+                Ok(Bytes::new()),
+                Ok(Bytes::from_static(b"llo")),
+            ])))
+            .unwrap();
+        let resp1 = match relay.route_request(req1).await {
+            RequestOrResponse::Response(response) => response,
+            RequestOrResponse::Request(_) => panic!("expected passthrough response"),
+        };
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert!(resp1.headers().get("proxy-connection").is_none());
+
+        let seen1 = seen1_rx.await.unwrap();
+        let (head1, body1) = seen1.split_once("\r\n\r\n").unwrap();
+        let head1_lower = head1.to_ascii_lowercase();
+        assert!(head1.starts_with("POST http://api2.cursor.sh/aiserver.v1.AiService/FixedBody HTTP/1.1\r\n"));
+        assert!(head1_lower.contains("content-length: 5"), "{head1}");
+        assert!(!head1_lower.contains("transfer-encoding:"), "{head1}");
+        assert!(!head1_lower.contains("proxy-connection:"), "{head1}");
+        assert_eq!(
+            head1_lower.matches("\r\ncookie:").count(),
+            1,
+            "multiple Cookie headers must merge into one HTTP/1.1 header: {head1}"
+        );
+        assert!(head1_lower.contains("\r\ncookie: a=1; b=2"), "{head1}");
+        assert_eq!(body1, "hello");
+
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("http://api2.cursor.sh/aiserver.v1.AiService/ChunkedBody")
+            .body(Body::from_stream(stream::iter(vec![
+                Ok::<Bytes, ProxyError>(Bytes::new()),
+                Ok(Bytes::from_static(b"foo")),
+                Ok(Bytes::new()),
+                Ok(Bytes::from_static(b"bar")),
+            ])))
+            .unwrap();
+        let resp2 = match relay.route_request(req2).await {
+            RequestOrResponse::Response(response) => response,
+            RequestOrResponse::Request(_) => panic!("expected passthrough response"),
+        };
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert!(resp2.headers().get("proxy-connection").is_none());
+
+        let seen2 = seen2_rx.await.unwrap();
+        let (head2, body2) = seen2.split_once("\r\n\r\n").unwrap();
+        let head2_lower = head2.to_ascii_lowercase();
+        assert!(head2_lower.contains("transfer-encoding: chunked"), "{head2}");
+        assert!(!head2_lower.contains("content-length:"), "{head2}");
+        assert_eq!(body2, "3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n");
+        server.await.unwrap();
     }
 }

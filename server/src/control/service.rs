@@ -246,6 +246,16 @@ impl ControlService {
         cancellation: CancellationToken,
     ) -> Result<ModelConnectivityResult> {
         const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+        self.run_model_test_with_timeout(model_hash, cancellation, TEST_TIMEOUT)
+            .await
+    }
+
+    async fn run_model_test_with_timeout(
+        &self,
+        model_hash: &str,
+        cancellation: CancellationToken,
+        timeout: std::time::Duration,
+    ) -> Result<ModelConnectivityResult> {
         const TEST_PROMPT: &str = "Output the numbers 1 through 120 separated by a single space. No commas, no newlines, no explanation.";
 
         let mut model = ModelSpec::new(model_hash);
@@ -283,9 +293,10 @@ impl ControlService {
         let mut first_valid_response_at = None;
         let mut output_tokens = None;
         let mut output = String::new();
-        let stream = self.provider.stream(invocation, cancellation.clone());
-        let completed = tokio::time::timeout(TEST_TIMEOUT, async {
-            futures_util::pin_mut!(stream);
+        // Keep `stream` alive outside the timeout future so its `CancelOnDrop` guard
+        // cannot enqueue a `"cancelled"` finish before timeout persistence commits.
+        let mut stream = self.provider.stream(invocation, cancellation.clone());
+        let completed = tokio::time::timeout(timeout, async {
             let mut finished = false;
             while let Some(event) = stream.next().await {
                 let event = event?;
@@ -321,7 +332,6 @@ impl ControlService {
         match completed {
             Ok(result) => result?,
             Err(_) => {
-                cancellation.cancel();
                 self.store
                     .finish_llm_call(
                         &call_id,
@@ -332,6 +342,8 @@ impl ControlService {
                         Some("model connectivity test timed out after 45 seconds"),
                     )
                     .await?;
+                cancellation.cancel();
+                drop(stream);
                 return Err(Error::Provider(
                     "model connectivity test timed out after 45 seconds".into(),
                 ));
@@ -1065,5 +1077,117 @@ mod discovery_tests {
         .unwrap_err();
         server.abort();
         assert!(error.to_string().contains("502"));
+    }
+
+    #[tokio::test]
+    async fn model_test_timeout_records_timeout_error_before_cancel_on_drop() {
+        struct HangingRecordedProvider {
+            store: Store,
+            started: Mutex<
+                Option<tokio::sync::oneshot::Sender<(String, crate::provider::CallRecorder)>>,
+            >,
+        }
+
+        impl Provider for HangingRecordedProvider {
+            fn stream(
+                &self,
+                invocation: ModelInvocation,
+                _cancellation: CancellationToken,
+            ) -> crate::provider::ProviderStream {
+                let store = self.store.clone();
+                let started = self.started.lock().unwrap().take();
+                Box::pin(async_stream::try_stream! {
+                    let recorder = crate::provider::CallRecorder::start(
+                        store,
+                        crate::model::NewLlmCall {
+                            call_id: invocation.call_id.clone(),
+                            run_id: invocation.run_id.clone(),
+                            conversation_id: invocation.conversation_id.clone(),
+                            provider_call_index: 0,
+                            model_hash: invocation.request.model.model_id.clone(),
+                            provider_type: ProviderType::OpenAiChat,
+                            provider_url: "https://example.invalid".into(),
+                            request_type: ProviderType::OpenAiChat,
+                            request_url: "https://example.invalid/v1/chat/completions".into(),
+                            model_id: "hanging-model".into(),
+                            display_name: "Hanging Model".into(),
+                            reasoning_effort: None,
+                            fast: false,
+                            message_count: 1,
+                            tool_count: 0,
+                            detailed: false,
+                        },
+                    )
+                    .await?;
+                    // Ensure the initial 'running' row is committed before timing out.
+                    recorder.flush().await;
+                    let _cancel_on_drop = recorder.cancel_on_drop();
+                    if let Some(tx) = started {
+                        let _ = tx.send((invocation.call_id, recorder));
+                    }
+                    std::future::pending::<()>().await;
+                    yield ModelEvent::TextEnd;
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("timeout-test.db").display()
+        ))
+        .await
+        .unwrap();
+        let model = store
+            .create_model(&ModelConfigInput {
+                sort_order: 0,
+                display_name: "Hanging Model".into(),
+                group_name: None,
+                model_type: ModelType::OpenAi,
+                base_url: "https://example.invalid/v1/chat/completions".into(),
+                use_full_url: true,
+                api_key: "test-key".into(),
+                tooltip_data: "Hanging Model".into(),
+                model_id: "hanging-model".into(),
+                reasoning_effort: None,
+                openai_endpoint: crate::model::OPENAI_CHAT_ENDPOINT.into(),
+                openai_extra_params_enabled: false,
+                openai_extra_params: json!({}),
+                custom_headers_enabled: false,
+                custom_headers: json!({}),
+                anthropic_extra_params_enabled: false,
+                anthropic_extra_params: json!({}),
+                context_window_tokens: None,
+                max_completion_tokens: None,
+                anthropic_max_tokens: None,
+                anthropic_thinking_effort: None,
+                thinking_budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let provider = Arc::new(HangingRecordedProvider {
+            store: store.clone(),
+            started: Mutex::new(Some(tx)),
+        });
+        let clients = crate::network::NetworkClients::new(store.clone());
+        let service = ControlService::new(store.clone(), provider, clients).unwrap();
+
+        let err = service
+            .run_model_test_with_timeout(
+                &model.model_hash,
+                CancellationToken::new(),
+                std::time::Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        let (call_id, recorder) = rx.await.unwrap();
+        // Flush so CancelOnDrop's queued `"cancelled"` finish is processed too.
+        recorder.flush().await;
+        let call = store.llm_call(&call_id).await.unwrap().unwrap();
+        assert_eq!(call.status, "error");
+        assert_eq!(call.error_kind.as_deref(), Some("timeout"));
     }
 }

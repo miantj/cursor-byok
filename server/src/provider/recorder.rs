@@ -1,7 +1,7 @@
 //! Records provider requests, responses, usage, and timing asynchronously off the hot path.
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         Arc,
     },
     time::Instant,
@@ -56,6 +56,7 @@ struct Inner {
     record_context_usage: bool,
     started: Instant,
     next_chunk: AtomicI64,
+    detail_bytes_remaining: AtomicUsize,
     first_valid_response_recorded: AtomicBool,
     first_text_recorded: AtomicBool,
     finished: AtomicBool,
@@ -89,6 +90,7 @@ enum RecorderCmd {
 
 const MAX_BUFFERED_CHUNKS: usize = 128;
 const MAX_BUFFERED_BYTES: usize = 512 * 1024;
+const MAX_DETAILED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BUFFER_AGE: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl CallRecorder {
@@ -118,6 +120,11 @@ impl CallRecorder {
                 record_context_usage,
                 started,
                 next_chunk: AtomicI64::new(0),
+                detail_bytes_remaining: AtomicUsize::new(if detailed {
+                    MAX_DETAILED_RESPONSE_BYTES
+                } else {
+                    0
+                }),
                 first_valid_response_recorded: AtomicBool::new(false),
                 first_text_recorded: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
@@ -172,13 +179,34 @@ impl CallRecorder {
         let at_ms = now_ms();
         let elapsed = elapsed_ms(self.inner.started);
         let seq = self.inner.next_chunk.fetch_add(1, Ordering::Relaxed);
-        let chunk = if self.inner.detailed {
+        let chunk = if self.inner.detailed && self.reserve_detail_bytes(data.len()) {
             BufferedLlmChunk::new(seq, elapsed, data)
         } else {
             BufferedLlmChunk::metrics(seq, elapsed, data.len())
         };
         let _ = self.inner.tx.send(RecorderCmd::Chunk { at_ms, chunk });
         Ok(())
+    }
+
+    fn reserve_detail_bytes(&self, len: usize) -> bool {
+        let mut current = self.inner.detail_bytes_remaining.load(Ordering::Acquire);
+        loop {
+            if current == 0 || current < len {
+                if current > 0 {
+                    self.inner.detail_bytes_remaining.store(0, Ordering::Release);
+                }
+                return false;
+            }
+            match self.inner.detail_bytes_remaining.compare_exchange_weak(
+                current,
+                current - len,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub async fn event(&self, event: &ModelEvent) -> Result<()> {
@@ -889,5 +917,56 @@ mod tests {
             monotonic_duration < 80,
             "duration_ms={monotonic_duration} unexpectedly included SQLite lock wait"
         );
+    }
+
+    #[tokio::test]
+    async fn detailed_chunk_capture_bounds_memory_without_losing_summary_metrics() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        store.set_detailed_logging(true).await.unwrap();
+        let recorder = CallRecorder::start(
+            store.clone(),
+            NewLlmCall {
+                call_id: "bounded-detail-call".into(),
+                run_id: "run-bounded".into(),
+                conversation_id: "conv-bounded".into(),
+                provider_call_index: 0,
+                model_hash: "plugin:test/model".into(),
+                provider_type: ProviderType::OpenAiChat,
+                provider_url: "https://example.com".into(),
+                request_type: ProviderType::OpenAiChat,
+                request_url: "https://example.com/v1/chat/completions".into(),
+                model_id: "test-model".into(),
+                display_name: "Test Model".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 1,
+                tool_count: 0,
+                detailed: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        recorder.inner.detail_bytes_remaining.store(10, Ordering::Release);
+        recorder.response_chunk(b"123456").await.unwrap();
+        recorder.response_chunk(b"7890123").await.unwrap();
+        recorder.response_chunk(b"").await.unwrap();
+        recorder.response_chunk(b"abcd").await.unwrap();
+        recorder.completed(FinishReason::Stop).await.unwrap();
+        recorder.flush().await;
+
+        let call = store.llm_call("bounded-detail-call").await.unwrap().unwrap();
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.response_bytes, 17);
+        assert_eq!(call.stream_event_count, 4);
+        let chunks = store.llm_call_chunks("bounded-detail-call").await.unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].data, "123456");
     }
 }

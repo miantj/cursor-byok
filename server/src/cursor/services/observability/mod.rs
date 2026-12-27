@@ -115,11 +115,9 @@ impl CursorTraceRecorder {
             return false;
         }
         let received_at_ms = now_ms();
-        // Prewarm frames (such as RunReady) may have arrived before adoption;
-        // clamp first_response_at_ms so persisted timings stay monotonic.
-        if let Some(first) = recording.data.first_response_at_ms.as_mut() {
-            *first = (*first).max(received_at_ms);
-        }
+        // Prewarm frames (such as RunReady) arrived before adoption; clear
+        // first_response_at_ms so the first post-adoption response records real TTFR.
+        recording.data.first_response_at_ms = None;
         let (terminal, rx) = oneshot::channel();
         let RecordingBackend::Deferred(deferred) =
             std::mem::replace(&mut recording.backend, RecordingBackend::Active(terminal))
