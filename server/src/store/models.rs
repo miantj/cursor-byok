@@ -355,6 +355,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn anthropic_budget_uses_only_visible_or_enabled_limits() {
+        let mut input = model_input(None);
+        input.model_type = ModelType::Anthropic;
+        input.max_completion_tokens = Some(2048);
+        input.thinking_budget_tokens = Some(2048);
+        assert_eq!(
+            normalize_model_input(&input).unwrap().max_completion_tokens,
+            None
+        );
+        input.max_completion_tokens = Some(100000);
+        input.thinking_budget_tokens = Some(70000);
+        input.anthropic_extra_params = serde_json::json!({"max_tokens": 80000});
+        assert!(normalize_model_input(&input).is_err());
+        input.anthropic_extra_params_enabled = true;
+        assert!(normalize_model_input(&input).is_ok());
+        input.thinking_budget_tokens = None;
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!("4096"),
+            serde_json::json!(-1),
+        ] {
+            input.anthropic_extra_params["max_tokens"] = invalid;
+            assert!(normalize_model_input(&input).is_err());
+        }
+    }
+
     /// 分组名是纯展示字段:入库时去除首尾空白、空串归一为 NULL,
     /// 更新分组名不得改变模型身份哈希。
     #[tokio::test]

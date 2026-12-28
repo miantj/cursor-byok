@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     convert::Infallible,
 };
 
@@ -35,6 +35,7 @@ struct Output {
     thinking: String,
     replay: Option<ProviderReplayState>,
     tools: BTreeMap<usize, ToolOutput>,
+    response_items: BTreeMap<usize, Value>,
     usage: Option<Usage>,
     finish: Option<FinishReason>,
 }
@@ -79,14 +80,12 @@ impl Output {
                 let Some(existing) = previous.value[key].as_array_mut() else {
                     return;
                 };
-                for item in incoming {
-                    if let Some(id) = item["id"].as_str() {
-                        if let Some(current) = existing.iter_mut().find(|v| v["id"] == id) {
-                            *current = item.clone();
-                            continue;
-                        }
+                if state.provider_kind == "openai_responses" {
+                    for item in incoming {
+                        crate::model::merge_reasoning_item(existing, item);
                     }
-                    existing.push(item.clone());
+                } else {
+                    existing.extend(incoming.iter().cloned());
                 }
             }
             ModelEvent::ToolCallStart {
@@ -134,13 +133,18 @@ impl Output {
                     "usage":usage})
             }
             Protocol::Responses => {
-                let mut items = responses_reasoning_items(self, id);
-                if !self.text.is_empty() {
-                    items.push(json!({"id":format!("msg_{id}"),"type":"message","status":"completed",
-                    "role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}));
-                }
-                items.extend(self.tools.values().map(|tool| json!({"type":"function_call","id":format!("fc_{}",tool.id),
-                    "call_id":tool.id,"name":tool.name,"arguments":tool.arguments,"status":"completed"})));
+                let items = if self.response_items.is_empty() {
+                    let mut items = responses_reasoning_items(self, id);
+                    if !self.text.is_empty() {
+                        items.push(json!({"id":format!("msg_{id}"),"type":"message","status":"completed",
+                        "role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}));
+                    }
+                    items.extend(self.tools.values().map(|tool| json!({"type":"function_call","id":format!("fc_{}",tool.id),
+                        "call_id":tool.id,"name":tool.name,"arguments":tool.arguments,"status":"completed"})));
+                    items
+                } else {
+                    self.response_items.values().cloned().collect()
+                };
                 json!({"id":id,"object":"response","created_at":0,"status":"completed","model":model,
                     "output":items,"output_text":self.text,
                     "usage":usage})
@@ -240,13 +244,18 @@ impl Drop for CancelOnDrop {
 
 pub(super) fn streamed(
     protocol: Protocol,
-    mut provider: ProviderStream,
+    provider: ProviderStream,
     cancellation: CancellationToken,
     id: String,
     model: String,
 ) -> Response {
     let events = async_stream::stream! {
         let _cancel = CancelOnDrop(cancellation);
+        let mut provider = if matches!(protocol, Protocol::Messages) {
+            serialize_message_tools(provider)
+        } else {
+            provider
+        };
         let mut output = Output::default();
         if matches!(protocol, Protocol::Chat) {
             yield Ok::<Event, Infallible>(Event::default().data(chat_chunk(&id, &model, json!({"role":"assistant"}), Value::Null).to_string()));
@@ -257,49 +266,49 @@ pub(super) fn streamed(
             yield Ok(Event::default().event("message_start").data(json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":0,"output_tokens":0}}}).to_string()));
         }
         let mut flags = StreamFlags::default();
-        let mut text_closed = false;
         let mut closed_tools = HashSet::new();
         while let Some(result) = provider.next().await {
             match result {
                 Ok(event) => {
                     if matches!(event, ModelEvent::TextDelta(_)) && !flags.text_started && !matches!(protocol, Protocol::Chat) {
-                        for (name, value) in stream_events(protocol, &ModelEvent::TextStart, &id, &model, &output, &mut flags) {
+                        for (name, value) in stream_events(protocol, &ModelEvent::TextStart, &id, &model, &mut output, &mut flags) {
                             yield Ok(Event::default().event(name).data(value.to_string()));
                         }
                     }
                     if matches!(event, ModelEvent::ToolCallStart { .. } | ModelEvent::Done(_)) {
                         let closing = match protocol {
                             Protocol::Chat => Vec::new(),
-                            Protocol::Responses => close_responses_reasoning(&output,&id,&mut flags),
+                            Protocol::Responses => finish_reasoning(&mut output, &id, &flags, false),
                             Protocol::Messages => flags.close_thinking(),
                         };
                         for (name,value) in closing {
                             yield Ok(Event::default().event(name).data(value.to_string()));
                         }
-                        if flags.text_started && !text_closed {
-                            text_closed=true;
-                            for (name, value) in stream_events(protocol, &ModelEvent::TextEnd, &id, &model, &output, &mut flags) {
+                        if flags.text_started {
+                            for (name, value) in stream_events(protocol, &ModelEvent::TextEnd, &id, &model, &mut output, &mut flags) {
                                 yield Ok(Event::default().event(name).data(value.to_string()));
                             }
                         }
                     }
-                    if matches!(event, ModelEvent::TextEnd) && text_closed {continue;}
+                    if matches!(event, ModelEvent::TextEnd) && !flags.text_started { continue; }
+                    if let ModelEvent::ToolCallEnd { index } = &event {
+                        if closed_tools.contains(index) {
+                            continue;
+                        }
+                    }
                     if matches!(event, ModelEvent::Done(_)) {
                         for index in output.tools.keys().filter(|index| !closed_tools.contains(*index)).copied().collect::<Vec<_>>() {
-                            for (name, value) in stream_events(protocol, &ModelEvent::ToolCallEnd { index }, &id, &model, &output, &mut flags) {
+                            for (name, value) in stream_events(protocol, &ModelEvent::ToolCallEnd { index }, &id, &model, &mut output, &mut flags) {
                                 yield Ok(Event::default().event(name).data(value.to_string()));
                             }
                         }
                     }
                     output.update(&event);
-                    for (name, value) in stream_events(protocol, &event, &id, &model, &output, &mut flags) {
+                    for (name, value) in stream_events(protocol, &event, &id, &model, &mut output, &mut flags) {
                         yield Ok(Event::default().event(name).data(value.to_string()));
                     }
-                    if matches!(event, ModelEvent::TextEnd | ModelEvent::Done(_)) {
-                        text_closed = true;
-                    }
-                    if let ModelEvent::ToolCallEnd { index } = event {
-                        closed_tools.insert(index);
+                    if let ModelEvent::ToolCallEnd { index } = &event {
+                        closed_tools.insert(*index);
                     }
                 }
                 Err(error) => {
@@ -317,6 +326,56 @@ pub(super) fn streamed(
         .into_response()
 }
 
+// Messages permits only one open content block. Keep the first tool live
+// and release queued tools in start order, including their buffered arguments.
+fn serialize_message_tools(mut provider: ProviderStream) -> ProviderStream {
+    Box::pin(async_stream::try_stream! {
+        let mut active = None;
+        let mut pending = VecDeque::<(Option<usize>, Vec<ModelEvent>)>::new();
+        while let Some(result) = provider.next().await {
+            let event = result?;
+            let done = matches!(event, ModelEvent::Done(_));
+            match event {
+                ModelEvent::ToolCallStart { index, .. } if active.is_none() => {
+                    active = Some(index);
+                    yield event;
+                }
+                ModelEvent::ToolCallStart { index, .. } => {
+                    pending.push_back((Some(index), vec![event]));
+                }
+                ModelEvent::ToolCallArgumentsDelta { index, .. } | ModelEvent::ToolCallEnd { index } => {
+                    if active == Some(index) {
+                        if matches!(event, ModelEvent::ToolCallEnd { .. }) { active = None; }
+                        yield event;
+                    } else if let Some((_, events)) = pending.iter_mut().find(|(i, _)| *i == Some(index)) {
+                        events.push(event);
+                    }
+                }
+                ModelEvent::Done(_) => {
+                    if let Some(index) = active.take() { yield ModelEvent::ToolCallEnd { index }; }
+                    pending.push_back((None, vec![event]));
+                }
+                _ if active.is_some() => {
+                    // Chat can interleave text between argument fragments.
+                    if let Some((None, events)) = pending.back_mut() { events.push(event); }
+                    else { pending.push_back((None, vec![event])); }
+                }
+                _ => yield event,
+            }
+            while active.is_none() {
+                let Some((index, events)) = pending.pop_front() else { break; };
+                if !matches!(events.last(), Some(ModelEvent::ToolCallEnd { .. })) {
+                    active = index;
+                }
+                for buffered in events { yield buffered; }
+                if done {
+                    if let Some(index) = active.take() { yield ModelEvent::ToolCallEnd { index }; }
+                }
+            }
+        }
+    })
+}
+
 fn chat_chunk(id: &str, model: &str, delta: Value, finish: Value) -> Value {
     json!({"id":id,"object":"chat.completion.chunk","created":0,"model":model,
         "choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
@@ -325,29 +384,30 @@ fn chat_chunk(id: &str, model: &str, delta: Value, finish: Value) -> Value {
 #[derive(Default)]
 struct StreamFlags {
     text_started: bool,
-    reasoning_started: bool,
-    reasoning_closed: bool,
+    text_start: usize,
+    reasoning_indices: Vec<usize>,
     thinking_active: bool,
-    thinking_block_count: usize,
     text_output_index: usize,
+    next_output_index: usize,
+    tool_output_indices: BTreeMap<usize, usize>,
 }
 
 impl StreamFlags {
-    fn tool_index(&self, output: &Output, index: usize) -> usize {
-        // Providers can number tools by their upstream content block index.
-        self.text_output_index
-            + usize::from(self.text_started)
-            + output.tools.range(..index).count()
+    fn tool_index(&mut self, index: usize) -> usize {
+        *self.tool_output_indices.entry(index).or_insert_with(|| {
+            let position = self.next_output_index;
+            self.next_output_index += 1;
+            position
+        })
     }
 
     fn close_thinking(&mut self) -> Vec<(&'static str, Value)> {
         if !self.thinking_active {
             return Vec::new();
         }
-        let index = self.thinking_block_count;
+        let index = self.next_output_index;
         self.thinking_active = false;
-        self.thinking_block_count += 1;
-        self.text_output_index = self.thinking_block_count;
+        self.next_output_index += 1;
         vec![(
             "content_block_stop",
             json!({"type":"content_block_stop","index":index}),
@@ -374,40 +434,65 @@ fn responses_reasoning_items(output: &Output, id: &str) -> Vec<Value> {
     }
 }
 
-fn close_responses_reasoning(
-    output: &Output,
+// Reserve a slot at first sight, including opaque items without any summary.
+// A terminal snapshot can supply ciphertext after text or tool output started.
+fn start_reasoning_item(flags: &mut StreamFlags, item_id: &str) -> (&'static str, Value) {
+    let index = flags.next_output_index;
+    flags.next_output_index += 1;
+    flags.reasoning_indices.push(index);
+    (
+        "response.output_item.added",
+        json!({"type":"response.output_item.added","output_index":index,
+        "item":{"type":"reasoning","id":item_id,"summary":[]}}),
+    )
+}
+
+fn finish_reasoning(
+    output: &mut Output,
     id: &str,
-    flags: &mut StreamFlags,
+    flags: &StreamFlags,
+    terminal: bool,
 ) -> Vec<(&'static str, Value)> {
-    if !flags.reasoning_started || flags.reasoning_closed {
+    if flags.reasoning_indices.is_empty()
+        || (!terminal
+            && output
+                .replay
+                .as_ref()
+                .is_some_and(|r| r.provider_kind == "openai_responses"))
+    {
         return Vec::new();
     }
-    let items = responses_reasoning_items(output, id);
-    let item_count = items.len();
-    flags.text_output_index = item_count;
-    flags.reasoning_closed = true;
     let mut events = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let summary = item
-            .get("summary")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<String>();
-        let summary = if summary.is_empty() && index == 0 {
-            output.thinking.as_str()
-        } else {
-            summary.as_str()
+    for (position, mut item) in responses_reasoning_items(output, id)
+        .into_iter()
+        .enumerate()
+    {
+        let Some(&index) = flags.reasoning_indices.get(position) else {
+            continue;
         };
-        events.push((
-            "response.reasoning_summary_text.done",
-            json!({"type":"response.reasoning_summary_text.done","item_id":item["id"],"summary_index":0,"text":summary,"output_index":index}),
-        ));
+        if let Some(previous) = output.response_items.get_mut(&index) {
+            if terminal && item.get("encrypted_content").is_some() {
+                *previous = item;
+            }
+            continue;
+        }
+        if position == 0
+            && !output.thinking.is_empty()
+            && item["summary"].as_array().is_none_or(Vec::is_empty)
+        {
+            item["summary"] = json!([{"type":"summary_text","text":output.thinking}]);
+        }
+        for (part, summary) in item["summary"].as_array().into_iter().flatten().enumerate() {
+            if let Some(text) = summary["text"].as_str() {
+                events.push(("response.reasoning_summary_text.done",
+                    json!({"type":"response.reasoning_summary_text.done","item_id":item["id"],"summary_index":part,"text":text,"output_index":index})));
+            }
+        }
         events.push((
             "response.output_item.done",
             json!({"type":"response.output_item.done","output_index":index,"item":item}),
         ));
+        output.response_items.insert(index, item);
     }
     events
 }
@@ -417,7 +502,7 @@ fn stream_events(
     event: &ModelEvent,
     id: &str,
     model: &str,
-    output: &Output,
+    output: &mut Output,
     flags: &mut StreamFlags,
 ) -> Vec<(&'static str, Value)> {
     match protocol {
@@ -472,11 +557,14 @@ fn stream_events(
         },
         Protocol::Responses => match event {
             ModelEvent::TextStart if !flags.text_started => {
-                let mut events = close_responses_reasoning(output, id, flags);
+                let mut events = finish_reasoning(output, id, flags, false);
                 flags.text_started = true;
+                flags.text_start = output.text.len();
+                flags.text_output_index = flags.next_output_index;
+                flags.next_output_index += 1;
                 events.push((
                     "response.output_item.added",
-                    json!({"type":"response.output_item.added","output_index":flags.text_output_index,"item":{"type":"message","id":format!("msg_{id}"),"status":"in_progress","role":"assistant","content":[]}}),
+                    json!({"type":"response.output_item.added","output_index":flags.text_output_index,"item":{"type":"message","id":format!("msg_{id}_{}", flags.text_output_index),"status":"in_progress","role":"assistant","content":[]}}),
                 ));
                 events.push((
                     "response.content_part.added",
@@ -486,70 +574,93 @@ fn stream_events(
             }
             ModelEvent::ThinkingDelta(delta) if !delta.is_empty() => {
                 let mut events = Vec::new();
-                if !flags.reasoning_started {
-                    flags.reasoning_started = true;
-                    events.push((
-                        "response.output_item.added",
-                        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":format!("rs_{id}"),"summary":[]}}),
-                    ));
+                let item_id = format!("rs_{id}");
+                if flags.reasoning_indices.is_empty() {
+                    events.push(start_reasoning_item(flags, &item_id));
                 }
-                events.push((
-                    "response.reasoning_summary_text.delta",
-                    json!({"type":"response.reasoning_summary_text.delta","item_id":format!("rs_{id}"),"summary_index":0,"delta":delta,"output_index":0}),
-                ));
+                events.push(("response.reasoning_summary_text.delta",
+                    json!({"type":"response.reasoning_summary_text.delta","item_id":item_id,"summary_index":0,
+                        "delta":delta,"output_index":flags.reasoning_indices[0]})));
                 events
             }
-
+            ModelEvent::ProviderReplayState(state) if state.provider_kind == "openai_responses" => {
+                let mut events = Vec::new();
+                for item in responses_reasoning_items(output, id)
+                    .iter()
+                    .skip(flags.reasoning_indices.len())
+                {
+                    let item_id = item["id"].as_str().unwrap_or(id);
+                    events.push(start_reasoning_item(flags, item_id));
+                }
+                events
+            }
             ModelEvent::TextDelta(delta) => vec![(
                 "response.output_text.delta",
                 json!({"type":"response.output_text.delta","delta":delta,"output_index":flags.text_output_index,"content_index":0}),
             )],
-            ModelEvent::TextEnd if flags.text_started => vec![
-                (
-                    "response.output_text.done",
-                    json!({"type":"response.output_text.done","text":output.text,"output_index":flags.text_output_index,"content_index":0}),
-                ),
-                (
-                    "response.content_part.done",
-                    json!({"type":"response.content_part.done","output_index":flags.text_output_index,"content_index":0,"part":{"type":"output_text","text":output.text,"annotations":[]}}),
-                ),
-                (
-                    "response.output_item.done",
-                    json!({"type":"response.output_item.done","output_index":flags.text_output_index,"item":{"type":"message","id":format!("msg_{id}"),"status":"completed","role":"assistant","content":[{"type":"output_text","text":output.text,"annotations":[]}]}}),
-                ),
-            ],
+            ModelEvent::TextEnd if flags.text_started => {
+                let text = &output.text[flags.text_start..];
+                let index = flags.text_output_index;
+                let item = json!({"type":"message","id":format!("msg_{id}_{index}"),"status":"completed","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]});
+                let events = vec![
+                    (
+                        "response.output_text.done",
+                        json!({"type":"response.output_text.done","text":text,"output_index":index,"content_index":0}),
+                    ),
+                    (
+                        "response.content_part.done",
+                        json!({"type":"response.content_part.done","output_index":index,"content_index":0,"part":{"type":"output_text","text":text,"annotations":[]}}),
+                    ),
+                    (
+                        "response.output_item.done",
+                        json!({"type":"response.output_item.done","output_index":index,"item":item}),
+                    ),
+                ];
+                output.response_items.insert(index, item);
+                flags.text_started = false;
+                events
+            }
             ModelEvent::ToolCallStart {
                 index,
                 call_id,
                 name,
-            } => vec![(
-                "response.output_item.added",
-                json!({"type":"response.output_item.added","output_index":flags.tool_index(output, *index),"item":{"type":"function_call","id":format!("fc_{call_id}"),"call_id":call_id,"name":name,"arguments":"","status":"in_progress"}}),
-            )],
+            } => {
+                let output_index = flags.tool_index(*index);
+                let item = json!({"type":"function_call","id":format!("fc_{call_id}"),"call_id":call_id,"name":name,"arguments":"","status":"in_progress"});
+                vec![(
+                    "response.output_item.added",
+                    json!({"type":"response.output_item.added","output_index":output_index,"item":item}),
+                )]
+            }
             ModelEvent::ToolCallArgumentsDelta { index, delta } => vec![(
                 "response.function_call_arguments.delta",
-                json!({"type":"response.function_call_arguments.delta","output_index":flags.tool_index(output, *index),"delta":delta}),
+                json!({"type":"response.function_call_arguments.delta","output_index":flags.tool_index(*index),"delta":delta}),
             )],
             ModelEvent::ToolCallEnd { index } => {
                 let tool = output.tools.get(index);
                 let arguments = tool.map(|tool| tool.arguments.as_str()).unwrap_or_default();
                 let call_id = tool.map(|tool| tool.id.as_str()).unwrap_or_default();
+                let output_index = flags.tool_index(*index);
+                let item = json!({"type":"function_call","id":format!("fc_{call_id}"),"call_id":call_id,"name":tool.map(|tool| tool.name.as_str()).unwrap_or("tool"),"arguments":arguments,"status":"completed"});
+                output.response_items.insert(output_index, item.clone());
                 vec![
                     (
                         "response.function_call_arguments.done",
-                        json!({"type":"response.function_call_arguments.done","output_index":flags.tool_index(output, *index),"arguments":arguments}),
+                        json!({"type":"response.function_call_arguments.done","output_index":output_index,"arguments":arguments}),
                     ),
                     (
                         "response.output_item.done",
-                        json!({"type":"response.output_item.done","output_index":flags.tool_index(output, *index),"item":{"type":"function_call","id":format!("fc_{call_id}"),"call_id":call_id,"name":tool.map(|tool| tool.name.as_str()).unwrap_or("tool"),"arguments":arguments,"status":"completed"}}),
+                        json!({"type":"response.output_item.done","output_index":output_index,"item":item}),
                     ),
                 ]
             }
             ModelEvent::Done(_) => {
-                vec![(
+                let mut events = finish_reasoning(output, id, flags, true);
+                events.push((
                     "response.completed",
                     json!({"type":"response.completed","response":output.json(protocol,id,model)}),
-                )]
+                ));
+                events
             }
             _ => Vec::new(),
         },
@@ -562,11 +673,11 @@ fn stream_events(
                 };
                 if !flags.thinking_active {
                     flags.thinking_active = true;
-                    let index = flags.thinking_block_count;
+                    let index = flags.next_output_index;
                     events.push(("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}})));
                 }
                 if let ModelEvent::ThinkingDelta(delta) = event {
-                    events.push(("content_block_delta", json!({"type":"content_block_delta","index":flags.thinking_block_count,"delta":{"type":"thinking_delta","thinking":delta}})));
+                    events.push(("content_block_delta", json!({"type":"content_block_delta","index":flags.next_output_index,"delta":{"type":"thinking_delta","thinking":delta}})));
                 }
                 events
             }
@@ -581,22 +692,21 @@ fn stream_events(
                         .unwrap_or("thinking");
                     if kind == "redacted_thinking" {
                         events.extend(flags.close_thinking());
-                        let index = flags.thinking_block_count;
+                        let index = flags.next_output_index;
                         events.push(("content_block_start", json!({"type":"content_block_start","index":index,"content_block":block})));
                         events.push((
                             "content_block_stop",
                             json!({"type":"content_block_stop","index":index}),
                         ));
-                        flags.thinking_block_count += 1;
-                        flags.text_output_index = flags.thinking_block_count;
+                        flags.next_output_index += 1;
                         continue;
                     }
                     if !flags.thinking_active {
                         flags.thinking_active = true;
-                        let index = flags.thinking_block_count;
+                        let index = flags.next_output_index;
                         events.push(("content_block_start", json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}})));
                     }
-                    let index = flags.thinking_block_count;
+                    let index = flags.next_output_index;
                     if let Some(signature) = block
                         .get("signature")
                         .and_then(Value::as_str)
@@ -612,7 +722,8 @@ fn stream_events(
                 let mut events = flags.close_thinking();
                 if !flags.text_started {
                     flags.text_started = true;
-                    flags.text_output_index = flags.thinking_block_count;
+                    flags.text_output_index = flags.next_output_index;
+                    flags.next_output_index += 1;
                     events.push((
                         "content_block_start",
                         json!({"type":"content_block_start","index":flags.text_output_index,"content_block":{"type":"text","text":""}}),
@@ -626,10 +737,12 @@ fn stream_events(
             )],
             ModelEvent::TextEnd => {
                 if flags.text_started {
-                    vec![(
+                    let events = vec![(
                         "content_block_stop",
                         json!({"type":"content_block_stop","index":flags.text_output_index}),
-                    )]
+                    )];
+                    flags.text_started = false;
+                    events
                 } else {
                     Vec::new()
                 }
@@ -640,15 +753,15 @@ fn stream_events(
                 name,
             } => vec![(
                 "content_block_start",
-                json!({"type":"content_block_start","index":flags.tool_index(output, *index),"content_block":{"type":"tool_use","id":call_id,"name":name,"input":{}}}),
+                json!({"type":"content_block_start","index":flags.tool_index(*index),"content_block":{"type":"tool_use","id":call_id,"name":name,"input":{}}}),
             )],
             ModelEvent::ToolCallArgumentsDelta { index, delta } => vec![(
                 "content_block_delta",
-                json!({"type":"content_block_delta","index":flags.tool_index(output, *index),"delta":{"type":"input_json_delta","partial_json":delta}}),
+                json!({"type":"content_block_delta","index":flags.tool_index(*index),"delta":{"type":"input_json_delta","partial_json":delta}}),
             )],
             ModelEvent::ToolCallEnd { index } => vec![(
                 "content_block_stop",
-                json!({"type":"content_block_stop","index":flags.tool_index(output, *index)}),
+                json!({"type":"content_block_stop","index":flags.tool_index(*index)}),
             )],
             ModelEvent::Done(reason) => {
                 let stop = match reason {
@@ -670,33 +783,4 @@ fn stream_events(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cross_protocol_sse_emits_thinking_before_provider_finishes() {
-        for protocol in [Protocol::Messages, Protocol::Responses, Protocol::Chat] {
-            let provider =
-                futures_util::stream::iter([Ok(ModelEvent::ThinkingDelta("live-plan".into()))])
-                    .chain(futures_util::stream::pending());
-            let response = streamed(
-                protocol,
-                Box::pin(provider),
-                CancellationToken::new(),
-                "id".into(),
-                "test".into(),
-            );
-            let mut stream = response.into_body().into_data_stream();
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while let Some(data) = stream.next().await {
-                    if String::from_utf8_lossy(&data.unwrap()).contains("live-plan") {
-                        return;
-                    }
-                }
-                panic!("missing live thinking delta");
-            })
-            .await
-            .expect("SSE must not buffer until Done");
-        }
-    }
-}
+mod tests;

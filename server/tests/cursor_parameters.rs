@@ -11,7 +11,10 @@ use cursor_server::{
         },
         translate::to_model_invocation,
     },
-    model::{ModelConfigInput, ModelType, OPENAI_CHAT_ENDPOINT, OPENAI_RESPONSES_ENDPOINT},
+    model::{
+        ModelConfigInput, ModelInvocation, ModelType, OPENAI_CHAT_ENDPOINT,
+        OPENAI_RESPONSES_ENDPOINT,
+    },
     network::NetworkClients,
     provider::{Provider, ProviderRouter},
 };
@@ -31,6 +34,18 @@ fn picker(parameters: &[(&str, &str)]) -> InferenceRequestedModel {
             .collect(),
         ..Default::default()
     }
+}
+
+async fn capture(
+    router: &ProviderRouter,
+    invocation: ModelInvocation,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+) -> Value {
+    let mut events = router.stream(invocation, CancellationToken::new());
+    while let Some(event) = events.next().await {
+        event.unwrap();
+    }
+    rx.try_recv().unwrap()
 }
 
 #[tokio::test]
@@ -89,7 +104,7 @@ async fn partial_invoke_keeps_run_defaults_and_router_forwards_supported_samplin
         let model = store.create_model(&input).await.unwrap();
         let router = ProviderRouter::new(
             store.clone(),
-            NetworkClients::new(store),
+            NetworkClients::new(store.clone()),
             Duration::from_secs(5),
             Duration::from_secs(5),
         );
@@ -121,11 +136,7 @@ async fn partial_invoke_keeps_run_defaults_and_router_forwards_supported_samplin
                 invocation.request.model.context_window_tokens,
                 Some(1_000_000)
             );
-            let mut events = router.stream(invocation, CancellationToken::new());
-            while let Some(event) = events.next().await {
-                event.unwrap();
-            }
-            let body = rx.try_recv().unwrap();
+            let body = capture(&router, invocation, &mut rx).await;
             assert_eq!(body["temperature"], 0.5);
             assert_eq!(body["top_p"], 0.75);
             if anthropic {
@@ -151,6 +162,73 @@ async fn partial_invoke_keeps_run_defaults_and_router_forwards_supported_samplin
                     assert!(include.contains(&json!("reasoning.encrypted_content")));
                 }
             }
+        }
+        // Use the real model IDs for provider-specific restrictions. A mock
+        // compatible endpoint above must still receive its supported fields.
+        let mut known = input.clone();
+        known.model_id = if anthropic {
+            "claude-sonnet-4-6"
+        } else {
+            "gpt-5.4"
+        }
+        .into();
+        known.display_name = "Known".into();
+        known.anthropic_extra_params = json!({"max_tokens":4096});
+        let restricted = store.create_model(&known).await.unwrap();
+        let request = InferenceStreamRequest {
+            model_config: Some(InferenceModelConfig {
+                temperature: Some(0.5),
+                top_p: Some(0.75),
+                top_k: Some(33),
+                stop_sequences: vec!["{{SessionId}}".into()],
+                max_tokens: Some(1024),
+            }),
+            ..Default::default()
+        };
+        let invocation = to_model_invocation(
+            "run",
+            "conv",
+            "restricted",
+            2,
+            0,
+            None,
+            &restricted,
+            &request,
+            Some(&run),
+        );
+        let body = capture(&router, invocation, &mut rx).await;
+        for key in ["temperature", "top_p", "top_k"] {
+            assert!(body.get(key).is_none(), "{body}");
+        }
+        if anthropic {
+            assert_eq!(body["max_tokens"], 4096);
+            assert_eq!(body["thinking"]["budget_tokens"], 2048);
+            assert_eq!(body["stop_sequences"], json!(["{{SessionId}}"]));
+        }
+        if endpoint == OPENAI_CHAT_ENDPOINT {
+            let mut literal = request.clone();
+            literal.model_config.as_mut().unwrap().temperature = None;
+            let invocation = to_model_invocation(
+                "run",
+                "conv",
+                "literal",
+                3,
+                0,
+                None,
+                &model,
+                &literal,
+                Some(&run),
+            );
+            let mut changed = input.clone();
+            changed.openai_extra_params_enabled = false;
+            let saved = store
+                .update_model(&model.model_hash, &changed)
+                .await
+                .unwrap();
+            assert_eq!(saved.model_hash, model.model_hash);
+            let body = capture(&router, invocation, &mut rx).await;
+            assert!(body.get("temperature").is_none() && body.get("include").is_none());
+            assert_eq!(body["stop"], json!(["{{SessionId}}"]));
         }
         server.abort();
     }

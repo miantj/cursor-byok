@@ -70,13 +70,10 @@ impl Provider for ProviderRouter {
                     model.extra_params(),
                     &invocation.conversation_id,
                 );
-                let invocation_extra_params = super::request_template::render_json_strings(
-                    &routed.request.model.extra_params,
-                    &invocation.conversation_id,
-                );
+                // Cursor overrides (including literal stop strings) are data, not templates.
                 routed.request.model.extra_params = merge_extra_params(
                     configured_extra_params,
-                    invocation_extra_params,
+                    routed.request.model.extra_params,
                 );
                 routed.request.model.model_id = model.model_id.clone();
                 let recorder = start_recorder(&store, &routed, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;

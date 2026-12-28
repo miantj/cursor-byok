@@ -118,7 +118,6 @@ pub fn to_model_invocation(
     if spec.max_output_tokens.is_none() {
         spec.max_output_tokens = model.max_output_tokens();
     }
-    spec.extra_params = model.extra_params().clone();
     if let Some(config) = request.model_config.as_ref() {
         apply_model_config_parameters(&mut spec, config, model.provider_type());
     }
@@ -624,7 +623,13 @@ fn apply_model_config_parameters(
         object.insert("temperature".into(), JsonValue::from(value));
     }
     if let Some(value) = config.top_p.filter(|value| value.is_finite()) {
-        object.insert("top_p".into(), JsonValue::from(value));
+        // Serialize the protobuf float at its original precision: widening
+        // 0.95f32 directly produces 0.949999988..., below Claude's minimum.
+        let number = value
+            .to_string()
+            .parse::<serde_json::Number>()
+            .expect("finite top_p");
+        object.insert("top_p".into(), JsonValue::Number(number));
     }
     if provider_type == ProviderType::Anthropic {
         if let Some(value) = config.top_k.filter(|value| *value > 0) {
@@ -765,14 +770,7 @@ fn responses_replay_state(message: &InferenceCoreMessage) -> Option<ProviderRepl
         };
         for item in framed {
             if item.get("type").and_then(JsonValue::as_str) == Some("reasoning") {
-                // A terminal snapshot can enrich an earlier output_item.done.
-                if let Some(id) = item["id"].as_str() {
-                    if let Some(previous) = items.iter_mut().find(|v| v["id"] == id) {
-                        *previous = item;
-                        continue;
-                    }
-                }
-                items.push(item);
+                crate::model::merge_reasoning_item(&mut items, &item);
             }
         }
     }
@@ -1296,7 +1294,7 @@ mod tests {
             text: String::new(),
             signature: Some("rs_1".into()),
             redacted_data: Some(
-                r#"{"type":"reasoning","id":"rs_1","encrypted_content":"enc"}"#.into(),
+                r#"{"type":"reasoning","id":"rs_1","encrypted_content":"enc"}{"type":"reasoning","id":"rs_1","summary":[]}"#.into(),
             ),
             model_name: None,
             lineage_tag: None,
@@ -1424,6 +1422,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["rs-a", "rs-b"]
         );
+    }
+
+    #[test]
+    fn cursor_top_p_preserves_decimal_sampling_boundaries() {
+        for (top_p, expected) in [(0.95f32, 0.95f64), (0.99, 0.99)] {
+            let mut spec = ModelSpec::new("claude");
+            let config = super::super::codec::InferenceModelConfig {
+                top_p: Some(top_p),
+                ..Default::default()
+            };
+            apply_model_config_parameters(&mut spec, &config, ProviderType::Anthropic);
+            assert_eq!(spec.extra_params["top_p"], expected);
+        }
     }
 
     #[test]

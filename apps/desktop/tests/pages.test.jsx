@@ -91,6 +91,22 @@ test("changing filters clears stale values even on failure and filters the calen
   expect(requests.mock.lastCall[0].modelHashes).toEqual([]);
 });
 
+test("switching unfiltered presets does not refetch the calendar", async () => {
+  const overview = {
+    metrics: { llm_calls: 0 },
+    model_token_usage: [],
+    token_usage_series: [],
+  };
+  const requests = vi.spyOn(api, "overview").mockResolvedValue(overview);
+  await render(HomePage);
+  requests.mockClear();
+  const filter = () => props("OverviewTimeRangeFilter");
+  await act(async () => filter().onSelect("week"));
+  await act(async () => filter().onSelect("hour"));
+  expect(requests.mock.calls.filter(([query]) => !query.startMs)).toHaveLength(0);
+  expect(requests.mock.calls.filter(([query]) => query.startMs)).toHaveLength(2);
+});
+
 test("closing a model or changing its endpoint invalidates discovery", async () => {
   const late = Promise.withResolvers();
   vi.spyOn(api, "discoverModels").mockReturnValue(late.promise);
@@ -252,7 +268,7 @@ test("the model editor only saves valid manual thinking budgets", async () => {
     props("button", (p) => p["aria-label"] === "添加模型").onClick(),
   );
   const editor = () => props("CursorModelEditor");
-  const setBudget = async (budget, max) => {
+  const setBudget = async (budget, max, openaiLimit = null) => {
     const draft = editor().draft;
     await act(async () =>
       editor().onChange({
@@ -267,6 +283,7 @@ test("the model editor only saves valid manual thinking budgets", async () => {
           tooltip_data: "test",
           thinking_budget_tokens: budget,
           anthropic_max_tokens: max,
+          max_completion_tokens: openaiLimit,
         },
       }),
     );
@@ -276,11 +293,14 @@ test("the model editor only saves valid manual thinking budgets", async () => {
   };
   await setBudget(1023, 4096);
   await setBudget(4096, 4096);
+  await setBudget(70000, null, 100000);
   await setBudget(65000, null);
   expect(create).not.toHaveBeenCalled();
+  await setBudget(2048, null, 2048);
+  expect(create).toHaveBeenCalledTimes(1);
   await setBudget(1024, 4096);
   await setBudget(null, null);
-  expect(create).toHaveBeenCalledTimes(2);
+  expect(create).toHaveBeenCalledTimes(3);
 });
 
 test("a user save waits for an in-flight Commit language update", async () => {
@@ -311,4 +331,107 @@ test("a user save waits for an in-flight Commit language update", async () => {
   expect(save.mock.calls.map(([d]) => d.model_id)).toEqual(["old"]);
   await act(async () => sync.resolve({ ...old, prompt_locale: "zh-CN" }));
   expect(save.mock.calls.map(([d]) => d.model_id)).toEqual(["old", "chosen"]);
+});
+
+test("Commit initial locale migration still updates the loaded view", async () => {
+  const lang = { locale: "zh-CN" };
+  vi.spyOn(languages, "useI18n").mockImplementation(() => lang);
+  const old = {
+    model_id: "old",
+    prompt: "",
+    default_prompt: "default",
+    prompt_locale: "en-US",
+  };
+  vi.spyOn(api, "commitSettings").mockResolvedValue(old);
+  const save = vi.spyOn(api, "setCommitSettings").mockImplementation(async (input) => ({
+    ...old,
+    ...input,
+  }));
+  await render(CommitSettingsCard);
+  await act(async () => props("button", (p) => p.children === "编辑").onClick());
+  expect(props("ModelSelect").value).toBe("old");
+  expect(save).toHaveBeenCalledWith({
+    model_id: "old",
+    prompt: "",
+    prompt_locale: "zh-CN",
+  });
+});
+
+test("Commit locale changes cannot enqueue a stale write after a queued model save", async () => {
+  const lang = { locale: "en-US" };
+  vi.spyOn(languages, "useI18n").mockImplementation(() => lang);
+  let stored = {
+    model_id: "old",
+    prompt: "",
+    default_prompt: "default",
+    prompt_locale: "en-US",
+  };
+  let reads = 0;
+  const releaseFirstWrite = Promise.withResolvers();
+  const releaseLatestRead = Promise.withResolvers();
+  const writes = [];
+  vi.spyOn(api, "commitSettings").mockImplementation(async () => {
+    const snapshot = { ...stored };
+    reads += 1;
+    if (reads > 2) await releaseLatestRead.promise;
+    return snapshot;
+  });
+  vi.spyOn(api, "setCommitSettings").mockImplementation(async (input) => {
+    writes.push(input);
+    if (writes.length === 1) await releaseFirstWrite.promise;
+    stored = { ...stored, ...input };
+    return { ...stored, default_prompt: "default" };
+  });
+
+  await render(CommitSettingsCard);
+  await act(async () => props("button", (p) => p.children === "编辑").onClick());
+  await act(async () => props("ModelSelect").onChange("chosen"));
+  lang.locale = "zh-CN";
+  await render(CommitSettingsCard);
+  await act(async () => {
+    void props("Button", (p) => p.children === "保存").onClick();
+  });
+  lang.locale = "en-US";
+  await render(CommitSettingsCard);
+  await act(async () => releaseFirstWrite.resolve());
+  await act(async () => releaseLatestRead.resolve());
+  expect(writes.map((input) => input.model_id)).toEqual(["old", "chosen", "chosen"]);
+  expect(stored.model_id).toBe("chosen");
+  expect(stored.prompt_locale).toBe("en-US");
+});
+
+test("Anthropic thinking budget follows an enabled extra max_tokens override", async () => {
+  const create = vi.spyOn(store.appStore, "createModels").mockResolvedValue([]);
+  await render(CursorSettingsPage);
+  await act(async () =>
+    props("button", (p) => p["aria-label"] === "添加模型").onClick(),
+  );
+  const editor = () => props("CursorModelEditor");
+  const submit = async (budget, maxTokens = 4096) => {
+    const draft = editor().draft;
+    await act(async () => editor().onChange({
+      ...draft,
+      model: {
+        ...draft.model,
+        type: "anthropic",
+        display_name: "test",
+        model_id: "test",
+        base_url: "https://example.com",
+        api_key: "test",
+        tooltip_data: "test",
+        anthropic_max_tokens: null,
+        thinking_budget_tokens: budget,
+        anthropic_extra_params_enabled: true,
+        anthropic_extra_params: { max_tokens: maxTokens },
+      },
+      anthropicExtraParamsText: JSON.stringify({ max_tokens: maxTokens }),
+    }));
+    await act(async () => props("Modal", (p) => p.title === "添加模型").onSubmit());
+  };
+  await submit(4096);
+  await submit(2048);
+  await submit(2048, "oops");
+  await submit(null, 0);
+  await submit(null, null);
+  expect(create).toHaveBeenCalledTimes(1);
 });

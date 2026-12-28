@@ -1150,3 +1150,69 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
     server.abort();
     drop(directory);
 }
+
+#[tokio::test]
+async fn fragmented_chat_tool_metadata_keeps_responses_indices_through_http() {
+    // The first tool's name arrives after the second tool is already complete.
+    let mut sse = String::new();
+    for tools in [
+        json!([{"index":0,"id":"first","function":{"arguments":"{"}},
+               {"index":1,"id":"second","function":{"name":"lookup","arguments":"{}"}}]),
+        json!([{"index":0,"function":{"name":"lookup","arguments":"}"}}]),
+    ] {
+        let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":tools}}]});
+        sse.push_str(&format!("data: {chunk}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut input = model_input();
+    input.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        OPENAI_CHAT_ENDPOINT,
+        post(move || async move { ([("content-type", "text/event-stream")], sse) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, store) = fixtures::temp_store().await;
+    store.create_model(&input).await.unwrap();
+    store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            api_key: "secret".into(),
+        })
+        .await
+        .unwrap();
+    let provider = ProviderRouter::new(
+        store.clone(),
+        NetworkClients::new(store.clone()),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    let router = byok::router(store, Arc::new(provider), None);
+    let (status, body) = send(
+        router,
+        "POST",
+        "/byok/v1/responses",
+        Some("secret"),
+        json!({"model":"work/qwen/model","input":"hello","stream":true}),
+    )
+    .await;
+    server.abort();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = sse_json_events(&body);
+    let output = events.last().unwrap()["response"]["output"]
+        .as_array()
+        .expect(&body);
+    assert_eq!(output.len(), 2);
+    for item in output {
+        assert_eq!(item["arguments"], "{}");
+    }
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        let mut ids = HashSet::new();
+        for event in events.iter().filter(|e| e["type"] == kind) {
+            let index = event["output_index"].as_u64().unwrap() as usize;
+            assert_eq!(event["item"]["call_id"], output[index]["call_id"]);
+            ids.insert(event["item"]["call_id"].as_str().unwrap());
+        }
+        assert_eq!(ids, HashSet::from(["first", "second"]));
+    }
+}

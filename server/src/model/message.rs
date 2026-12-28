@@ -39,6 +39,41 @@ pub struct ProviderReplayState {
     pub value: Value,
 }
 
+/// Responses can send the same item in multiple partial snapshots.
+/// Return only changes so an unchanged terminal snapshot is not replayed twice.
+pub(crate) fn merge_reasoning_item<'a>(
+    items: &'a mut Vec<Value>,
+    item: &Value,
+) -> Option<&'a Value> {
+    let previous = item["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .and_then(|id| items.iter().position(|v| v["id"] == id));
+    let Some(index) = previous else {
+        items.push(item.clone());
+        return items.last();
+    };
+    let previous = &mut items[index];
+    let mut changed = false;
+    for (key, value) in item.as_object()? {
+        if value.is_null()
+            || (key == "encrypted_content" && value == "")
+            || (matches!(key.as_str(), "summary" | "content")
+                && value.as_array().is_some_and(Vec::is_empty)
+                && previous[key]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()))
+        {
+            continue;
+        }
+        if previous[key] != *value {
+            previous[key] = value.clone();
+            changed = true;
+        }
+    }
+    changed.then_some(previous)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {

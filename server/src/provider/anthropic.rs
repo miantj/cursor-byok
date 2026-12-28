@@ -83,6 +83,7 @@ impl Provider for AnthropicProvider {
             }
             apply_model(&mut body, &request.model)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
+            super::sampling::anthropic(&mut body, config.custom_headers.get("anthropic-version").and_then(|v| v.to_str().ok()));
             validate_thinking_budget(&body)?;
             let request_headers = recorded_headers(
                 &config,
@@ -319,7 +320,7 @@ fn apply_model(body: &mut Value, model: &crate::model::ModelSpec) -> Result<()> 
     if model.latency == crate::model::ModelLatency::Fast {
         object.insert("speed".into(), json!("fast"));
     }
-    validate_thinking_budget(body)
+    Ok(())
 }
 
 fn validate_thinking_budget(body: &Value) -> Result<()> {
@@ -552,11 +553,13 @@ mod tests {
         let mut body = json!({"max_tokens": 4096});
         let mut model = crate::model::ModelSpec::new("claude");
         model.thinking_budget_tokens = Some(1023);
-        let error = apply_model(&mut body, &model).unwrap_err();
+        apply_model(&mut body, &model).unwrap();
+        let error = validate_thinking_budget(&body).unwrap_err();
         assert!(error.to_string().contains("at least 1024"));
 
         model.thinking_budget_tokens = Some(4096);
-        let error = apply_model(&mut body, &model).unwrap_err();
+        apply_model(&mut body, &model).unwrap();
+        let error = validate_thinking_budget(&body).unwrap_err();
         assert!(error.to_string().contains("less than max_tokens (4096)"));
     }
 

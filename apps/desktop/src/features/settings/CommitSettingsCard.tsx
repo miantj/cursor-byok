@@ -35,6 +35,15 @@ export function CommitSettingsCard() {
   editingRef.current = editing;
   promptOpenRef.current = promptOpen;
 
+  const enqueueWrite = useCallback((settings: Parameters<typeof api.setCommitSettings>[0]) => {
+    // Install the queued promise before awaiting the previous write. This makes
+    // a reload wait for the complete write queue, including a save requested
+    // while a locale migration is still in flight.
+    pendingWrite.current = (pendingWrite.current?.catch(() => undefined) ?? Promise.resolve())
+      .then(() => api.setCommitSettings(settings));
+    return pendingWrite.current;
+  }, []);
+
   useEffect(() => {
     let active = true;
     const atStart = revision.current;
@@ -46,12 +55,11 @@ export function CommitSettingsCard() {
         if (!active || atStart !== revision.current) return;
         const promptLocale = commitPromptLocale(locale);
         if (!loaded.prompt.trim() && loaded.prompt_locale !== promptLocale) {
-          pendingWrite.current = api.setCommitSettings({
+          loaded = await enqueueWrite({
             model_id: loaded.model_id,
             prompt: "",
             prompt_locale: promptLocale,
           });
-          loaded = await pendingWrite.current;
         }
         if (active && atStart === revision.current) {
           setView(loaded);
@@ -65,7 +73,7 @@ export function CommitSettingsCard() {
     return () => {
       active = false;
     };
-  }, [locale, message, dataEpoch]);
+  }, [enqueueWrite, locale, message, dataEpoch]);
 
   const modelOptions = useMemo(() => {
     const options: ModelSelectOption[] = [{ value: "", label: t("直连"), group: "Cursor" }];
@@ -93,15 +101,13 @@ export function CommitSettingsCard() {
       const normalizedPrompt =
         prompt.trim() === view.default_prompt.trim() ? "" : prompt.trim();
       revision.current++;
-      if (pendingWrite.current) await pendingWrite.current.catch(() => {});
-      pendingWrite.current = api.setCommitSettings({
+      return enqueueWrite({
         model_id: modelId,
         prompt: normalizedPrompt,
         prompt_locale: commitPromptLocale(locale),
       });
-      return pendingWrite.current;
     },
-    [view, locale],
+    [enqueueWrite, view, locale],
   );
 
   const editModel = useCallback(() => {

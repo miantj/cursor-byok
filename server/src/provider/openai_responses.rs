@@ -140,6 +140,7 @@ impl Provider for OpenAiResponsesProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
+            super::sampling::openai(&mut body);
             if request.model.reasoning.enabled || request.model.reasoning.effort.is_some() {
                 ensure_reasoning_include(&mut body);
             }
@@ -382,24 +383,11 @@ fn ensure_reasoning_include(body: &mut Value) {
 }
 
 fn record_reasoning_item(item: &Value, items: &mut Vec<Value>) -> Option<ModelEvent> {
-    let id = item.get("id").and_then(Value::as_str);
-    let existing = id.and_then(|id| {
-        items
-            .iter()
-            .position(|existing| existing.get("id").and_then(Value::as_str) == Some(id))
-    });
-    if let Some(index) = existing {
-        if items[index] == *item {
-            return None;
-        }
-        items[index] = item.clone();
-    } else {
-        items.push(item.clone());
-    }
+    let merged = crate::model::merge_reasoning_item(items, item)?;
     Some(ModelEvent::ProviderReplayState(
         crate::model::ProviderReplayState {
             provider_kind: "openai_responses".into(),
-            value: json!({"items": [item.clone()]}),
+            value: json!({"items": [merged]}),
         },
     ))
 }
@@ -1238,5 +1226,60 @@ mod tests {
             "thinking replay needs encrypted reasoning items: {body}"
         );
         assert_eq!(body["prompt_cache_key"], "cursor-byok:conv-1");
+    }
+
+    #[test]
+    fn complementary_snapshots_keep_order_and_opaque_fields() {
+        let mut items = Vec::new();
+        let summary = json!([{"type":"summary_text","text":"plan"}]);
+        for item in [
+            json!({"type":"reasoning","id":"a","summary":summary}),
+            json!({"type":"reasoning","id":"b","encrypted_content":"second"}),
+            json!({"type":"reasoning","id":"a","summary":[],"encrypted_content":"first"}),
+        ] {
+            assert!(record_reasoning_item(&item, &mut items).is_some());
+        }
+        for missing in [Value::Null, json!("")] {
+            let partial = json!({"type":"reasoning","id":"a","encrypted_content":missing});
+            assert!(record_reasoning_item(&partial, &mut items).is_none());
+        }
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["summary"], summary);
+        assert_eq!(items[0]["encrypted_content"], "first");
+        assert_eq!(items[1]["encrypted_content"], "second");
+    }
+
+    #[tokio::test]
+    async fn terminal_summary_preserves_encrypted_reasoning() {
+        let payload = sse(
+            "response.output_item.done",
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"secret"}}),
+        ) + &sse(
+            "response.completed",
+            json!({"type":"response.completed","response":{"output":[{"type":"reasoning","id":"rs_1","summary":[]}]}}),
+        );
+        let url = spawn_sse_server(vec![(std::time::Duration::ZERO, payload)]).await;
+        let events = test_provider(url)
+            .stream(
+                test_invocation(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let states = events
+            .iter()
+            .filter_map(|e| match e {
+                ModelEvent::ProviderReplayState(s) => Some(s.value.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(states.len(), 1);
+        assert_eq!(
+            states.last().unwrap()["items"][0]["encrypted_content"],
+            "secret"
+        );
     }
 }

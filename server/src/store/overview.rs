@@ -97,14 +97,16 @@ impl Store {
         let (token_usage_granularity, bucket_ms, starts) =
             token_usage_buckets(start_ms, end_ms, bucket_ms);
         let bucket = if bucket_ms == DAY_MS {
-            "unixepoch(created_at_ms / 1000, 'unixepoch', 'localtime', 'start of day', 'utc') * 1000".to_string()
+            // A civil date is unique even when local midnight is missing or repeated.
+            "CAST(strftime('%Y%m%d', created_at_ms / 1000.0, 'unixepoch', 'localtime') AS INTEGER)"
+                .to_string()
         } else {
             format!("(created_at_ms / {bucket_ms}) * {bucket_ms}")
         };
         let series_start_ms = starts[0];
         let rows = sqlx::query(&format!(
             "SELECT
-                {bucket} AS bucket_start_ms,
+                {bucket} AS bucket_key,
                 COALESCE(SUM({fresh_input}), 0) AS input_tokens,
                 COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0) AS cache_read_tokens,
                 COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0) AS cache_write_tokens,
@@ -113,8 +115,7 @@ impl Store {
              WHERE created_at_ms >= ?
                AND (? IS NULL OR created_at_ms < ?)
                AND (? IS NULL OR model_hash IN (SELECT value FROM json_each(?)))
-             GROUP BY bucket_start_ms
-             ORDER BY bucket_start_ms",
+             GROUP BY bucket_key",
             fresh_input = fresh_input_sql(),
         ))
         .bind(start_ms.unwrap_or(series_start_ms).max(series_start_ms))
@@ -128,11 +129,11 @@ impl Store {
         let mut recorded = rows
             .into_iter()
             .map(|row| {
-                let bucket_start_ms: i64 = row.try_get("bucket_start_ms")?;
+                let key: i64 = row.try_get("bucket_key")?;
                 Ok((
-                    bucket_start_ms,
+                    key,
                     TokenUsageBucket {
-                        bucket_start_ms,
+                        bucket_start_ms: 0,
                         input_tokens: non_negative(row.try_get("input_tokens")?),
                         cache_read_tokens: non_negative(row.try_get("cache_read_tokens")?),
                         cache_write_tokens: non_negative(row.try_get("cache_write_tokens")?),
@@ -144,12 +145,23 @@ impl Store {
         let token_usage_series = starts
             .into_iter()
             .map(|bucket_start_ms| {
-                recorded
-                    .remove(&bucket_start_ms)
-                    .unwrap_or(TokenUsageBucket {
+                let key = if bucket_ms == DAY_MS {
+                    use chrono::Datelike;
+                    Local.timestamp_millis_opt(bucket_start_ms).single().map_or(
                         bucket_start_ms,
-                        ..TokenUsageBucket::default()
-                    })
+                        |date| {
+                            i64::from(date.year()) * 10000
+                                + i64::from(date.month()) * 100
+                                + i64::from(date.day())
+                        },
+                    )
+                } else {
+                    bucket_start_ms
+                };
+                TokenUsageBucket {
+                    bucket_start_ms,
+                    ..recorded.remove(&key).unwrap_or_default()
+                }
             })
             .collect();
 

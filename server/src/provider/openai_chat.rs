@@ -92,6 +92,7 @@ impl Provider for OpenAiChatProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
+            super::sampling::openai(&mut body);
             apply_openai_prompt_cache_key(
                 &mut body,
                 &request.model.model_id,

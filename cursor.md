@@ -83,7 +83,7 @@ local_app/proxy (CursorRelay)
    │
    ├── http1_sse 兼容路径（若客户端降级到 HTTP/1.1）
    │     ▼
-   │   api/cursor/{handlers, bidi} ──▶ RunInferenceService.{try_start_bidi_append, take_sse_stream}
+   │   api/cursor/{handlers, bidi} ──▶ RunInferenceService.{try_start_bidi_append, take_sse_route}
    │     （按 request_id 决定归属，等待超时转官方，活动流保留归属直到关闭）
    │
    └── 其他 Cursor RPC（查 api/cursor/routes 单一真相源）

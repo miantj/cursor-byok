@@ -406,10 +406,24 @@ function draftInput(draft: CursorModelDraft): ModelInput {
     if (value !== null && (!Number.isSafeInteger(value) || value <= 0)) throw new Error(t("{label} 必须是大于 0 的整数", { label }));
   }
   const budget = model.thinking_budget_tokens;
-  if (model.type === "anthropic" && budget !== null && (budget < 1024 || budget >= (model.anthropic_max_tokens ?? 65_000))) {
-    throw new Error(t("思考预算至少为 1024，且必须小于最大输出 Token（默认 65000）"));
+  if (model.type === "anthropic") {
+    const maxOutputTokens = anthropicMaxOutputTokens(model);
+    if (budget !== null && (budget < 1024 || budget >= maxOutputTokens)) {
+      throw new Error(t("思考预算至少为 1024，且必须小于最大输出 Token（默认 65000）"));
+    }
   }
   return model;
+}
+
+function anthropicMaxOutputTokens(model: Pick<ModelInput, "anthropic_max_tokens" | "anthropic_extra_params_enabled" | "anthropic_extra_params">) {
+  const extra = model.anthropic_extra_params_enabled ? model.anthropic_extra_params.max_tokens : undefined;
+  if (extra !== undefined) {
+    if (typeof extra !== "number" || !Number.isSafeInteger(extra) || extra <= 0) {
+      throw new Error(t("{label} 必须是大于 0 的整数", { label: `${t("Anthropic 额外参数")}.max_tokens` }));
+    }
+    return extra;
+  }
+  return model.anthropic_max_tokens ?? 65_000;
 }
 
 function parseHeaders(text: string): Record<string, string> {

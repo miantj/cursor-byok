@@ -180,7 +180,9 @@ export function HomePage() {
     setQuick(null);
     setCustomOpen(false);
     setSelectedModels([]);
-    setAppliedModels([]);
+    // Preserve the existing empty array identity. Replacing it on every
+    // preset click retriggers the full-year calendar request unnecessarily.
+    setAppliedModels((current) => current.length === 0 ? current : []);
   };
   const refresh = async () => {
     await appStore.refresh();

@@ -8,6 +8,7 @@ mod openai_responses;
 mod recorder;
 mod request_template;
 mod router;
+mod sampling;
 
 use std::pin::Pin;
 

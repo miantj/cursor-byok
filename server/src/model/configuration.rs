@@ -185,7 +185,7 @@ impl ModelConfig {
     pub fn max_output_tokens(&self) -> Option<u64> {
         match self.model_type {
             ModelType::OpenAi => self.max_completion_tokens,
-            ModelType::Anthropic => self.anthropic_max_tokens.or(self.max_completion_tokens),
+            ModelType::Anthropic => self.anthropic_max_tokens,
         }
     }
 
@@ -252,16 +252,37 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
     validate_object(&input.openai_extra_params, "OpenAI extra params")?;
     validate_object(&input.anthropic_extra_params, "Anthropic extra params")?;
     validate_headers(&input.custom_headers)?;
-    let thinking_budget_tokens = positive(input.thinking_budget_tokens, "thinking budget")?;
-    if input.model_type == ModelType::Anthropic {
-        if let Some(budget) = thinking_budget_tokens {
-            let max_tokens = input
-                .anthropic_max_tokens
-                .or(input.max_completion_tokens)
-                .unwrap_or(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS);
-            validate_anthropic_budget(budget, max_tokens)?;
-        }
-    }
+    let (max_completion_tokens, anthropic_max_tokens, thinking_budget_tokens) =
+        match input.model_type {
+            ModelType::OpenAi => (
+                positive(input.max_completion_tokens, "max completion tokens")?,
+                None,
+                None,
+            ),
+            ModelType::Anthropic => {
+                let limit = positive(input.anthropic_max_tokens, "Anthropic max tokens")?;
+                let budget = positive(input.thinking_budget_tokens, "thinking budget")?;
+                let extra_limit = input
+                    .anthropic_extra_params
+                    .get("max_tokens")
+                    .filter(|_| input.anthropic_extra_params_enabled)
+                    .map(|value| {
+                        value.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+                            Error::Config("Anthropic max_tokens must be a positive integer".into())
+                        })
+                    })
+                    .transpose()?;
+                if let Some(budget) = budget {
+                    validate_anthropic_budget(
+                        budget,
+                        extra_limit
+                            .or(limit)
+                            .unwrap_or(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+                    )?;
+                }
+                (None, limit, budget)
+            }
+        };
 
     let normalized = ModelConfigInput {
         sort_order: input.sort_order.max(0),
@@ -294,8 +315,8 @@ pub fn normalize_model_input(input: &ModelConfigInput) -> Result<ModelConfigInpu
             empty_object()
         },
         context_window_tokens: positive(input.context_window_tokens, "context window")?,
-        max_completion_tokens: positive(input.max_completion_tokens, "max completion tokens")?,
-        anthropic_max_tokens: positive(input.anthropic_max_tokens, "Anthropic max tokens")?,
+        max_completion_tokens,
+        anthropic_max_tokens,
         anthropic_thinking_effort,
         thinking_budget_tokens,
     };

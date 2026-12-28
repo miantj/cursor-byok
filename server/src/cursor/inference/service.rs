@@ -108,8 +108,18 @@ impl Drop for OfficialSseTrace {
     }
 }
 
+type SseSessions = Arc<Mutex<HashMap<String, SseSession>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfficialPhase {
+    Waiting,
+    Active,
+    Closed,
+}
+
 struct OfficialSseCleanup {
-    sessions: Arc<Mutex<HashMap<String, SseSession>>>,
+    runtime: tokio::runtime::Handle,
+    sessions: SseSessions,
     key: String,
     trace: CursorTraceRecorder,
 }
@@ -120,28 +130,56 @@ impl Drop for OfficialSseCleanup {
             .sessions
             .lock()
             .expect("RunInference SSE sessions lock poisoned");
-        if matches!(
-            sessions.get(&self.key),
-            Some(SseSession::Upstream { trace, .. }) if trace.same_trace(&self.trace)
-        ) {
-            sessions.remove(&self.key);
+        if let Some(SseSession::Upstream { phase, trace, .. }) = sessions.get_mut(&self.key) {
+            if trace.same_trace(&self.trace) {
+                // Cursor can send the matching BidiAppend after the SSE body closes.
+                *phase = OfficialPhase::Closed;
+                schedule_expiry(
+                    &self.runtime,
+                    &self.sessions,
+                    &self.key,
+                    trace,
+                    OfficialPhase::Closed,
+                );
+            }
         }
     }
 }
 
 enum SseSession {
     Pending {
-        created_at: tokio::time::Instant,
-        owner: Arc<()>,
+        ready: Arc<Notify>,
     },
     Byok {
         in_tx: mpsc::Sender<Result<Bytes, ProxyError>>,
         out_rx: Option<mpsc::Receiver<Result<Bytes, ProxyError>>>,
     },
     Upstream {
-        unclaimed_since: Option<tokio::time::Instant>,
+        phase: OfficialPhase,
         trace: CursorTraceRecorder,
     },
+}
+
+struct PendingGuard {
+    sessions: SseSessions,
+    key: String,
+    ready: Arc<Notify>,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .expect("RunInference SSE sessions lock poisoned");
+        if matches!(
+            sessions.get(&self.key),
+            Some(SseSession::Pending { ready }) if Arc::ptr_eq(ready, &self.ready)
+        ) {
+            sessions.remove(&self.key);
+            self.ready.notify_waiters();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -149,7 +187,7 @@ pub struct RunInferenceService {
     store: Store,
     provider: Arc<dyn Provider>,
     clients: NetworkClients,
-    sse_sessions: Arc<Mutex<HashMap<String, SseSession>>>,
+    sse_sessions: SseSessions,
     sse_notify: Arc<Notify>,
     retry_base_delay: Duration,
 }
@@ -181,30 +219,28 @@ impl RunInferenceService {
             Byok(mpsc::Sender<Result<Bytes, ProxyError>>),
             Upstream(CursorTraceRecorder),
         }
-        let existing = {
-            let mut sessions = self
-                .sse_sessions
-                .lock()
-                .expect("RunInference SSE sessions lock poisoned");
-            prune_stale_upstream_sessions(&mut sessions, tokio::time::Instant::now());
-            match sessions.get(request_id)? {
-                SseSession::Upstream { trace, .. } => Existing::Upstream(trace.clone()),
-                SseSession::Byok { in_tx, .. } => Existing::Byok(in_tx.clone()),
-                SseSession::Pending { .. } => {
-                    let trace = self.start_trace(Some(request_id), None, "cursor_official", None);
-                    trace.request(encode_raw_connect_frame(0, payload));
-                    sessions.insert(
-                        request_id.to_owned(),
-                        SseSession::Upstream {
-                            unclaimed_since: Some(tokio::time::Instant::now()),
-                            trace: trace.clone(),
-                        },
-                    );
-                    drop(sessions);
-                    self.spawn_unclaimed_upstream_cleanup(request_id, trace);
-                    self.sse_notify.notify_waiters();
-                    return Some(BidiAppendRoute::ForwardUpstream);
+        let existing = loop {
+            let state = {
+                let sessions = self
+                    .sse_sessions
+                    .lock()
+                    .expect("RunInference SSE sessions lock poisoned");
+                match sessions.get(request_id) {
+                    None => return None,
+                    Some(SseSession::Upstream { trace, .. }) => {
+                        Ok(Existing::Upstream(trace.clone()))
+                    }
+                    Some(SseSession::Byok { in_tx, .. }) => Ok(Existing::Byok(in_tx.clone())),
+                    Some(SseSession::Pending { ready }) => {
+                        // Register while holding the lock so the state transition cannot
+                        // race past the notification.
+                        Err(ready.clone().notified_owned())
+                    }
                 }
+            };
+            match state {
+                Ok(existing) => break existing,
+                Err(notified) => notified.await,
             }
         };
         let frame = encode_raw_connect_frame(0, payload);
@@ -236,18 +272,16 @@ impl RunInferenceService {
         }
         // The route may be claimed by an SSE timeout while SQLite is busy.
         // Only the exact pending entry created here can start local inference.
-        let owner = Arc::new(());
+        let ready = Arc::new(Notify::new());
         let reserved = {
             let mut sessions = self
                 .sse_sessions
                 .lock()
                 .expect("RunInference SSE sessions lock poisoned");
-            prune_stale_upstream_sessions(&mut sessions, tokio::time::Instant::now());
             match sessions.entry(request_id.to_owned()) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(SseSession::Pending {
-                        created_at: tokio::time::Instant::now(),
-                        owner: owner.clone(),
+                        ready: ready.clone(),
                     });
                     true
                 }
@@ -260,6 +294,11 @@ impl RunInferenceService {
                 .await
                 .unwrap_or(BidiAppendRoute::ForwardUpstream);
         }
+        let _pending_guard = PendingGuard {
+            sessions: self.sse_sessions.clone(),
+            key: request_id.to_owned(),
+            ready: ready.clone(),
+        };
 
         let matched = match self.find_byok_model(&requested_model.model_id).await {
             Ok(model) => model,
@@ -275,15 +314,14 @@ impl RunInferenceService {
                 .lock()
                 .expect("RunInference SSE sessions lock poisoned");
             match sessions.get(request_id) {
-                Some(SseSession::Pending { owner: current, .. })
-                    if Arc::ptr_eq(current, &owner) => {}
+                Some(SseSession::Pending { ready: current }) if Arc::ptr_eq(current, &ready) => {}
                 Some(SseSession::Upstream { trace, .. }) => {
                     trace.request(frame);
                     return BidiAppendRoute::ForwardUpstream;
                 }
                 // An expired lookup must not affect a newer session with the same ID.
                 _ => return BidiAppendRoute::ForwardUpstream,
-            }
+            };
             let Some(model) = matched else {
                 let trace = self.start_trace(
                     Some(request_id),
@@ -295,12 +333,19 @@ impl RunInferenceService {
                 sessions.insert(
                     request_id.to_owned(),
                     SseSession::Upstream {
-                        unclaimed_since: Some(tokio::time::Instant::now()),
+                        phase: OfficialPhase::Waiting,
                         trace: trace.clone(),
                     },
                 );
                 drop(sessions);
-                self.spawn_unclaimed_upstream_cleanup(request_id, trace);
+                ready.notify_waiters();
+                schedule_expiry(
+                    &tokio::runtime::Handle::current(),
+                    &self.sse_sessions,
+                    request_id,
+                    &trace,
+                    OfficialPhase::Waiting,
+                );
                 self.sse_notify.notify_waiters();
                 return BidiAppendRoute::ForwardUpstream;
             };
@@ -320,6 +365,7 @@ impl RunInferenceService {
             );
             (model, trace, in_rx, byte_tx, session_in_tx)
         };
+        ready.notify_waiters();
         self.sse_notify.notify_waiters();
         self.start_byok_tasks(
             model,
@@ -354,15 +400,12 @@ impl RunInferenceService {
             .sse_sessions
             .lock()
             .expect("RunInference SSE sessions lock poisoned");
-        prune_stale_upstream_sessions(&mut sessions, tokio::time::Instant::now());
         match sessions.get_mut(request_id) {
-            Some(SseSession::Upstream {
-                unclaimed_since,
-                trace,
-            }) => {
-                if unclaimed_since.take().is_none() {
+            Some(SseSession::Upstream { phase, trace }) => {
+                if *phase != OfficialPhase::Waiting {
                     return Some(SseRoute::Conflict);
                 }
+                *phase = OfficialPhase::Active;
                 Some(SseRoute::Official(
                     self.official_sse_trace(request_id, trace.clone()),
                 ))
@@ -386,14 +429,21 @@ impl RunInferenceService {
             }
             Some(SseSession::Pending { .. }) | None if !claim_official => None,
             Some(SseSession::Pending { .. }) | None => {
+                let pending_ready = match sessions.get(request_id) {
+                    Some(SseSession::Pending { ready }) => Some(ready.clone()),
+                    _ => None,
+                };
                 let trace = self.start_trace(Some(request_id), None, "cursor_official", None);
                 sessions.insert(
                     request_id.to_owned(),
                     SseSession::Upstream {
-                        unclaimed_since: None,
+                        phase: OfficialPhase::Active,
                         trace: trace.clone(),
                     },
                 );
+                if let Some(ready) = pending_ready {
+                    ready.notify_waiters();
+                }
                 Some(SseRoute::Official(
                     self.official_sse_trace(request_id, trace),
                 ))
@@ -404,33 +454,13 @@ impl RunInferenceService {
     fn official_sse_trace(&self, request_id: &str, trace: CursorTraceRecorder) -> OfficialSseTrace {
         OfficialSseTrace {
             cleanup: Some(OfficialSseCleanup {
+                runtime: tokio::runtime::Handle::current(),
                 sessions: self.sse_sessions.clone(),
                 key: request_id.to_owned(),
                 trace: trace.clone(),
             }),
             trace,
         }
-    }
-
-    fn spawn_unclaimed_upstream_cleanup(&self, request_id: &str, trace: CursorTraceRecorder) {
-        let sessions = self.sse_sessions.clone();
-        let key = request_id.to_owned();
-        tokio::spawn(async move {
-            tokio::time::sleep(UPSTREAM_SSE_TTL).await;
-            let mut sessions = sessions
-                .lock()
-                .expect("RunInference SSE sessions lock poisoned");
-            if matches!(
-                sessions.get(&key),
-                Some(SseSession::Upstream {
-                    unclaimed_since: Some(_),
-                    trace: current,
-                }) if current.same_trace(&trace)
-            ) {
-                sessions.remove(&key);
-                trace.finish("cancelled", None);
-            }
-        });
     }
 
     pub async fn handle(&self, request: Request<ProxyBody>) -> Response<ProxyBody> {
@@ -1597,25 +1627,43 @@ async fn execute_invocation(
         .await;
 }
 
-fn prune_stale_upstream_sessions(
-    sessions: &mut HashMap<String, SseSession>,
-    now: tokio::time::Instant,
+// A timer only owns the exact request generation and phase that scheduled it.
+// Active streams never expire, and a late timer cannot remove a reused ID.
+fn schedule_expiry(
+    runtime: &tokio::runtime::Handle,
+    sessions: &SseSessions,
+    key: &str,
+    trace: &CursorTraceRecorder,
+    phase: OfficialPhase,
 ) {
-    sessions.retain(|_, session| match session {
-        SseSession::Pending { created_at, .. }
-            if now.duration_since(*created_at) >= UPSTREAM_SSE_TTL =>
-        {
-            false
+    let sessions = Arc::downgrade(sessions);
+    let key = key.to_owned();
+    let trace = trace.clone();
+    runtime.spawn(async move {
+        tokio::time::sleep(UPSTREAM_SSE_TTL).await;
+        if let Some(sessions) = sessions.upgrade() {
+            expire_official(&sessions, &key, &trace, phase);
         }
-        SseSession::Upstream {
-            unclaimed_since: Some(created_at),
-            trace,
-        } if now.duration_since(*created_at) >= UPSTREAM_SSE_TTL => {
-            trace.finish("cancelled", None);
-            false
-        }
-        _ => true,
     });
+}
+
+fn expire_official(
+    sessions: &SseSessions,
+    key: &str,
+    trace: &CursorTraceRecorder,
+    phase: OfficialPhase,
+) {
+    let mut sessions = sessions
+        .lock()
+        .expect("RunInference SSE sessions lock poisoned");
+    if matches!(sessions.get(key), Some(SseSession::Upstream {phase: current, trace: owner})
+        if *current == phase && owner.same_trace(trace))
+    {
+        sessions.remove(key);
+        if phase == OfficialPhase::Waiting {
+            trace.finish("cancelled", None);
+        }
+    }
 }
 
 fn normalize_effort_level(effort: Option<&str>) -> Option<String> {
@@ -2485,10 +2533,12 @@ mod tests {
         let SseRoute::Official(official) = service.take_sse_route("req-late").await else {
             panic!("timed-out SSE must claim the official route");
         };
-        // Only unclaimed sessions expire. Simulate pruning well beyond the TTL.
-        prune_stale_upstream_sessions(
-            &mut service.sse_sessions.lock().unwrap(),
-            tokio::time::Instant::now() + UPSTREAM_SSE_TTL * 2,
+        // An old timer cannot evict a live stream.
+        expire_official(
+            &service.sse_sessions,
+            "req-late",
+            &official.trace,
+            OfficialPhase::Waiting,
         );
         assert!(matches!(
             service.take_sse_route("req-late").await,
@@ -2501,6 +2551,38 @@ mod tests {
             BidiAppendRoute::ForwardUpstream
         ));
         drop(official);
+        assert!(matches!(
+            service
+                .try_start_bidi_append("req-late", &start.encode_to_vec())
+                .await,
+            BidiAppendRoute::ForwardUpstream
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_append_after_official_close_stays_official_until_expiry() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let id = "late-first";
+        let SseRoute::Official(official) = service.take_sse_route(id).await else {
+            panic!("expected an official SSE timeout");
+        };
+        let trace = official.trace.clone();
+        drop(official);
+        let payload = start.encode_to_vec();
+        assert!(matches!(
+            service.try_start_bidi_append(id, &payload).await,
+            BidiAppendRoute::ForwardUpstream
+        ));
+        expire_official(&service.sse_sessions, id, &trace, OfficialPhase::Closed);
+        assert!(matches!(
+            service.try_start_bidi_append(id, &payload).await,
+            BidiAppendRoute::Handled
+        ));
+        expire_official(&service.sse_sessions, id, &trace, OfficialPhase::Closed);
+        assert!(matches!(
+            service.take_sse_route(id).await,
+            SseRoute::Byok(_)
+        ));
     }
 
     #[tokio::test]
@@ -2513,17 +2595,22 @@ mod tests {
         check_blocked_lookup(true).await;
     }
 
-    async fn check_blocked_lookup(close_first: bool) {
-        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+    async fn blocked_lookup(
+        service: &RunInferenceService,
+        start: &RunInferenceClientMessage,
+        request_id: &'static str,
+    ) -> (
+        Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>>,
+        tokio::task::JoinHandle<BidiAppendRoute>,
+    ) {
         let mut held_connections = Vec::new();
         for _ in 0..4 {
             held_connections.push(service.store.pool().acquire().await.unwrap());
         }
 
-        let request_id = "req-db-wait";
         let payload = start.encode_to_vec();
         let lookup = {
-            let service = service.clone();
+            let service = (*service).clone();
             tokio::spawn(async move { service.try_start_bidi_append(request_id, &payload).await })
         };
         tokio::time::timeout(TEST_TIMEOUT, async {
@@ -2539,6 +2626,13 @@ mod tests {
         })
         .await
         .expect("model lookup did not publish a pending route");
+        (held_connections, lookup)
+    }
+
+    async fn check_blocked_lookup(close_first: bool) {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let request_id = "req-db-wait";
+        let (held_connections, lookup) = blocked_lookup(&service, &start, request_id).await;
 
         let SseRoute::Official(official) = service.take_sse_route(request_id).await else {
             panic!("the SSE timeout must claim the official route");
@@ -2553,11 +2647,89 @@ mod tests {
             BidiAppendRoute::ForwardUpstream
         ));
         drop(official);
+        assert!(matches!(
+            service.sse_sessions.lock().unwrap().get(request_id),
+            Some(SseSession::Upstream {
+                phase: OfficialPhase::Closed,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn pending_lookup_followup_keeps_both_bidi_appends_on_byok_route() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let request_id = "req-followup-during-lookup";
+        let (held_connections, lookup) = blocked_lookup(&service, &start, request_id).await;
+
+        let followup_payload = invocation_message().encode_to_vec();
+        let followup = service.try_route_existing_bidi_append(request_id, &followup_payload);
+        tokio::pin!(followup);
+        assert!(futures_util::poll!(&mut followup).is_pending());
+        drop(held_connections);
+        assert!(matches!(lookup.await.unwrap(), BidiAppendRoute::Handled));
+        assert!(matches!(
+            tokio::time::timeout(TEST_TIMEOUT, followup).await.unwrap(),
+            Some(BidiAppendRoute::Handled)
+        ));
+        let SseRoute::Byok(response) = service.take_sse_route(request_id).await else {
+            panic!("the pending followup must claim the BYOK route");
+        };
+        drop(response);
+    }
+
+    #[tokio::test]
+    async fn official_timeout_wakes_pending_followup_and_keeps_it_official() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let request_id = "req-official-timeout-followup";
+        let (held_connections, lookup) = blocked_lookup(&service, &start, request_id).await;
+
+        let followup_payload = invocation_message().encode_to_vec();
+        let followup = service.try_route_existing_bidi_append(request_id, &followup_payload);
+        tokio::pin!(followup);
+        assert!(futures_util::poll!(&mut followup).is_pending());
+        let official =
+            tokio::time::timeout(Duration::from_secs(3), service.take_sse_route(request_id))
+                .await
+                .expect("SSE timeout did not claim official route");
+        assert!(matches!(&official, SseRoute::Official(_)));
+        assert!(matches!(
+            tokio::time::timeout(TEST_TIMEOUT, followup).await.unwrap(),
+            Some(BidiAppendRoute::ForwardUpstream)
+        ));
+        drop(held_connections);
+        assert!(matches!(
+            lookup.await.unwrap(),
+            BidiAppendRoute::ForwardUpstream
+        ));
+        drop(official);
+    }
+
+    #[tokio::test]
+    async fn cancelled_pending_lookup_releases_request_id_for_retry() {
+        let (_dir, service, start) = test_service(Arc::new(MockProvider)).await;
+        let request_id = "req-cancelled-lookup";
+        let (held_connections, lookup) = blocked_lookup(&service, &start, request_id).await;
+
+        lookup.abort();
+        let _ = lookup.await;
         assert!(!service
             .sse_sessions
             .lock()
             .unwrap()
             .contains_key(request_id));
+        drop(held_connections);
+
+        assert!(matches!(
+            service
+                .try_start_bidi_append(request_id, &start.encode_to_vec())
+                .await,
+            BidiAppendRoute::Handled
+        ));
+        let SseRoute::Byok(response) = service.take_sse_route(request_id).await else {
+            panic!("retry must claim the BYOK route");
+        };
+        drop(response);
     }
 
     #[tokio::test]
@@ -2648,12 +2820,43 @@ mod tests {
                 Ok(Bytes::from_static(b"chunk-2")),
             ])))
             .unwrap();
+        let route_trace = official.trace.clone();
         let wrapped = official.wrap_response(upstream);
         let body = axum::body::to_bytes(wrapped.into_body(), usize::MAX)
             .await
             .unwrap();
         assert_eq!(&body[..], b"chunk-1chunk-2");
 
+        assert!(matches!(
+            service.sse_sessions.lock().unwrap().get(request_id),
+            Some(SseSession::Upstream {
+                phase: OfficialPhase::Closed,
+                ..
+            })
+        ));
+        assert!(matches!(
+            service
+                .try_route_existing_bidi_append(request_id, &finish_payload)
+                .await,
+            Some(BidiAppendRoute::ForwardUpstream)
+        ));
+        expire_official(
+            &service.sse_sessions,
+            request_id,
+            &route_trace,
+            OfficialPhase::Waiting,
+        );
+        assert!(service
+            .sse_sessions
+            .lock()
+            .unwrap()
+            .contains_key(request_id));
+        expire_official(
+            &service.sse_sessions,
+            request_id,
+            &route_trace,
+            OfficialPhase::Closed,
+        );
         assert!(!service
             .sse_sessions
             .lock()

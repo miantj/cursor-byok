@@ -624,6 +624,25 @@ mod tests {
         assert_eq!(store.llm_calls(10).await.unwrap().len(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn daily_buckets_handle_skipped_and_repeated_midnights() {
+        // Isolate TZ and chrono's local-time cache from parallel tests.
+        for tz in ["Africa/Cairo", "America/Havana"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("TZ", tz)
+                .arg("overview_groups_calls_after_model_hash_is_cleared")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{tz}: {}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn overview_groups_calls_after_model_hash_is_cleared() {
         let directory = tempfile::tempdir().unwrap();
@@ -732,6 +751,30 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(buckets, [(midnight(day), 100), (boundary, 40)]);
         }
+
+        // 2026-04-24 has no local midnight in Cairo.
+        sqlx::query("UPDATE llm_calls SET created_at_ms = 1777021200000")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let daily = store
+            .overview(
+                Some(1776859200000),
+                Some(1777161600000),
+                None,
+                Some(86_400_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(daily.metrics.input_tokens, 140);
+        assert_eq!(
+            daily
+                .token_usage_series
+                .iter()
+                .map(|b| b.input_tokens)
+                .sum::<i64>(),
+            140
+        );
 
         sqlx::query("UPDATE llm_calls SET model_hash = NULL")
             .execute(store.pool())
