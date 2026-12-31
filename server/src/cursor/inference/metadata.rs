@@ -1,7 +1,7 @@
 //! Local-loop prompt and tool defaults for Cursor 3.35.11.
 use super::codec::{
     run_inference_flag_value::Value, RunInferenceAgentModeConfig, RunInferenceAskQuestionConfig,
-    RunInferenceFlagValue, RunInferencePromptModelMetadata,
+    RunInferenceFlagValue, RunInferencePromptModelMetadata, RunInferenceSwitchModeToolConfig,
 };
 
 pub(super) fn local_loop_defaults() -> RunInferencePromptModelMetadata {
@@ -31,21 +31,30 @@ pub(super) fn local_loop_defaults() -> RunInferencePromptModelMetadata {
     .map(|(key, value)| (key.into(), RunInferenceFlagValue { value: Some(value) }))
     .collect();
 
-    // The local-loop router supports these five modes; Ask's config ID is "chat".
-    // The client handles Ask's read-only restrictions; do not offer AskQuestion in Ask.
+    // The local-loop router supports these six modes; Ask's config ID is "chat".
+    // Omitting any mode (such as "triage") causes the client harness to hard-fail
+    // turns in that mode with `mode-config-unavailable`.
+    let plan_agent_switch = || {
+        Some(RunInferenceSwitchModeToolConfig {
+            target_modes: vec!["plan".into(), "agent".into()],
+        })
+    };
     let agent_mode_configs = [
-        ("agent", true),
-        ("plan", true),
-        ("chat", false),
-        ("debug", true),
-        ("multitask", true),
+        ("agent", true, plan_agent_switch()),
+        ("plan", true, plan_agent_switch()),
+        ("chat", false, None),
+        ("debug", true, None),
+        ("triage", true, None),
+        ("multitask", true, None),
     ]
     .into_iter()
     .map(
-        |(mode_id, enable_ask_question_tool)| RunInferenceAgentModeConfig {
-            mode_id: mode_id.into(),
-            enable_ask_question_tool,
-            switch_mode_tool_config: None,
+        |(mode_id, enable_ask_question_tool, switch_mode_tool_config)| {
+            RunInferenceAgentModeConfig {
+                mode_id: mode_id.into(),
+                enable_ask_question_tool,
+                switch_mode_tool_config,
+            }
         },
     )
     .collect();
@@ -140,13 +149,28 @@ mod tests {
                 ("plan", true),
                 ("chat", false),
                 ("debug", true),
+                ("triage", true),
                 ("multitask", true)
             ]
         );
-        assert!(metadata
-            .agent_mode_configs
-            .iter()
-            .all(|row| row.switch_mode_tool_config.is_none()));
+        let expected_switch = Some(RunInferenceSwitchModeToolConfig {
+            target_modes: vec!["plan".into(), "agent".into()],
+        });
+        assert_eq!(
+            metadata
+                .agent_mode_configs
+                .iter()
+                .map(|row| (row.mode_id.as_str(), row.switch_mode_tool_config.as_ref()))
+                .collect::<Vec<_>>(),
+            [
+                ("agent", expected_switch.as_ref()),
+                ("plan", expected_switch.as_ref()),
+                ("chat", None),
+                ("debug", None),
+                ("triage", None),
+                ("multitask", None),
+            ]
+        );
         assert_eq!(metadata.use_new_plan_mode_prompts, Some(false));
         assert_eq!(
             metadata.ask_question_config,

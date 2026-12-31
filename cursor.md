@@ -74,7 +74,7 @@ local_app/proxy (CursorRelay)
    │     │     1) ConnectFrameDecoder 解帧（支持 flags=0 与 gzip flags=1）
    │     │     2) 单 writer 任务保证 ServerMessage.seq 严格递增
    │     │     3) RunReady（关闭 delta/压缩/遥测；prompt_version="latest", persona="anonymous",
-   │     │        effort_level 按 Cursor 白名单过滤）
+   │     │        不回填 effort_level 避免触发客户端提示词注入，6 模式含 triage 与 SwitchMode）
    │     │     4) 回显 InvocationIdInfo（避免客户端随机 UUID 报 mismatch）
    │     │     5) translate::to_model_invocation → provider::router 流式调用
    │     │        (CallRecorder + CancelOnDrop 记录 Token/缓存/耗时；支持 CancelInvocation 立即中断)

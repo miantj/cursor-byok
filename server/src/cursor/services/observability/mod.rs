@@ -154,6 +154,12 @@ impl CursorTraceRecorder {
         }
     }
 
+    pub fn set_http_status(&self, status: u16) {
+        if let Some(recording) = self.inner.recording.lock().as_mut() {
+            recording.data.http_status.get_or_insert(status);
+        }
+    }
+
     pub fn response_started(&self, status: u16) {
         if let Some(recording) = self.inner.recording.lock().as_mut() {
             recording.data.http_status.get_or_insert(status);
@@ -164,7 +170,15 @@ impl CursorTraceRecorder {
         }
     }
 
+    pub fn response_control(&self, data: Bytes) {
+        self.record_response(data, false);
+    }
+
     pub fn response(&self, data: Bytes) {
+        self.record_response(data, true);
+    }
+
+    fn record_response(&self, data: Bytes, counts_as_first_response: bool) {
         if let Some(recording) = self.inner.recording.lock().as_mut() {
             recording.data.response_bytes = recording
                 .data
@@ -172,10 +186,12 @@ impl CursorTraceRecorder {
                 .saturating_add(byte_count(&data));
             recording.data.response_event_count =
                 recording.data.response_event_count.saturating_add(1);
-            recording
-                .data
-                .first_response_at_ms
-                .get_or_insert_with(now_ms);
+            if counts_as_first_response {
+                recording
+                    .data
+                    .first_response_at_ms
+                    .get_or_insert_with(now_ms);
+            }
             recording.capture("run_inference_response", self.inner.response_source, data);
         }
     }

@@ -1,6 +1,10 @@
 //! Single source of truth for Cursor RPC paths intercepted by the local server.
 
 pub const RUN_INFERENCE_SSE: &str = "/aiserver.v1.InferenceService/RunInferenceSSE";
+pub const RECORD_AGENT_FOLLOWUP_CLASSIFICATION: &str =
+    "/aiserver.v1.InferenceService/RecordAgentFollowupClassification";
+pub const RECORD_AGENT_POST_TURN_LABELING: &str =
+    "/aiserver.v1.InferenceService/RecordAgentPostTurnLabeling";
 pub const BIDI_APPEND: &str = "/aiserver.v1.BidiService/BidiAppend";
 
 pub const AVAILABLE_MODELS: &str = "/aiserver.v1.AiService/AvailableModels";
@@ -36,6 +40,8 @@ pub(crate) fn is_local_path(path: &str) -> bool {
     matches!(
         path,
         RUN_INFERENCE_SSE
+            | RECORD_AGENT_FOLLOWUP_CLASSIFICATION
+            | RECORD_AGENT_POST_TURN_LABELING
             | BIDI_APPEND
             | AVAILABLE_MODELS
             | AGENT_GET_USABLE_MODELS

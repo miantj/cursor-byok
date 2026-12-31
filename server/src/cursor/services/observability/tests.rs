@@ -459,3 +459,50 @@ async fn deferred_trace_skips_db_when_unused_and_preserves_monotonic_counts_when
     assert_eq!(trace.status, "cancelled");
     assert_eq!(trace.first_response_at_ms, None);
 }
+
+#[tokio::test]
+async fn control_frames_and_http_status_do_not_stamp_first_response_at_ms() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("trace.db").display()
+    ))
+    .await
+    .unwrap();
+    let recorder = CursorTraceRecorder::start(
+        store.clone(),
+        "local-byok-ttfr".into(),
+        Some("conv"),
+        "local_byok",
+        Some("model"),
+    );
+    recorder.set_http_status(200);
+    recorder.response_control(Bytes::from_static(b"run-ready"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    recorder.response(Bytes::from_static(b"first-token"));
+    recorder.finish("completed", None);
+
+    let trace = wait_for_terminal(&store, "local-byok-ttfr").await;
+    assert_eq!(trace.http_status, Some(200));
+    assert_eq!(trace.response_event_count, 2);
+    assert!(
+        trace.first_response_at_ms.unwrap() >= trace.received_at_ms + 15,
+        "first_response_at_ms ({:?}) must reflect first real response, not RunReady at {}",
+        trace.first_response_at_ms,
+        trace.received_at_ms
+    );
+
+    let control_only = CursorTraceRecorder::start(
+        store.clone(),
+        "local-byok-control-only".into(),
+        Some("conv"),
+        "local_byok",
+        Some("model"),
+    );
+    control_only.set_http_status(200);
+    control_only.response_control(Bytes::from_static(b"run-ready"));
+    control_only.finish("completed", None);
+    let trace = wait_for_terminal(&store, "local-byok-control-only").await;
+    assert_eq!(trace.http_status, Some(200));
+    assert_eq!(trace.first_response_at_ms, None);
+}

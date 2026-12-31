@@ -620,7 +620,7 @@ impl RunInferenceService {
         sse_cleanup: Option<(String, mpsc::WeakSender<Result<Bytes, ProxyError>>)>,
     ) {
         let (msg_tx, msg_rx) = mpsc::channel::<ServerOutput>(STREAM_CHANNEL_CAPACITY);
-        trace.response_started(200);
+        trace.set_http_status(200);
         let writer = tokio::spawn(run_server_writer(msg_rx, byte_tx, Some(trace.clone())));
         let provider = self.provider.clone();
         let retry_base_delay = self.retry_base_delay;
@@ -944,15 +944,16 @@ async fn run_server_writer(
                 None => break,
             },
         };
-        let bytes = match item {
+        let (bytes, counts_as_first_response) = match item {
             ServerOutput::Message(message) => {
+                let counts = counts_as_first_response(&message);
                 let envelope = RunInferenceServerMessage {
                     message: Some(*message),
                     seq,
                 };
                 seq += 1;
                 match encode_connect_frame(&envelope) {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => (bytes, counts),
                     Err(error) => {
                         tracing::error!(%error, "failed encoding RunInference server frame");
                         break;
@@ -969,7 +970,7 @@ async fn run_server_writer(
                         let sent = byte_tx.send(Ok(bytes.clone())).await.is_ok();
                         if sent {
                             if let Some(trace) = &trace {
-                                trace.response(bytes);
+                                trace.response_control(bytes);
                             }
                         }
                         sent
@@ -985,10 +986,30 @@ async fn run_server_writer(
             break;
         }
         if let Some(trace) = &trace {
-            trace.response(bytes);
+            if counts_as_first_response {
+                trace.response(bytes);
+            } else {
+                trace.response_control(bytes);
+            }
         }
     }
     false
+}
+
+fn counts_as_first_response(message: &ServerMsg) -> bool {
+    match message {
+        ServerMsg::RunReady(_) | ServerMsg::Heartbeat(_) | ServerMsg::SubagentModelsResolved(_) => {
+            false
+        }
+        ServerMsg::InvocationResponse(response) => !matches!(
+            response
+                .response
+                .as_ref()
+                .and_then(|inner| inner.response.as_ref()),
+            Some(super::codec::inference_stream_response::Response::InvocationId(_))
+        ),
+        ServerMsg::InvocationEnd(_) => true,
+    }
 }
 
 fn finish_local_trace(
@@ -1105,7 +1126,10 @@ async fn run_byok_session(
                 selected_context_window_tokens(&model, &resolved_model),
             )),
             persona: "anonymous".into(),
-            effort_level: normalize_effort_level(selected_effort(&model, &resolved_model)),
+            // Omit `effort_level`: Cursor/Grok's `[effort-level-middleware]` injects an internal
+            // numeric `<system_reminder>Apply effort level 15/17...</system_reminder>` into user
+            // messages whenever this field is set, while BYOK passes effort via provider API params.
+            effort_level: None,
             supports_assistant_message_prefill: false,
             enable_line_numbers: true,
             self_identity_name: model.display_name.clone(),
@@ -1664,30 +1688,6 @@ fn expire_official(
             trace.finish("cancelled", None);
         }
     }
-}
-
-fn normalize_effort_level(effort: Option<&str>) -> Option<String> {
-    let effort = effort?.trim();
-    matches!(
-        effort,
-        "low" | "medium" | "high" | "extra-high" | "xhigh" | "max"
-    )
-    .then(|| effort.to_owned())
-}
-
-fn selected_effort<'a>(
-    model: &'a ModelConfig,
-    requested: &'a InferenceRequestedModel,
-) -> Option<&'a str> {
-    requested
-        .parameters
-        .iter()
-        .find(|parameter| parameter.id == "reasoning" && !parameter.value.is_empty())
-        .map(|parameter| parameter.value.as_str())
-        .or(match model.model_type {
-            crate::model::ModelType::OpenAi => model.reasoning_effort.as_deref(),
-            crate::model::ModelType::Anthropic => model.anthropic_thinking_effort.as_deref(),
-        })
 }
 
 fn selected_context_window_tokens(
@@ -3209,16 +3209,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_run_ready_reports_saved_and_selected_effort_and_context() {
+    async fn run_ready_omits_effort_level_and_reports_context_window() {
         let mut model = test_model();
         model.model_type = ModelType::Anthropic;
         model.anthropic_thinking_effort = Some("xhigh".into());
-        assert_ready_metadata(model.clone(), vec![], 128_000, Some("xhigh")).await;
+        assert_ready_metadata(model.clone(), vec![], 128_000, None).await;
         assert_ready_metadata(
             model,
             vec![("context", "1m"), ("reasoning", "low")],
             1_000_000,
-            Some("low"),
+            None,
         )
         .await;
     }
@@ -3430,8 +3430,21 @@ mod tests {
             .is_none());
 
         in_tx.send(Ok(invoke_frame.clone())).await.unwrap();
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut saw_end = false;
+        while !saw_end {
+            decoder.push(&next_output(&mut output).await);
+            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                assert_eq!(flags, 0);
+                let msg = RunInferenceServerMessage::decode(payload).unwrap();
+                if matches!(msg.message, Some(ServerMsg::InvocationEnd(_))) {
+                    saw_end = true;
+                }
+            }
+        }
         in_tx.send(Ok(finish_frame.clone())).await.unwrap();
-        assert_final_frame(body_data_stream(response.into_body()), None).await;
+        assert_final_frame(output, None).await;
 
         let trace = wait_for_trace(&service.store, request_id).await;
         assert_eq!(trace.status, "completed");
@@ -3723,5 +3736,66 @@ mod tests {
         while rx.recv().await.is_some() {}
         session.await.unwrap();
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_byok_trace_first_response_measures_provider_output_not_run_ready() {
+        struct DelayedProvider;
+        impl Provider for DelayedProvider {
+            fn stream(&self, _: ModelInvocation, _: CancellationToken) -> ProviderStream {
+                Box::pin(async_stream::try_stream! {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    yield ModelEvent::TextDelta("hello".into());
+                    yield ModelEvent::Done(crate::provider::FinishReason::Stop);
+                })
+            }
+        }
+
+        let (_dir, service, start) = test_service(Arc::new(DelayedProvider)).await;
+        let request_id = "88888888-8888-4888-8888-888888888888";
+        let (in_tx, in_rx) = mpsc::channel::<Result<Bytes, ProxyError>>(8);
+        in_tx
+            .send(Ok(encode_connect_frame(&start).unwrap()))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(encode_connect_frame(&invocation_message()).unwrap()))
+            .await
+            .unwrap();
+        let mut request = Request::new(ProxyBody::from_stream(ReceiverStream::new(in_rx)));
+        request
+            .headers_mut()
+            .insert("x-request-id", HeaderValue::from_static(request_id));
+        let response = service.handle(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut output = body_data_stream(response.into_body());
+        let mut decoder = ConnectFrameDecoder::default();
+        let mut saw_end = false;
+        while !saw_end {
+            decoder.push(&next_output(&mut output).await);
+            while let Some((flags, payload)) = decoder.next_frame().unwrap() {
+                assert_eq!(flags, 0);
+                let msg = RunInferenceServerMessage::decode(payload).unwrap();
+                if matches!(msg.message, Some(ServerMsg::InvocationEnd(_))) {
+                    saw_end = true;
+                }
+            }
+        }
+        in_tx
+            .send(Ok(encode_connect_frame(&finish_message(false)).unwrap()))
+            .await
+            .unwrap();
+        assert_final_frame(output, None).await;
+
+        let trace = wait_for_trace(&service.store, request_id).await;
+        assert_eq!(trace.status, "completed");
+        assert_eq!(trace.http_status, Some(200));
+        assert!(
+            trace.first_response_at_ms.unwrap() >= trace.received_at_ms + 20,
+            "local_byok first_response_at_ms ({:?}) must reflect provider output, not RunReady at {}",
+            trace.first_response_at_ms,
+            trace.received_at_ms
+        );
     }
 }

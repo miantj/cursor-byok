@@ -511,15 +511,14 @@ fn local_response(body: Vec<u8>) -> Response<Body> {
 fn available_model(model: &ModelConfig) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
     let tooltip = model_tooltip(model);
-    // Catalog `is_default_*` always points at `high`. Using the saved model effort (often
-    // xhigh) here made AvailableModels refresh overwrite a hand-selected High with Extra High.
-    // Request-time configure() still applies the saved effort when the IDE omits one.
+    let default_effort = catalog_default_effort(model);
     let variants = model_variants(
         &model.model_hash,
         &model.display_name,
         &tooltip,
         &contexts,
         true,
+        default_effort,
     );
     let legacy_slugs = variants
         .iter()
@@ -640,12 +639,21 @@ fn model_parameters(
     parameters
 }
 
+fn catalog_default_effort(model: &ModelConfig) -> &'static str {
+    let configured = configured_effort(model).map(str::trim);
+    EFFORTS
+        .iter()
+        .find_map(|(value, _)| (configured == Some(*value)).then_some(*value))
+        .unwrap_or("high")
+}
+
 fn model_variants(
     name: &str,
     display_name: &str,
     tooltip: &TooltipData,
     contexts: &[(String, String)],
     thinking: bool,
+    default_effort: &str,
 ) -> Vec<ModelVariant> {
     // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
     let efforts: &[Option<(&str, &str)>] = if thinking {
@@ -674,7 +682,7 @@ fn model_variants(
                 );
                 let is_default = context == DEFAULT_CONTEXT
                     && !fast
-                    && effort.is_none_or(|(effort, _)| effort == "high");
+                    && effort.is_none_or(|(effort, _)| effort == default_effort);
                 variant.is_default_max_config = is_default.then_some(true);
                 variant.is_default_non_max_config = is_default.then_some(true);
                 variants.push(variant);
@@ -825,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_default_stays_high_even_when_model_configures_xhigh() {
+    fn catalog_default_uses_each_models_configured_effort() {
         for model_type in [ModelType::OpenAi, ModelType::Anthropic] {
             for (effort, _) in EFFORTS {
                 let mut model = model();
@@ -850,13 +858,20 @@ mod tests {
                 assert_eq!(defaults[0].is_default_max_config, Some(true));
                 assert_eq!(
                     default_reasoning(&catalog),
-                    "high",
-                    "catalog default must stay high for configured {effort} ({model_type:?})"
+                    effort,
+                    "catalog default must match configured {effort} ({model_type:?})"
                 );
                 assert_eq!(catalog.name, model.model_hash);
                 assert_eq!(catalog.variants.len(), CONTEXTS.len() * EFFORTS.len() * 2);
             }
         }
+    }
+
+    #[test]
+    fn invalid_configured_effort_falls_back_to_high() {
+        let mut model = model();
+        model.reasoning_effort = Some("not-a-real-effort".into());
+        assert_eq!(default_reasoning(&available_model(&model)), "high");
     }
 
     #[test]
